@@ -24,6 +24,7 @@ import kafka.server.Server.MetricsPrefix
 import kafka.utils.{Logging, VerifiableProperties}
 import org.apache.kafka.common.metrics.Metrics
 import org.apache.kafka.common.network.ListenerName
+import org.apache.kafka.common.protocol.MessageUtil
 import org.apache.kafka.common.utils.{AppInfoParser, LogContext, Time, Utils}
 import org.apache.kafka.controller.metrics.ControllerMetadataMetrics
 import org.apache.kafka.image.MetadataProvenance
@@ -301,6 +302,7 @@ class SharedServer(
           metrics = new Metrics()
         }
         sharedServerConfig.dynamicConfig.initialize(clientTelemetryExporterPluginOpt = None)
+        MessageUtil.setMaxArrayLength(sharedServerConfig.messageMaxArrayLength)
 
         if (sharedServerConfig.processRoles.contains(ProcessRole.BrokerRole)) {
           brokerMetrics = new BrokerServerMetrics(metrics)
