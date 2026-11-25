@@ -216,6 +216,10 @@ class KRaftMetadataCache(
                 responsePartition.unknownTaggedFields().add(
                   InitDisklessLogFields.encodeLastClassicLeaderEpoch(partition.lastClassicLeaderEpoch))
               }
+              if (partition.initialDisklessLeaderEpoch != PartitionRegistration.NO_DISKLESS_LEADER_EPOCH) {
+                responsePartition.unknownTaggedFields().add(
+                  InitDisklessLogFields.encodeInitialDisklessLeaderEpoch(partition.initialDisklessLeaderEpoch))
+              }
               result.append(responsePartition)
             }
             case _ => warn(s"The partition $partitionId does not exist for $topicName")
