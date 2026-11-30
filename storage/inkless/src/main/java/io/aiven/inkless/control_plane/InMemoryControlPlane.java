@@ -580,8 +580,11 @@ public class InMemoryControlPlane extends AbstractControlPlane {
                 responses.add(AdvanceCrossTierLogStartOffsetResponse.unknownTopicOrPartition());
                 continue;
             }
-            // Forward-only update.
-            if (logInfo.remoteLogStartOffset < 0 || request.remoteLogStartOffset() > logInfo.remoteLogStartOffset) {
+            // Forward-only update. EARLIEST falls back to the log start until the first report, and the first
+            // report never moves EARLIEST below it.
+            if (logInfo.remoteLogStartOffset < 0) {
+                logInfo.remoteLogStartOffset = Math.max(request.remoteLogStartOffset(), logInfo.logStartOffset);
+            } else if (request.remoteLogStartOffset() > logInfo.remoteLogStartOffset) {
                 logInfo.remoteLogStartOffset = request.remoteLogStartOffset();
             }
             responses.add(AdvanceCrossTierLogStartOffsetResponse.success(logInfo.remoteLogStartOffset));
