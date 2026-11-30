@@ -36,6 +36,11 @@ import java.util.List;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
 
+import software.amazon.awssdk.core.exception.ApiCallTimeoutException;
+import software.amazon.awssdk.core.interceptor.Context;
+import software.amazon.awssdk.core.interceptor.ExecutionAttributes;
+import software.amazon.awssdk.core.interceptor.ExecutionInterceptor;
+import software.amazon.awssdk.core.interceptor.SdkExecutionAttribute;
 import software.amazon.awssdk.core.metrics.CoreMetric;
 import software.amazon.awssdk.metrics.MetricCollection;
 import software.amazon.awssdk.metrics.MetricPublisher;
@@ -121,7 +126,7 @@ import static software.amazon.awssdk.core.internal.metrics.SdkErrorType.SERVER_E
 import static software.amazon.awssdk.core.internal.metrics.SdkErrorType.THROTTLING;
 
 @CoverageIgnore  // tested on integration level
-public class MetricCollector implements MetricPublisher {
+public class MetricCollector implements MetricPublisher, ExecutionInterceptor {
     private static final Logger log = LoggerFactory.getLogger(MetricCollector.class);
 
     private final org.apache.kafka.common.metrics.Metrics metrics;
@@ -363,17 +368,35 @@ public class MetricCollector implements MetricPublisher {
             .toList();
 
         for (final String errorValue : errorValues) {
-            final var sensor = errorMetrics.get(errorValue);
-            if (sensor != null) {
-                sensor.record();
-            }
-            // Attribute the error to its operation too (e.g. is it deletes being throttled?).
-            // Skipped when the operation name is ambiguous.
-            if (operationName != null) {
-                final var byOperation = errorSensorByOperation(errorValue, operationName);
-                if (byOperation != null) {
-                    byOperation.record();
-                }
+            recordError(errorValue, operationName);
+        }
+    }
+
+    @Override
+    public void onExecutionFailure(
+        final Context.FailedExecution context,
+        final ExecutionAttributes executionAttributes
+    ) {
+        // ApiCallTimeoutTrackingStage wraps ApiCallAttemptMetricCollectionStage, so an
+        // ApiCallTimeoutException never appears on an ApiCallAttempt child. Record it here so
+        // call-level timeouts (including waits before any HTTP attempt starts) remain visible.
+        if (context.exception() instanceof ApiCallTimeoutException) {
+            final String operationName = executionAttributes.getAttribute(SdkExecutionAttribute.OPERATION_NAME);
+            recordError(CONFIGURED_TIMEOUT.toString(), operationName);
+        }
+    }
+
+    private void recordError(final String errorValue, final String operationName) {
+        final var sensor = errorMetrics.get(errorValue);
+        if (sensor != null) {
+            sensor.record();
+        }
+        // Attribute the error to its operation too so dashboards separate throttled deletes from
+        // throttled reads. Skip when the operation name is ambiguous or missing.
+        if (operationName != null) {
+            final var byOperation = errorSensorByOperation(errorValue, operationName);
+            if (byOperation != null) {
+                byOperation.record();
             }
         }
     }

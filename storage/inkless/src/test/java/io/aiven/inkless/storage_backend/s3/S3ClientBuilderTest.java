@@ -55,6 +55,8 @@ class S3ClientBuilderTest {
         assertThat(clientConfiguration.endpointOverride()).isNotPresent();
         assertThat(clientConfiguration.overrideConfiguration().metricPublishers())
             .allSatisfy(metricPublisher -> assertThat(metricPublisher).isInstanceOf(MetricCollector.class));
+        assertThat(clientConfiguration.overrideConfiguration().executionInterceptors())
+            .anySatisfy(interceptor -> assertThat(interceptor).isInstanceOf(MetricCollector.class));
         assertThat(clientConfiguration.overrideConfiguration().apiCallTimeout()).hasValue(Duration.ofMillis(2000));
         assertThat(clientConfiguration.overrideConfiguration().apiCallAttemptTimeout())
             .hasValue(Duration.ofMillis(1000));

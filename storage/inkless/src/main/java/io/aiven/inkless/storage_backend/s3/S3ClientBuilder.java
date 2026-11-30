@@ -60,6 +60,7 @@ class S3ClientBuilder {
         }
         s3ClientBuilder.overrideConfiguration(c -> {
             c.addMetricPublisher(metricCollector);
+            c.addExecutionInterceptor(metricCollector);
             c.apiCallTimeout(config.apiCallTimeout());
             c.apiCallAttemptTimeout(config.apiCallAttemptTimeout());
             // Optimizes for concurrency and high throughput use-cases by adjusting request rate dynamically

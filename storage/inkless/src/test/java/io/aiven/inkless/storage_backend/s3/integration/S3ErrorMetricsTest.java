@@ -40,6 +40,7 @@ import io.aiven.inkless.storage_backend.common.fixtures.TestObjectKey;
 import io.aiven.inkless.storage_backend.s3.S3Storage;
 import software.amazon.awssdk.auth.credentials.AnonymousCredentialsProvider;
 import software.amazon.awssdk.core.exception.ApiCallAttemptTimeoutException;
+import software.amazon.awssdk.core.exception.ApiCallTimeoutException;
 import software.amazon.awssdk.core.exception.SdkClientException;
 import software.amazon.awssdk.http.HttpStatusCode;
 import software.amazon.awssdk.regions.Region;
@@ -132,13 +133,45 @@ class S3ErrorMetricsTest {
             .hasRootCauseMessage(
                 "HTTP request execution did not complete before the specified timeout configuration: 1 millis");
 
-        // SDK makes more than 1 retries by adaptive mode.
+        // SDK retries the failed request.
         assertThat(getMetric(metricName + "-total").metricValue())
             .asInstanceOf(DOUBLE)
             .isGreaterThan(1.0);
         assertThat(getMetric(metricName + "-rate").metricValue())
             .asInstanceOf(DOUBLE)
             .isGreaterThan(0.0);
+    }
+
+    @Test
+    void apiCallTimeout(final WireMockRuntimeInfo wmRuntimeInfo) {
+        final Map<String, Object> configs = Map.of(
+            "s3.bucket.name", BUCKET_NAME,
+            "s3.region", Region.US_EAST_1.id(),
+            "s3.endpoint.url", wmRuntimeInfo.getHttpBaseUrl(),
+            "s3.path.style.access.enabled", "true",
+            "s3.api.call.timeout", 50,
+            "s3.api.call.attempt.timeout", 500,
+            "aws.credentials.provider.class", AnonymousCredentialsProvider.class.getName()
+        );
+        storage.configure(configs);
+        final var metricName = "configured-timeout-errors";
+
+        stubFor(any(anyUrl()).willReturn(aResponse().withFixedDelay(200)));
+
+        assertThatThrownBy(() -> storage.fetch(new TestObjectKey("key"), ByteRange.maxRange()))
+            .isExactlyInstanceOf(StorageBackendTimeoutException.class)
+            .hasMessage("Failed to fetch key")
+            .hasRootCauseExactlyInstanceOf(ApiCallTimeoutException.class);
+
+        assertThat(getMetric(metricName + "-total").metricValue())
+            .asInstanceOf(DOUBLE)
+            .isEqualTo(1.0);
+        assertThat(getMetric(metricName + "-rate").metricValue())
+            .asInstanceOf(DOUBLE)
+            .isGreaterThan(0.0);
+        assertThat(getMetric(metricName + "-total", Map.of("operation", "GetObject")).metricValue())
+            .asInstanceOf(DOUBLE)
+            .isEqualTo(1.0);
     }
 
     @Test
@@ -176,5 +209,9 @@ class S3ErrorMetricsTest {
 
     private KafkaMetric getMetric(String metricName) {
         return metrics.metric(metrics.metricName(metricName, S3_CLIENT_METRICS));
+    }
+
+    private KafkaMetric getMetric(String metricName, Map<String, String> tags) {
+        return metrics.metric(metrics.metricName(metricName, S3_CLIENT_METRICS, "", tags));
     }
 }
