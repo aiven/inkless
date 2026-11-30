@@ -33,6 +33,8 @@ import software.amazon.awssdk.core.client.config.SdkClientOption;
 import software.amazon.awssdk.http.SdkHttpClient;
 import software.amazon.awssdk.http.SdkHttpConfigurationOption;
 import software.amazon.awssdk.regions.Region;
+import software.amazon.awssdk.retries.AdaptiveRetryStrategy;
+import software.amazon.awssdk.retries.StandardRetryStrategy;
 import software.amazon.awssdk.services.s3.S3Client;
 import software.amazon.awssdk.utils.AttributeMap;
 
@@ -57,6 +59,9 @@ class S3ClientBuilderTest {
             .allSatisfy(metricPublisher -> assertThat(metricPublisher).isInstanceOf(MetricCollector.class));
         assertThat(clientConfiguration.overrideConfiguration().executionInterceptors())
             .anySatisfy(interceptor -> assertThat(interceptor).isInstanceOf(MetricCollector.class));
+        assertThat(clientConfiguration.overrideConfiguration().retryStrategy())
+            .get()
+            .isInstanceOf(StandardRetryStrategy.class);
         assertThat(clientConfiguration.overrideConfiguration().apiCallTimeout()).hasValue(Duration.ofMillis(2000));
         assertThat(clientConfiguration.overrideConfiguration().apiCallAttemptTimeout())
             .hasValue(Duration.ofMillis(1000));
@@ -177,6 +182,21 @@ class S3ClientBuilderTest {
         final AttributeMap resolvedOptions = getInternalHttpClientResolvedOptions(s3Client);
         assertThat(resolvedOptions.get(SdkHttpConfigurationOption.TRUST_ALL_CERTIFICATES)).isFalse();
         assertThat(resolvedOptions.get(SdkHttpConfigurationOption.MAX_CONNECTIONS)).isEqualTo(150);
+    }
+
+    @Test
+    void withAdaptiveRetryMode() {
+        final var configs = Map.of(
+            "s3.bucket.name", "b",
+            "s3.region", TEST_REGION.id(),
+            "s3.retry.mode", "adaptive_v2"
+        );
+        final var config = new S3StorageConfig(configs);
+        final var s3Client = S3ClientBuilder.build(new Metrics(), config);
+        final var clientConfiguration = s3Client.serviceClientConfiguration();
+        assertThat(clientConfiguration.overrideConfiguration().retryStrategy())
+            .get()
+            .isInstanceOf(AdaptiveRetryStrategy.class);
     }
 
     private static AttributeMap getInternalHttpClientResolvedOptions(final S3Client s3Client) {
