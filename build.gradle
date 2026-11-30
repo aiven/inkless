@@ -349,6 +349,7 @@ if (repo != null) {
         'config/inkless/**',
         'checkstyle/import-control-storage-inkless.xml',
         '.github/workflows/inkless*',
+        '.github/dependabot.yml',
         '.github/scripts/test-inkless-tag.sh',
         'docker/extra',
         'docs/inkless/**',
