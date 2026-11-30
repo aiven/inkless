@@ -15,12 +15,59 @@
 
 version: 2
 updates:
+  # Scope: dependencies of the :storage:inkless module only. Versions shared with
+  # the rest of Kafka (Jackson, slf4j, JUnit, Scala, ...) are not listed on purpose.
+  - package-ecosystem: "gradle"
+    directory: "/"
+    schedule:
+      interval: "weekly"
+    open-pull-requests-limit: 5
+    target-branch: "main"
+    labels:
+      - "dependencies"
+    allow:
+      - dependency-name: "org.postgresql:postgresql"
+      - dependency-name: "com.zaxxer:HikariCP"
+      - dependency-name: "org.flywaydb:*"
+      - dependency-name: "org.jooq:*"
+      - dependency-name: "software.amazon.awssdk:*"
+      - dependency-name: "com.azure:*"
+      - dependency-name: "com.google.cloud:google-cloud-storage"
+      - dependency-name: "com.github.ben-manes.caffeine:caffeine"
+      - dependency-name: "com.bucket4j:*"
+      - dependency-name: "org.hdrhistogram:HdrHistogram"
+      - dependency-name: "org.assertj:assertj-core"
+      - dependency-name: "org.awaitility:awaitility"
+      - dependency-name: "org.mockito:*"
+      - dependency-name: "org.testcontainers:*"
+      - dependency-name: "io.aiven:testcontainers-fake-gcs-server"
+      - dependency-name: "org.wiremock:wiremock"
+      - dependency-name: "net.jqwik:jqwik"
+      - dependency-name: "com.arcmutate:pitest-annotations"
+    ignore:
+      - dependency-name: "*"
+        update-types: ["version-update:semver-major"]
+    groups:
+      cloud-sdks:
+        patterns:
+          - "software.amazon.awssdk:*"
+          - "com.azure:*"
+          - "com.google.cloud:*"
+      test-libs:
+        patterns:
+          - "org.assertj:*"
+          - "org.awaitility:*"
+          - "org.mockito:*"
+          - "org.wiremock:*"
+          - "net.jqwik:*"
+          - "org.testcontainers:*"
+          - "io.aiven:testcontainers-fake-gcs-server"
   - package-ecosystem: "github-actions"
     directory: "/"
     schedule:
       # 'daily' only runs on weekdays
       interval: "cron"
       cronjob: "00 20 * * *"
-    open-pull-requests-limit: 10
+    open-pull-requests-limit: 0  # Inkless: no GitHub Actions bump PRs; 0 keeps security updates
     cooldown:
-      default: 4
+      default-days: 4
