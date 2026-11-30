@@ -709,17 +709,17 @@ public class ConfigurationControlManagerTest {
             build();
         for (String value : List.of(" true", "true ", "\tfalse", "")) {
             ControllerResult<ApiError> incremental =
-                manager.incrementalAlterConfig(MYTOPIC, toMap(entry(key, entry(SET, value))), false);
+                manager.incrementalAlterConfig(MYTOPIC, toMap(entry(key, entry(SET, value))), false, false);
             assertEquals(Errors.INVALID_CONFIG, incremental.response().error(), "value '" + value + "'");
             assertEquals(List.of(), incremental.records());
 
             ControllerResult<ApiError> created =
-                manager.incrementalAlterConfig(MYTOPIC, toMap(entry(key, entry(SET, value))), true);
+                manager.incrementalAlterConfig(MYTOPIC, toMap(entry(key, entry(SET, value))), true, false);
             assertEquals(Errors.INVALID_CONFIG, created.response().error(), "value '" + value + "'");
             assertEquals(List.of(), created.records());
 
             ControllerResult<Map<ConfigResource, ApiError>> legacy =
-                manager.legacyAlterConfigs(toMap(entry(MYTOPIC, toMap(entry(key, value)))), false);
+                manager.legacyAlterConfigs(toMap(entry(MYTOPIC, toMap(entry(key, value)))), false, false);
             assertEquals(Errors.INVALID_CONFIG, legacy.response().get(MYTOPIC).error(), "value '" + value + "'");
             assertEquals(List.of(), legacy.records());
         }
@@ -734,7 +734,7 @@ public class ConfigurationControlManagerTest {
             build();
         for (String value : List.of("TRUE", "False")) {
             ControllerResult<ApiError> result =
-                manager.incrementalAlterConfig(MYTOPIC, toMap(entry(key, entry(SET, value))), true);
+                manager.incrementalAlterConfig(MYTOPIC, toMap(entry(key, entry(SET, value))), true, false);
             assertEquals(ApiError.NONE, result.response(), "value '" + value + "'");
             assertEquals(1, result.records().size());
         }

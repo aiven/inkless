@@ -3998,7 +3998,7 @@ public class ReplicationControlManagerInklessTest {
             Map<ConfigResource, Map<String, Entry<AlterConfigOp.OpType, String>>> effective =
                 ctx.replicationControl.maybeAddRemoteStorageEnableForSwitch(requested);
             ControllerResult<Map<ConfigResource, ApiError>> configResult =
-                ctx.configurationControl.incrementalAlterConfigs(effective, false,
+                ctx.configurationControl.incrementalAlterConfigs(effective, false, false,
                     r -> ctx.replicationControl.validateClassicToDisklessSwitchPrecondition(r, effective));
             List<ApiMessageAndVersion> batch = new ArrayList<>(configResult.records());
             batch.addAll(ctx.replicationControl.markClassicToDisklessSwitchStarted(effective, configResult.response()));
@@ -4014,7 +4014,7 @@ public class ReplicationControlManagerInklessTest {
             Map<ConfigResource, Map<String, String>> effective =
                 ctx.replicationControl.maybeAddRemoteStorageEnableForLegacyAlterConfigs(requested);
             ControllerResult<Map<ConfigResource, ApiError>> configResult =
-                ctx.configurationControl.legacyAlterConfigs(effective, false,
+                ctx.configurationControl.legacyAlterConfigs(effective, false, false,
                     r -> ctx.replicationControl.validateClassicToDisklessSwitchPreconditionForLegacy(r, effective));
             List<ApiMessageAndVersion> batch = new ArrayList<>(configResult.records());
             batch.addAll(ctx.replicationControl.markClassicToDisklessSwitchStartedForLegacyAlterConfigs(
