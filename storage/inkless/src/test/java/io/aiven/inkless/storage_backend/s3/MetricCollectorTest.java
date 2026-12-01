@@ -26,11 +26,18 @@ import org.junit.jupiter.api.Test;
 import java.time.Duration;
 import java.util.Map;
 
+import software.amazon.awssdk.core.exception.ApiCallAttemptTimeoutException;
+import software.amazon.awssdk.core.exception.ApiCallTimeoutException;
+import software.amazon.awssdk.core.interceptor.Context;
+import software.amazon.awssdk.core.interceptor.ExecutionAttributes;
+import software.amazon.awssdk.core.interceptor.SdkExecutionAttribute;
 import software.amazon.awssdk.core.internal.metrics.SdkErrorType;
 import software.amazon.awssdk.core.metrics.CoreMetric;
 import software.amazon.awssdk.metrics.MetricCollection;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.when;
 
 class MetricCollectorTest {
     private static final String GROUP = "s3-client-metrics";
@@ -91,6 +98,48 @@ class MetricCollectorTest {
 
         assertThat(doubleValue("throttling-errors-total")).isEqualTo(1.0);
         assertThat(taggedMetric("throttling-errors-total", Map.of("operation", "DeleteObjects")))
+            .isNull();
+    }
+
+    @Test
+    void onExecutionFailureRecordsCallLevelTimeoutGloballyAndPerOperation() {
+        final Context.FailedExecution failed = mock(Context.FailedExecution.class);
+        when(failed.exception()).thenReturn(ApiCallTimeoutException.create(2000));
+        final ExecutionAttributes attrs = ExecutionAttributes.builder()
+            .put(SdkExecutionAttribute.OPERATION_NAME, "GetObject")
+            .build();
+
+        collector.onExecutionFailure(failed, attrs);
+
+        assertThat(doubleValue("configured-timeout-errors-total")).isEqualTo(1.0);
+        assertThat(doubleValue("configured-timeout-errors-total", Map.of("operation", "GetObject")))
+            .isEqualTo(1.0);
+    }
+
+    @Test
+    void onExecutionFailureRecordsCallLevelTimeoutWithoutOperationName() {
+        final Context.FailedExecution failed = mock(Context.FailedExecution.class);
+        when(failed.exception()).thenReturn(ApiCallTimeoutException.create(2000));
+
+        collector.onExecutionFailure(failed, ExecutionAttributes.builder().build());
+
+        assertThat(doubleValue("configured-timeout-errors-total")).isEqualTo(1.0);
+        assertThat(taggedMetric("configured-timeout-errors-total", Map.of("operation", "GetObject")))
+            .isNull();
+    }
+
+    @Test
+    void onExecutionFailureIgnoresNonCallTimeoutExceptions() {
+        final Context.FailedExecution attemptTimeout = mock(Context.FailedExecution.class);
+        when(attemptTimeout.exception()).thenReturn(ApiCallAttemptTimeoutException.create(1000));
+        final ExecutionAttributes attrs = ExecutionAttributes.builder()
+            .put(SdkExecutionAttribute.OPERATION_NAME, "GetObject")
+            .build();
+
+        collector.onExecutionFailure(attemptTimeout, attrs);
+
+        assertThat(doubleValue("configured-timeout-errors-total")).isEqualTo(0.0);
+        assertThat(taggedMetric("configured-timeout-errors-total", Map.of("operation", "GetObject")))
             .isNull();
     }
 

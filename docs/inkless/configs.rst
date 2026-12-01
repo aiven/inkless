@@ -819,5 +819,13 @@ Under ``inkless.storage.``
   * Default: null
   * Importance: low
 
+``s3.retry.mode``
+  AWS SDK retry mode for S3 requests. 'standard' uses exponential backoff with a retry quota and no client-side rate limiter. 'adaptive_v2' adds a client-side token bucket that delays calls after throttling.
+
+  * Type: string
+  * Default: standard
+  * Valid Values: (case insensitive) [STANDARD, ADAPTIVE_V2]
+  * Importance: low
+
 
 
