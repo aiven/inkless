@@ -2782,10 +2782,11 @@ class ReplicaManager(val config: KafkaConfig,
         // log still holds data at the fetch offset. Supplementing it would skip [fetchOffset, logEndOffset).
         // Otherwise start where the local read stops. Diskless has the full range so it can serve from
         // any offset. This avoids a gap when the local read stopped at a segment boundary.
-        // Scan the local read only when the cheap checks leave a supplement possible: for a file-backed
-        // read, each scan costs a channel read per batch.
+        // Scan the local read only when the cheap checks leave a supplement possible: the read must be
+        // usable, non-empty, and leave byte budget. For a file-backed read, each scan costs a channel
+        // read per batch.
         val scan =
-          if (!localReadUnusable && remainingBytes > 0) readResult.map(r => scanLocalRead(r.info.records))
+          if (!localReadUnusable && alreadyRead > 0 && remainingBytes > 0) readResult.map(r => scanLocalRead(r.info.records))
           else None
         // A byte-limited local read can end inside a batch. The batch iterator drops that tail, so the
         // start offset points at the partial batch's base offset while the merge still keeps its bytes.
