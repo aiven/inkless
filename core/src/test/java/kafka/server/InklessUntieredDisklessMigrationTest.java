@@ -261,10 +261,7 @@ public class InklessUntieredDisklessMigrationTest {
                 // The controller creates a new diskless topic with remote storage on and rejects an explicit false.
                 admin.createTopics(List.of(new NewTopic("born-consolidating", 1, REPLICATION_FACTOR)
                     .configs(Map.of(DISKLESS_ENABLE_CONFIG, "true")))).all().get(30, TimeUnit.SECONDS);
-                final var bornConfigs = admin.describeConfigs(List.of(
-                    new ConfigResource(ConfigResource.Type.TOPIC, "born-consolidating")))
-                    .all().get(30, TimeUnit.SECONDS).values().iterator().next();
-                assertEquals("true", bornConfigs.get(REMOTE_LOG_STORAGE_ENABLE_CONFIG).value());
+                TopicMetadataProbe.awaitValue(admin, "born-consolidating", REMOTE_LOG_STORAGE_ENABLE_CONFIG, "true");
                 assertRemoteStorageRequired(() ->
                     admin.createTopics(List.of(new NewTopic("born-untiered", 1, REPLICATION_FACTOR)
                         .configs(Map.of(DISKLESS_ENABLE_CONFIG, "true", REMOTE_LOG_STORAGE_ENABLE_CONFIG, "false"))))
