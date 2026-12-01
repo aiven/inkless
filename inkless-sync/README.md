@@ -268,6 +268,19 @@ git commit -m "sync(compile): adapt to KafkaMetricsGroup constructor change"
 git commit -m "sync(test): add NoOpRemoteLogMetadataManager to test config"
 ```
 
+### Merge commit message
+
+The title of the upstream merge commit states the target commit. If you pin the sync with `--before-version`, it also states the release branch that the target precedes:
+
+```text
+merge: apache/kafka trunk <target-sha> (before X.Y branch)
+merge: apache/kafka trunk <target-sha>
+```
+
+Use the first form for `--before-version X.Y`, and the second when the target is trunk HEAD. The sync that pins `main` to the 4.4 cut uses `merge: apache/kafka trunk 3afec2a52d (before 4.4 branch)`.
+
+State the branch, not a `-SNAPSHOT` version. The commit where `apache/X.Y` branches off trunk is itself at `X.Y.0-SNAPSHOT`, so a label such as `(before X.Y.0-SNAPSHOT)` points to an earlier cut. `main-sync.sh` sets this message, and a plain `git commit --no-edit` after you resolve the conflicts keeps it.
+
 ## Troubleshooting
 
 ### Manual Conflicts

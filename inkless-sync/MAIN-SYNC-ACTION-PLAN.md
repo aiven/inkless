@@ -94,7 +94,9 @@ For each core file with inkless modifications:
 
 #### Step 6: Complete Merge (5 min)
 ```bash
-git commit -m "merge: apache/kafka trunk [TARGET_INFO]"
+# With --before-version X.Y; drop " (before X.Y branch)" when the target is trunk HEAD.
+# See "Merge commit message" in README.md.
+git commit -m "merge: apache/kafka trunk <target-sha> (before X.Y branch)"
 ```
 
 #### Step 7: Fix Compilation Errors (15-30 min)
