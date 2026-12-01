@@ -172,6 +172,11 @@ class S3ErrorMetricsTest {
         assertThat(getMetric(metricName + "-total", Map.of("operation", "GetObject")).metricValue())
             .asInstanceOf(DOUBLE)
             .isEqualTo(1.0);
+        // On a mid-attempt call timeout, AWS SDK's attempt stage also records `OTHER` for the
+        // interrupted attempt alongside `configured-timeout-errors`.
+        assertThat(getMetric("other-errors-total").metricValue())
+            .asInstanceOf(DOUBLE)
+            .isEqualTo(1.0);
     }
 
     @Test

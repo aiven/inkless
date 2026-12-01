@@ -377,9 +377,12 @@ public class MetricCollector implements MetricPublisher, ExecutionInterceptor {
         final Context.FailedExecution context,
         final ExecutionAttributes executionAttributes
     ) {
-        // ApiCallTimeoutTrackingStage wraps ApiCallAttemptMetricCollectionStage, so an
-        // ApiCallTimeoutException never appears on an ApiCallAttempt child. Record it here so
+        // `ApiCallTimeoutTrackingStage` wraps `ApiCallAttemptMetricCollectionStage`, so an
+        // `ApiCallTimeoutException` never appears on an `ApiCallAttempt` child. Record it here so
         // call-level timeouts (including waits before any HTTP attempt starts) remain visible.
+        // When the call timeout fires mid-attempt, `TimeoutExceptionHandlingStage` throws a raw
+        // `InterruptedException`, so the SDK's attempt child also records `OTHER`. Keeping this
+        // interceptor stateless avoids bridging to `publish()` with a `ThreadLocal`.
         if (context.exception() instanceof ApiCallTimeoutException) {
             final String operationName = executionAttributes.getAttribute(SdkExecutionAttribute.OPERATION_NAME);
             recordError(CONFIGURED_TIMEOUT.toString(), operationName);
