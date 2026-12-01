@@ -35,16 +35,21 @@ import java.sql.Connection;
 import java.sql.DriverManager;
 import java.sql.SQLException;
 import java.sql.Statement;
+import java.util.Objects;
 import java.util.concurrent.TimeUnit;
 
 import static org.testcontainers.shaded.org.awaitility.Awaitility.await;
 
 public class InklessPostgreSQLContainer extends PostgreSQLContainer<InklessPostgreSQLContainer> {
     private static final Logger LOGGER = LoggerFactory.getLogger(InklessPostgreSQLContainer.class);
+    private static final String TEMPLATE_DB = "inkless_migrated_template";
 
     private HikariDataSource hikariDataSource;
     private DSLContext jooqCtx;
     private String userDatabaseName;
+    private String readyContainerId;
+    private String templateContainerId;
+    private boolean createdFromTemplate;
 
     public InklessPostgreSQLContainer(final String dockerImageName) {
         super(dockerImageName);
@@ -55,7 +60,19 @@ public class InklessPostgreSQLContainer extends PostgreSQLContainer<InklessPostg
         createDatabase(dbName);
     }
 
+    /**
+     * Creates an unmigrated database for tests that apply migrations up to a specific version.
+     */
+    public void createEmptyDatabase(final TestInfo testInfo) {
+        final var dbName = dbNameFromTestInfo(testInfo);
+        createEmptyDatabase(dbName);
+    }
+
     private void ensureDatabaseIsReady() {
+        final String containerId = getContainerId();
+        if (containerId != null && Objects.equals(readyContainerId, containerId)) {
+            return;
+        }
         // Ensure database is ready
         await()
             .atMost(30, TimeUnit.SECONDS)
@@ -72,12 +89,15 @@ public class InklessPostgreSQLContainer extends PostgreSQLContainer<InklessPostg
                     return false;
                 }
             });
+        readyContainerId = getContainerId();
     }
 
-    // synchronized to not give PG a reason to complain about too many simultaneous connections.
-    public synchronized void createDatabase(final String databaseName) {
+    private void ensureTemplateDatabase() {
+        final String containerId = getContainerId();
+        if (containerId != null && Objects.equals(templateContainerId, containerId)) {
+            return;
+        }
         ensureDatabaseIsReady();
-        userDatabaseName = databaseName;
         try (
             final Connection connection = DriverManager.getConnection(
                 getJdbcUrl(),
@@ -85,7 +105,73 @@ public class InklessPostgreSQLContainer extends PostgreSQLContainer<InklessPostg
                 PostgreSQLTestContainer.PASSWORD);
             final Statement statement = connection.createStatement()
         ) {
-            LOGGER.info("Creating DB {}", databaseName);
+            LOGGER.info("Creating and migrating template DB {}", TEMPLATE_DB);
+            statement.execute("CREATE DATABASE \"" + TEMPLATE_DB + "\"");
+        } catch (final SQLException e) {
+            throw new RuntimeException(e);
+        }
+
+        // Run Flyway once on the template database, then close its pool so Postgres can clone it.
+        final HikariConfig config = new HikariConfig();
+        config.setJdbcUrl(jdbcUrlFor(TEMPLATE_DB));
+        config.setUsername(PostgreSQLTestContainer.USERNAME);
+        config.setPassword(PostgreSQLTestContainer.PASSWORD);
+        config.setMaximumPoolSize(2);
+        try (final HikariDataSource templateDataSource = new HikariDataSource(config)) {
+            Flyway.configure().dataSource(templateDataSource).load().migrate();
+        }
+
+        try (
+            final Connection connection = DriverManager.getConnection(
+                getJdbcUrl(),
+                PostgreSQLTestContainer.USERNAME,
+                PostgreSQLTestContainer.PASSWORD);
+            final Statement statement = connection.createStatement()
+        ) {
+            statement.execute(
+                "SELECT pg_terminate_backend(pid) FROM pg_stat_activity "
+                    + "WHERE datname = '" + TEMPLATE_DB + "' AND pid <> pg_backend_pid()");
+            statement.execute(
+                "ALTER DATABASE \"" + TEMPLATE_DB + "\" WITH IS_TEMPLATE true ALLOW_CONNECTIONS false");
+        } catch (final SQLException e) {
+            throw new RuntimeException(e);
+        }
+        templateContainerId = getContainerId();
+    }
+
+    // synchronized to not give PG a reason to complain about too many simultaneous connections.
+    public synchronized void createDatabase(final String databaseName) {
+        ensureTemplateDatabase();
+        userDatabaseName = databaseName;
+        createdFromTemplate = true;
+        try (
+            final Connection connection = DriverManager.getConnection(
+                getJdbcUrl(),
+                PostgreSQLTestContainer.USERNAME,
+                PostgreSQLTestContainer.PASSWORD);
+            final Statement statement = connection.createStatement()
+        ) {
+            LOGGER.info("Creating DB {} from template {}", databaseName, TEMPLATE_DB);
+            statement.execute(
+                "CREATE DATABASE \"" + databaseName + "\" TEMPLATE \"" + TEMPLATE_DB + "\"");
+        } catch (final SQLException e) {
+            throw new RuntimeException(e);
+        }
+    }
+
+    // synchronized to not give PG a reason to complain about too many simultaneous connections.
+    public synchronized void createEmptyDatabase(final String databaseName) {
+        ensureDatabaseIsReady();
+        userDatabaseName = databaseName;
+        createdFromTemplate = false;
+        try (
+            final Connection connection = DriverManager.getConnection(
+                getJdbcUrl(),
+                PostgreSQLTestContainer.USERNAME,
+                PostgreSQLTestContainer.PASSWORD);
+            final Statement statement = connection.createStatement()
+        ) {
+            LOGGER.info("Creating empty DB {}", databaseName);
             statement.execute("CREATE DATABASE \"" + databaseName + "\"");
         } catch (final SQLException e) {
             throw new RuntimeException(e);
@@ -102,6 +188,14 @@ public class InklessPostgreSQLContainer extends PostgreSQLContainer<InklessPostg
      */
     public void migrate(final String targetVersion) {
         setupConnectionPool();
+        if (targetVersion == null && createdFromTemplate) {
+            return;
+        }
+        if (targetVersion != null && createdFromTemplate) {
+            throw new IllegalStateException(
+                "Cannot migrate to targetVersion " + targetVersion
+                    + " on a database cloned from the migrated template; call createEmptyDatabase() first");
+        }
         final var configuration = Flyway.configure().dataSource(getDataSource());
         if (targetVersion != null) {
             configuration.target(targetVersion);
@@ -156,6 +250,10 @@ public class InklessPostgreSQLContainer extends PostgreSQLContainer<InklessPostg
     }
 
     public String getUserJdbcUrl() {
+        return jdbcUrlFor(userDatabaseName);
+    }
+
+    private String jdbcUrlFor(final String databaseName) {
         String additionalUrlParams = constructUrlParameters("?", "&");
         return (
             "jdbc:postgresql://" +
@@ -163,7 +261,7 @@ public class InklessPostgreSQLContainer extends PostgreSQLContainer<InklessPostg
                 ":" +
                 getMappedPort(POSTGRESQL_PORT) +
                 "/" +
-                userDatabaseName +
+                databaseName +
                 additionalUrlParams
         );
     }

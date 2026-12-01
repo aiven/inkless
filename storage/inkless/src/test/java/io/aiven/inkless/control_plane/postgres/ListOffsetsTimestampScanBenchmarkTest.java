@@ -105,7 +105,7 @@ class ListOffsetsTimestampScanBenchmarkTest {
 
     @BeforeEach
     void setUp(final TestInfo testInfo) {
-        pgContainer.createDatabase(testInfo);
+        pgContainer.createEmptyDatabase(testInfo);
     }
 
     @AfterEach
