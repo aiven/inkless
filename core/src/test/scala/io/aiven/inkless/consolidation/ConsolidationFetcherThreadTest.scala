@@ -56,6 +56,7 @@ import org.mockito.ArgumentCaptor
 import org.mockito.ArgumentMatchers.{any, anyInt, anyLong}
 import org.mockito.Mockito.{RETURNS_DEEP_STUBS, atLeastOnce, clearInvocations, doAnswer, doNothing, mock, never, verify, when}
 
+import java.io.File
 import java.nio.charset.StandardCharsets
 import java.util
 import java.util.concurrent.CompletableFuture
@@ -466,24 +467,18 @@ class ConsolidationFetcherThreadTest {
     assertEquals(util.List.of(new EpochEntry(0, logStartOffset)), cache.epochEntries)
   }
 
-  @Test
-  def testRepairsTierStateRebuiltBornDisklessEpochCacheWithRealLog(): Unit = {
-    val logStartOffset = 5L
-    val tempDir = TestUtils.tempDir()
-    val logDir = TestUtils.randomPartitionLogDir(tempDir)
-    val brokerTopicStats = new BrokerTopicStats
-    val mockTime = new MockTime()
+  private def createLog(logDir: File, segmentBytes: Int, brokerTopicStats: BrokerTopicStats, time: MockTime): UnifiedLog = {
     val logProps = new Properties()
-    logProps.put(LogConfig.INTERNAL_SEGMENT_BYTES_CONFIG, 1024: Integer)
+    logProps.put(LogConfig.INTERNAL_SEGMENT_BYTES_CONFIG, segmentBytes: Integer)
     logProps.put(TopicConfig.INDEX_INTERVAL_BYTES_CONFIG, 1: Integer)
-    val log = UnifiedLog.create(
+    UnifiedLog.create(
       logDir,
       new LogConfig(logProps),
       0L,
       0L,
-      mockTime.scheduler,
+      time.scheduler,
       brokerTopicStats,
-      mockTime,
+      time,
       5 * 60 * 1000,
       new ProducerStateManagerConfig(TransactionLogConfig.PRODUCER_ID_EXPIRATION_MS_DEFAULT, false),
       TransactionLogConfig.PRODUCER_ID_EXPIRATION_MS_DEFAULT,
@@ -491,6 +486,16 @@ class ConsolidationFetcherThreadTest {
       true,
       Optional.empty[Uuid]()
     )
+  }
+
+  @Test
+  def testRepairsTierStateRebuiltBornDisklessEpochCacheWithRealLog(): Unit = {
+    val logStartOffset = 5L
+    val tempDir = TestUtils.tempDir()
+    val logDir = TestUtils.randomPartitionLogDir(tempDir)
+    val brokerTopicStats = new BrokerTopicStats
+    val mockTime = new MockTime()
+    val log = createLog(logDir, segmentBytes = 1024, brokerTopicStats, mockTime)
 
     try {
       log.truncateFullyAndStartAt(20L, Optional.of(java.lang.Long.valueOf(logStartOffset)))
@@ -616,13 +621,7 @@ class ConsolidationFetcherThreadTest {
     val logDir = TestUtils.randomPartitionLogDir(tempDir)
     val brokerTopicStats = new BrokerTopicStats
     val mockTime = new MockTime()
-    val log = LogTestUtils.createLog(
-      logDir,
-      LogTestUtils.createLogConfig(segmentBytes = 64 * 1024, indexIntervalBytes = 1),
-      brokerTopicStats,
-      mockTime.scheduler,
-      mockTime
-    )
+    val log = createLog(logDir, segmentBytes = 64 * 1024, brokerTopicStats, mockTime)
 
     try {
       // Populate local log with offsets 0..9 and advance local high watermark to 10.
