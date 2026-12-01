@@ -34,6 +34,7 @@ import software.amazon.awssdk.auth.credentials.AwsCredentialsProvider;
 import software.amazon.awssdk.auth.credentials.AwsSessionCredentials;
 import software.amazon.awssdk.auth.credentials.EnvironmentVariableCredentialsProvider;
 import software.amazon.awssdk.auth.credentials.StaticCredentialsProvider;
+import software.amazon.awssdk.core.retry.RetryMode;
 import software.amazon.awssdk.regions.Region;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -64,6 +65,7 @@ class S3StorageConfigTest {
         assertThat(config.s3ServiceEndpoint()).isNull();
         assertThat(config.apiCallTimeout()).isEqualTo(Duration.ofMillis(2000));
         assertThat(config.apiCallAttemptTimeout()).isEqualTo(Duration.ofMillis(1000));
+        assertThat(config.retryMode()).isEqualTo(RetryMode.STANDARD);
     }
 
     // - Credential provider scenarios
@@ -355,5 +357,30 @@ class S3StorageConfigTest {
         final S3StorageConfig config = new S3StorageConfig(configs);
         assertThat(config.credentialsProvider())
             .isInstanceOf(StaticCredentialsProvider.class);
+    }
+
+    @Test
+    void retryModeConfig() {
+        final var standard = new S3StorageConfig(Map.of(
+            "s3.bucket.name", BUCKET_NAME,
+            "s3.region", TEST_REGION.id(),
+            "s3.retry.mode", "standard"
+        ));
+        assertThat(standard.retryMode()).isEqualTo(RetryMode.STANDARD);
+
+        final var adaptive = new S3StorageConfig(Map.of(
+            "s3.bucket.name", BUCKET_NAME,
+            "s3.region", TEST_REGION.id(),
+            "s3.retry.mode", "ADAPTIVE_V2"
+        ));
+        assertThat(adaptive.retryMode()).isEqualTo(RetryMode.ADAPTIVE_V2);
+
+        assertThatThrownBy(() -> new S3StorageConfig(Map.of(
+            "s3.bucket.name", BUCKET_NAME,
+            "s3.region", TEST_REGION.id(),
+            "s3.retry.mode", "invalid"
+        )))
+            .isInstanceOf(ConfigException.class)
+            .hasMessageContaining("s3.retry.mode");
     }
 }
