@@ -51,10 +51,11 @@ jobs:
         # --build-cache:  Let Gradle restore the build cache
         # --info:         For now, we'll generate lots of logs while setting up the GH Actions
         # --no-scan:      Validate does not upload a Develocity build scan
-        # -PcommitId:     Keep the Git SHA out of JARs so build-cache keys stay stable across commits
+        # -PcommitId, -PinklessTag: Keep the Git SHA out of version files and JARs so build-cache keys stay stable across commits
         run: |
           ./gradlew --build-cache --info --no-scan \
             -PcommitId=xxxxxxxxxxxxxxxx \
+            -PinklessTag=unknown \
             check -x test -x generateJooqClasses
 
       - name: Gen docs
@@ -189,6 +190,7 @@ jobs:
             -PmaxQuarantineTestRetries=3 -PmaxQuarantineTestRetryFailures=0
             -Pkafka.test.xml.output.dir=${{ matrix.java }}-${{ matrix.shard }}
             -PcommitId=xxxxxxxxxxxxxxxx
+            -PinklessTag=unknown
           # Inkless-owned tests run without retries so we catch our own flakiness.
           INKLESS_RETRY_ARGS: -PmaxTestRetries=0
           # Kafka-owned tests are retried to tolerate known upstream flakiness.
