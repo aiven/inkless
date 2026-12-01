@@ -306,9 +306,10 @@ phase_merge() {
     fi
 
     # Attempt merge
-    MERGE_MSG="merge: apache/kafka trunk"
+    # Keep in sync with "Merge commit message" in README.md.
+    MERGE_MSG="merge: apache/kafka trunk $(git rev-parse --short=10 "$TARGET_COMMIT")"
     if [[ -n "$BEFORE_VERSION" ]]; then
-        MERGE_MSG="merge: apache/kafka trunk before ${APACHE_REMOTE}/${BEFORE_VERSION} diverged"
+        MERGE_MSG="${MERGE_MSG} (before ${BEFORE_VERSION} branch)"
     fi
 
     if git merge "$TARGET_COMMIT" -m "$MERGE_MSG" --no-edit --no-ff; then
@@ -394,7 +395,7 @@ analyze_conflicts() {
         echo ""
         log_error "Please resolve these conflicts manually, then run:"
         log_error "  git add <resolved-files>"
-        log_error "  git commit"
+        log_error "  git commit --no-edit    # keeps the message: ${MERGE_MSG}"
         log_error "After committing, you can re-run ./inkless-sync/main-sync.sh to continue."
         exit 1
     fi

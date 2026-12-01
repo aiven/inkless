@@ -130,7 +130,7 @@ git diff [previous-sync-branch]..HEAD --stat
 ### Commits Created
 | Type | Count | Example |
 |------|-------|---------|
-| merge: | 1 | `merge: apache/kafka trunk before X.Y` |
+| merge: | 1 | `merge: apache/kafka trunk <target-sha> (before X.Y branch)` |
 | sync(config): | | |
 | sync(compile): | | |
 | sync(test): | | |

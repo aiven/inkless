@@ -127,7 +127,8 @@ Complete the merge commit.
 
 1. Verify all conflicts are resolved: git diff --name-only --diff-filter=U
 2. If clean, create merge commit:
-   git commit -m "merge: apache/kafka trunk [TARGET_INFO]"
+   git commit -m "merge: apache/kafka trunk <target-sha> (before X.Y branch)"
+   (Omit "(before X.Y branch)" when the target is trunk HEAD. See "Merge commit message" in README.md.)
 3. Show commit summary
 
 Report any remaining issues.
