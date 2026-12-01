@@ -304,3 +304,19 @@ jobs:
           compression-level: 9
           if-no-files-found: ignore
 
+  # Single check for branch rules: it reports one fixed name, whatever the test matrix is.
+  result:
+    name: Inkless CI result
+    if: always()
+    needs: [ validate, inkless-version-tag, test ]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check the results of the required jobs
+        env:
+          NEEDS: ${{ toJson(needs) }}
+        run: |
+          echo "$NEEDS" | jq -r 'to_entries[] | "\(.key): \(.value.result)"'
+          if echo "$NEEDS" | jq -e 'any(.[]; .result != "success")' > /dev/null; then
+            echo "A required job did not succeed."
+            exit 1
+          fi
