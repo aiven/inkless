@@ -76,12 +76,12 @@ public class AppInfoParserTest {
         assertNull(metrics.metric(metrics.metricName("kafka-version", "app-info")));
     }
 
-    // INKLESS: without a baked kafka-version.properties on the test classpath the inkless
-    // tag defaults to "unknown" and the --version suffix is suppressed.
+    // INKLESS: pass the tag as an argument, because the baked tag changes with the build.
     @Test
-    public void testInklessTagDefaultsToUnknownAndSuppressesSuffix() {
-        assertEquals(AppInfoParser.DEFAULT_VALUE, AppInfoParser.getInklessTag());
-        assertEquals("", AppInfoParser.getInklessTagSuffix());
+    public void testInklessTagSuffixSuppressedWithoutTag() {
+        assertEquals("", AppInfoParser.inklessTagSuffix(AppInfoParser.DEFAULT_VALUE));
+        assertEquals("", AppInfoParser.inklessTagSuffix(""));
+        assertEquals(" (Inkless:inkless-4.3.2-0.51)", AppInfoParser.inklessTagSuffix("inkless-4.3.2-0.51"));
     }
 
     @Test
