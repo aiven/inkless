@@ -25,8 +25,12 @@ import org.apache.kafka.common.utils.Time;
 
 import org.jooq.DSLContext;
 import org.jooq.SQLDialect;
+import org.jooq.generated.enums.FileStateT;
 import org.jooq.generated.udt.DeleteRecordsResponseV1;
+import org.jooq.generated.udt.EnforceRetentionResponseV1;
 import org.jooq.generated.udt.records.DeleteRecordsRequestV1Record;
+import org.jooq.generated.udt.records.EnforceRetentionRequestV1Record;
+import org.jooq.generated.udt.records.EnforceRetentionResponseV1Record;
 import org.jooq.impl.DSL;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
@@ -59,6 +63,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.awaitility.Awaitility.await;
 import static org.jooq.generated.Tables.BATCHES;
 import static org.jooq.generated.Tables.DELETE_RECORDS_V1;
+import static org.jooq.generated.Tables.ENFORCE_RETENTION_V2;
 import static org.jooq.generated.Tables.LOGS;
 
 /**
@@ -243,6 +248,82 @@ class EnforceRetentionJobTest {
         assertThat(job.call()).containsExactly(
             EnforceRetentionResponse.success(3, BATCH_1_SIZE + BATCH_2_SIZE + BATCH_3_SIZE, HIGH_WATERMARK));
         assertThat(logStartOffset(partition)).isEqualTo(HIGH_WATERMARK);
+    }
+
+    /**
+     * Brokers from inkless-release-0.44 enforce retention for every partition in one call. That call
+     * must not hold a files row lock from one partition while it waits for the logs row of the next,
+     * or it deadlocks with a client delete that holds the second logs row and needs the same file.
+     */
+    @Test
+    void multiPartitionEnforceDoesNotDeadlockWithConcurrentDelete() throws Exception {
+        final TopicIdPartition first = new TopicIdPartition(TOPIC_ID_0, 0, TOPIC_0);
+        final TopicIdPartition second = new TopicIdPartition(TOPIC_ID_0, 1, TOPIC_0);
+        final String objectKey = "obj-shared";
+        new CommitFileJob(
+            time,
+            pgContainer.getJooqCtx(),
+            objectKey,
+            ObjectFormat.WRITE_AHEAD_MULTI_SEGMENT,
+            BROKER_ID,
+            FILE_SIZE,
+            List.of(
+                CommitBatchRequest.of(0, first, 0, BATCH_1_SIZE, 0, BATCH_1_RECORDS - 1, time.milliseconds(), TimestampType.CREATE_TIME),
+                CommitBatchRequest.of(1, second, BATCH_1_SIZE, BATCH_2_SIZE, 0, BATCH_2_RECORDS - 1, time.milliseconds(), TimestampType.CREATE_TIME)
+            ),
+            durationCallback
+        ).call();
+
+        final ExecutorService executor = Executors.newSingleThreadExecutor();
+        try (Connection deleteConn = pgContainer.getDataSource().getConnection()) {
+            deleteConn.setAutoCommit(false);
+            final DSLContext deleteCtx = DSL.using(deleteConn, SQLDialect.POSTGRES);
+            deleteCtx.selectFrom(LOGS)
+                .where(LOGS.TOPIC_ID.eq(second.topicId()).and(LOGS.PARTITION.eq(second.partition())))
+                .forUpdate()
+                .fetch();
+            final int deletePid = deleteCtx.resultQuery("SELECT pg_backend_pid()").fetchOne(0, Integer.class);
+
+            final EnforceRetentionRequestV1Record[] requests = {
+                new EnforceRetentionRequestV1Record(first.topicId(), first.partition(), 0L, -1L),
+                new EnforceRetentionRequestV1Record(second.topicId(), second.partition(), 0L, -1L)
+            };
+            final Future<List<EnforceRetentionResponseV1Record>> enforce = executor.submit(() ->
+                pgContainer.getJooqCtx().transactionResult(conf -> conf.dsl().select(
+                        EnforceRetentionResponseV1.TOPIC_ID,
+                        EnforceRetentionResponseV1.PARTITION,
+                        EnforceRetentionResponseV1.ERROR,
+                        EnforceRetentionResponseV1.BATCHES_DELETED,
+                        EnforceRetentionResponseV1.BYTES_DELETED,
+                        EnforceRetentionResponseV1.LOG_START_OFFSET
+                    ).from(ENFORCE_RETENTION_V2.call(TimeUtils.now(time), requests, 0))
+                    .fetchInto(EnforceRetentionResponseV1Record.class)));
+
+            await().atMost(30, TimeUnit.SECONDS)
+                .pollInterval(20, TimeUnit.MILLISECONDS)
+                .until(() -> enforce.isDone() || isBlockedBy(deletePid));
+
+            deleteCtx.select(DeleteRecordsResponseV1.ERROR)
+                .from(DELETE_RECORDS_V1.call(
+                    TimeUtils.now(time),
+                    new DeleteRecordsRequestV1Record[] {
+                        new DeleteRecordsRequestV1Record(second.topicId(), second.partition(), BATCH_2_RECORDS)
+                    }))
+                .fetch();
+            deleteConn.commit();
+
+            assertThat(enforce.get(30, TimeUnit.SECONDS))
+                .extracting(EnforceRetentionResponseV1Record::getError)
+                .containsOnlyNulls();
+        } finally {
+            executor.shutdownNow();
+        }
+
+        assertThat(DBUtils.getAllBatches(pgContainer.getDataSource())).isEmpty();
+        assertThat(DBUtils.getAllFiles(pgContainer.getDataSource()))
+            .filteredOn(file -> objectKey.equals(file.getObjectKey()))
+            .singleElement()
+            .satisfies(file -> assertThat(file.getState()).isEqualTo(FileStateT.deleting));
     }
 
     /**

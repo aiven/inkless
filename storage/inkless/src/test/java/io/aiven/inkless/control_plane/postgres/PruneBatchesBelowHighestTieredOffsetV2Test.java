@@ -22,12 +22,18 @@ import org.apache.kafka.common.Uuid;
 import org.apache.kafka.common.record.TimestampType;
 import org.apache.kafka.common.utils.Time;
 
+import org.jooq.DSLContext;
+import org.jooq.SQLDialect;
+import org.jooq.generated.enums.FileStateT;
 import org.jooq.generated.enums.PruneBatchesBelowHighestTieredOffsetErrorV1;
 import org.jooq.generated.tables.records.BatchesRecord;
 import org.jooq.generated.tables.records.LogsRecord;
+import org.jooq.generated.udt.DeleteRecordsResponseV1;
 import org.jooq.generated.udt.PruneBatchesBelowHighestTieredOffsetResponseV2;
+import org.jooq.generated.udt.records.DeleteRecordsRequestV1Record;
 import org.jooq.generated.udt.records.PruneBatchesBelowHighestTieredOffsetRequestV1Record;
 import org.jooq.generated.udt.records.PruneBatchesBelowHighestTieredOffsetResponseV2Record;
+import org.jooq.impl.DSL;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -40,9 +46,15 @@ import org.mockito.quality.Strictness;
 import org.testcontainers.junit.jupiter.Container;
 import org.testcontainers.junit.jupiter.Testcontainers;
 
+import java.sql.Connection;
+import java.sql.SQLException;
 import java.time.Instant;
 import java.util.List;
 import java.util.Set;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.TimeUnit;
 import java.util.function.Consumer;
 import java.util.stream.Collectors;
 
@@ -56,6 +68,8 @@ import io.aiven.inkless.test_utils.PostgreSQLTestContainer;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.tuple;
+import static org.awaitility.Awaitility.await;
+import static org.jooq.generated.Tables.DELETE_RECORDS_V1;
 import static org.jooq.generated.Tables.PRUNE_BATCHES_BELOW_HIGHEST_TIERED_OFFSET_V2;
 import static org.jooq.generated.tables.Logs.LOGS;
 
@@ -237,6 +251,82 @@ class PruneBatchesBelowHighestTieredOffsetV2Test {
             assertThat(r.getLogStartOffset()).isEqualTo(10L);
         });
         assertThat(DBUtils.getAllBatches(pgContainer.getDataSource())).isEmpty();
+    }
+
+    /**
+     * Brokers from inkless-release-0.44 prune every partition in one call. That call must not hold a
+     * files row lock from one partition while it waits for the logs row of the next, or it deadlocks
+     * with a client delete that holds the second logs row and needs the same file.
+     */
+    @Test
+    void multiRequestPruneDoesNotDeadlockWithConcurrentDelete() throws Exception {
+        final Uuid otherTopicId = new Uuid(0x3L, 0x4L);
+        final TopicIdPartition first = new TopicIdPartition(otherTopicId, 0, "t-prune-deadlock");
+        final TopicIdPartition second = new TopicIdPartition(otherTopicId, 1, "t-prune-deadlock");
+        new TopicsAndPartitionsCreateJob(
+            Time.SYSTEM,
+            pgContainer.getJooqCtx(),
+            Set.of(new CreateTopicAndPartitionsRequest(otherTopicId, "t-prune-deadlock", 2)),
+            durationCallback
+        ).run();
+        final String objectKey = "obj-prune-shared";
+        new CommitFileJob(
+            time,
+            pgContainer.getJooqCtx(),
+            objectKey,
+            ObjectFormat.WRITE_AHEAD_MULTI_SEGMENT,
+            BROKER_ID,
+            200,
+            List.of(
+                CommitBatchRequest.of(0, first, 0, 100, 0L, 9L, 1000L, TimestampType.CREATE_TIME),
+                CommitBatchRequest.of(1, second, 100, 100, 0L, 9L, 1000L, TimestampType.CREATE_TIME)
+            ),
+            durationCallback
+        ).call();
+
+        final ExecutorService executor = Executors.newSingleThreadExecutor();
+        try (Connection deleteConn = pgContainer.getDataSource().getConnection()) {
+            deleteConn.setAutoCommit(false);
+            final DSLContext deleteCtx = DSL.using(deleteConn, SQLDialect.POSTGRES);
+            deleteCtx.selectFrom(LOGS)
+                .where(LOGS.TOPIC_ID.eq(second.topicId()).and(LOGS.PARTITION.eq(second.partition())))
+                .forUpdate()
+                .fetch();
+            final int deletePid = deleteCtx.resultQuery("SELECT pg_backend_pid()").fetchOne(0, Integer.class);
+
+            final Future<List<PruneBatchesBelowHighestTieredOffsetResponseV2Record>> prune = executor.submit(() ->
+                pruneDirect(
+                    List.of(
+                        new PruneBatchesBelowHighestTieredOffsetRequestV1Record(first.topicId(), first.partition(), 9L),
+                        new PruneBatchesBelowHighestTieredOffsetRequestV1Record(second.topicId(), second.partition(), 9L)
+                    ),
+                    0));
+
+            await().atMost(30, TimeUnit.SECONDS)
+                .pollInterval(20, TimeUnit.MILLISECONDS)
+                .until(() -> prune.isDone() || isBlockedBy(deletePid));
+
+            deleteCtx.select(DeleteRecordsResponseV1.ERROR)
+                .from(DELETE_RECORDS_V1.call(
+                    Instant.EPOCH,
+                    new DeleteRecordsRequestV1Record[] {
+                        new DeleteRecordsRequestV1Record(second.topicId(), second.partition(), 10L)
+                    }))
+                .fetch();
+            deleteConn.commit();
+
+            assertThat(prune.get(30, TimeUnit.SECONDS))
+                .extracting(PruneBatchesBelowHighestTieredOffsetResponseV2Record::getError)
+                .containsOnly(PruneBatchesBelowHighestTieredOffsetErrorV1.none);
+        } finally {
+            executor.shutdownNow();
+        }
+
+        assertThat(DBUtils.getAllBatches(pgContainer.getDataSource())).isEmpty();
+        assertThat(DBUtils.getAllFiles(pgContainer.getDataSource()))
+            .filteredOn(file -> objectKey.equals(file.getObjectKey()))
+            .singleElement()
+            .satisfies(file -> assertThat(file.getState()).isEqualTo(FileStateT.deleting));
     }
 
     @AfterEach
@@ -438,6 +528,18 @@ class PruneBatchesBelowHighestTieredOffsetV2Test {
         assertThat(response.getLogStartOffset()).isNull();
         assertThat(DBUtils.getAllLogs(pgContainer.getDataSource()).stream()
             .noneMatch(r -> r.getTopicId().equals(UNKNOWN_TOPIC_ID))).isTrue();
+    }
+
+    private boolean isBlockedBy(final int holderPid) {
+        try (Connection connection = pgContainer.getDataSource().getConnection()) {
+            final DSLContext ctx = DSL.using(connection, SQLDialect.POSTGRES);
+            final Integer blocked = ctx.resultQuery(
+                    "SELECT count(*) FROM pg_stat_activity WHERE " + holderPid + " = ANY(pg_blocking_pids(pid))")
+                .fetchOne(0, Integer.class);
+            return blocked != null && blocked > 0;
+        } catch (final SQLException e) {
+            throw new RuntimeException(e);
+        }
     }
 
     private LogsRecord singleLog() {

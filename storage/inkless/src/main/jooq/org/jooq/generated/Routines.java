@@ -17,10 +17,12 @@ import org.jooq.generated.routines.DeleteBatchV1;
 import org.jooq.generated.routines.DeleteFilesV1;
 import org.jooq.generated.routines.DeleteTopicV1;
 import org.jooq.generated.routines.FlushCommitRunV2;
+import org.jooq.generated.routines.MarkEmptyAffectedFilesV1;
 import org.jooq.generated.routines.MarkFileToDeleteV1;
 import org.jooq.generated.tables.AdvanceCrossTierLogStartV1;
 import org.jooq.generated.tables.CommitFileV1;
 import org.jooq.generated.tables.CommitFileV2;
+import org.jooq.generated.tables.DeleteRecordsUnmarkedV1;
 import org.jooq.generated.tables.DeleteRecordsV1;
 import org.jooq.generated.tables.EnforceRetentionV1;
 import org.jooq.generated.tables.EnforceRetentionV2;
@@ -34,6 +36,7 @@ import org.jooq.generated.tables.PurgeDeletedLogsV1;
 import org.jooq.generated.tables.records.AdvanceCrossTierLogStartV1Record;
 import org.jooq.generated.tables.records.CommitFileV1Record;
 import org.jooq.generated.tables.records.CommitFileV2Record;
+import org.jooq.generated.tables.records.DeleteRecordsUnmarkedV1Record;
 import org.jooq.generated.tables.records.DeleteRecordsV1Record;
 import org.jooq.generated.tables.records.EnforceRetentionV1Record;
 import org.jooq.generated.tables.records.EnforceRetentionV2Record;
@@ -192,6 +195,19 @@ public class Routines {
         p.setArgTimestampType(argTimestampType);
         p.setArgLogAppendTimestamp(argLogAppendTimestamp);
         p.setArgBatchMaxTimestamp(argBatchMaxTimestamp);
+
+        p.execute(configuration);
+    }
+
+    /**
+     * Call <code>mark_empty_affected_files_v1</code>
+     */
+    public static void markEmptyAffectedFilesV1(
+          Configuration configuration
+        , Instant argNow
+    ) {
+        MarkEmptyAffectedFilesV1 p = new MarkEmptyAffectedFilesV1();
+        p.setArgNow(argNow);
 
         p.execute(configuration);
     }
@@ -368,6 +384,46 @@ public class Routines {
             argFormat,
             argUploaderBrokerId,
             argFileSize,
+            argNow,
+            argRequests
+        );
+    }
+
+    /**
+     * Call <code>delete_records_unmarked_v1</code>.
+     */
+    public static Result<DeleteRecordsUnmarkedV1Record> deleteRecordsUnmarkedV1(
+          Configuration configuration
+        , Instant argNow
+        , DeleteRecordsRequestV1Record[] argRequests
+    ) {
+        return configuration.dsl().selectFrom(org.jooq.generated.tables.DeleteRecordsUnmarkedV1.DELETE_RECORDS_UNMARKED_V1.call(
+              argNow
+            , argRequests
+        )).fetch();
+    }
+
+    /**
+     * Get <code>delete_records_unmarked_v1</code> as a table.
+     */
+    public static DeleteRecordsUnmarkedV1 deleteRecordsUnmarkedV1(
+          Instant argNow
+        , DeleteRecordsRequestV1Record[] argRequests
+    ) {
+        return org.jooq.generated.tables.DeleteRecordsUnmarkedV1.DELETE_RECORDS_UNMARKED_V1.call(
+            argNow,
+            argRequests
+        );
+    }
+
+    /**
+     * Get <code>delete_records_unmarked_v1</code> as a table.
+     */
+    public static DeleteRecordsUnmarkedV1 deleteRecordsUnmarkedV1(
+          Field<Instant> argNow
+        , Field<DeleteRecordsRequestV1Record[]> argRequests
+    ) {
+        return org.jooq.generated.tables.DeleteRecordsUnmarkedV1.DELETE_RECORDS_UNMARKED_V1.call(
             argNow,
             argRequests
         );

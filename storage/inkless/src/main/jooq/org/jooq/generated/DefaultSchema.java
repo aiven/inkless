@@ -21,6 +21,7 @@ import org.jooq.generated.tables.AdvanceCrossTierLogStartV1;
 import org.jooq.generated.tables.Batches;
 import org.jooq.generated.tables.CommitFileV1;
 import org.jooq.generated.tables.CommitFileV2;
+import org.jooq.generated.tables.DeleteRecordsUnmarkedV1;
 import org.jooq.generated.tables.DeleteRecordsV1;
 import org.jooq.generated.tables.EnforceRetentionV1;
 import org.jooq.generated.tables.EnforceRetentionV2;
@@ -37,6 +38,7 @@ import org.jooq.generated.tables.PurgeDeletedLogsV1;
 import org.jooq.generated.tables.records.AdvanceCrossTierLogStartV1Record;
 import org.jooq.generated.tables.records.CommitFileV1Record;
 import org.jooq.generated.tables.records.CommitFileV2Record;
+import org.jooq.generated.tables.records.DeleteRecordsUnmarkedV1Record;
 import org.jooq.generated.tables.records.DeleteRecordsV1Record;
 import org.jooq.generated.tables.records.EnforceRetentionV1Record;
 import org.jooq.generated.tables.records.EnforceRetentionV2Record;
@@ -278,6 +280,51 @@ public class DefaultSchema extends SchemaImpl {
             argFormat,
             argUploaderBrokerId,
             argFileSize,
+            argNow,
+            argRequests
+        );
+    }
+
+    /**
+     * The table <code>delete_records_unmarked_v1</code>.
+     */
+    public final DeleteRecordsUnmarkedV1 DELETE_RECORDS_UNMARKED_V1 = DeleteRecordsUnmarkedV1.DELETE_RECORDS_UNMARKED_V1;
+
+    /**
+     * Call <code>delete_records_unmarked_v1</code>.
+     */
+    public static Result<DeleteRecordsUnmarkedV1Record> DELETE_RECORDS_UNMARKED_V1(
+          Configuration configuration
+        , Instant argNow
+        , DeleteRecordsRequestV1Record[] argRequests
+    ) {
+        return configuration.dsl().selectFrom(org.jooq.generated.tables.DeleteRecordsUnmarkedV1.DELETE_RECORDS_UNMARKED_V1.call(
+              argNow
+            , argRequests
+        )).fetch();
+    }
+
+    /**
+     * Get <code>delete_records_unmarked_v1</code> as a table.
+     */
+    public static DeleteRecordsUnmarkedV1 DELETE_RECORDS_UNMARKED_V1(
+          Instant argNow
+        , DeleteRecordsRequestV1Record[] argRequests
+    ) {
+        return org.jooq.generated.tables.DeleteRecordsUnmarkedV1.DELETE_RECORDS_UNMARKED_V1.call(
+            argNow,
+            argRequests
+        );
+    }
+
+    /**
+     * Get <code>delete_records_unmarked_v1</code> as a table.
+     */
+    public static DeleteRecordsUnmarkedV1 DELETE_RECORDS_UNMARKED_V1(
+          Field<Instant> argNow
+        , Field<DeleteRecordsRequestV1Record[]> argRequests
+    ) {
+        return org.jooq.generated.tables.DeleteRecordsUnmarkedV1.DELETE_RECORDS_UNMARKED_V1.call(
             argNow,
             argRequests
         );
@@ -806,6 +853,7 @@ public class DefaultSchema extends SchemaImpl {
             Batches.BATCHES,
             CommitFileV1.COMMIT_FILE_V1,
             CommitFileV2.COMMIT_FILE_V2,
+            DeleteRecordsUnmarkedV1.DELETE_RECORDS_UNMARKED_V1,
             DeleteRecordsV1.DELETE_RECORDS_V1,
             EnforceRetentionV1.ENFORCE_RETENTION_V1,
             EnforceRetentionV2.ENFORCE_RETENTION_V2,
