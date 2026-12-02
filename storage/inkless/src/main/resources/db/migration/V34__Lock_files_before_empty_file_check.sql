@@ -568,8 +568,6 @@ END;
 $$
 ;
 
--- Brokers from older releases still call this function during a rolling upgrade, so it takes the
--- same files lock as the delete records function.
 CREATE OR REPLACE FUNCTION prune_batches_below_highest_tiered_offset_v1(
     arg_now TIMESTAMP WITH TIME ZONE,
     arg_requests prune_batches_below_highest_tiered_offset_request_v1[]
@@ -681,8 +679,6 @@ BEGIN
             )::prune_batches_below_highest_tiered_offset_response_v1;
         END LOOP;
 
-        -- Locking per request would take files in request order, which can deadlock with the
-        -- functions that lock files in ascending ID order.
         PERFORM 1
         FROM files
         WHERE file_id = ANY(l_affected_file_ids)

@@ -253,11 +253,6 @@ class PruneBatchesBelowHighestTieredOffsetV2Test {
         assertThat(DBUtils.getAllBatches(pgContainer.getDataSource())).isEmpty();
     }
 
-    /**
-     * Brokers from inkless-release-0.44 prune every partition in one call. That call must not hold a
-     * files row lock from one partition while it waits for the logs row of the next, or it deadlocks
-     * with a client delete that holds the second logs row and needs the same file.
-     */
     @Test
     void multiRequestPruneDoesNotDeadlockWithConcurrentDelete() throws Exception {
         final Uuid otherTopicId = new Uuid(0x3L, 0x4L);

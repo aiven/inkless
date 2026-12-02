@@ -250,11 +250,6 @@ class EnforceRetentionJobTest {
         assertThat(logStartOffset(partition)).isEqualTo(HIGH_WATERMARK);
     }
 
-    /**
-     * Brokers from inkless-release-0.44 enforce retention for every partition in one call. That call
-     * must not hold a files row lock from one partition while it waits for the logs row of the next,
-     * or it deadlocks with a client delete that holds the second logs row and needs the same file.
-     */
     @Test
     void multiPartitionEnforceDoesNotDeadlockWithConcurrentDelete() throws Exception {
         final TopicIdPartition first = new TopicIdPartition(TOPIC_ID_0, 0, TOPIC_0);
