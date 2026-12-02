@@ -40,10 +40,11 @@ from kafkatest.utils import is_int_with_prefix
 
 
 def _enable_tiered_storage_classpath(kafka):
-    """Add the ``:storage`` test jar (containing ``LocalTieredStorage``)
-    to the broker classpath. ``kafka-run-class.sh`` neither scans
-    ``storage/build/libs/`` nor keeps ``*-test.jar`` files by default, so
-    we set ``INCLUDE_TEST_JARS=true`` and prepend the jar explicitly.
+    """Add the ``:storage`` test and test-fixtures jars to the broker
+    classpath. ``LocalTieredStorage`` lives in the test-fixtures jar.
+    ``kafka-run-class.sh`` neither scans ``storage/build/libs/`` nor keeps
+    ``*-test.jar`` files by default. The helper sets
+    ``INCLUDE_TEST_JARS=true`` and prepends the jars explicitly.
 
     Patched on the instance rather than via a ``KafkaService`` subclass
     because ducktape's ``render()`` resolves Jinja2 templates relative to
@@ -53,7 +54,7 @@ def _enable_tiered_storage_classpath(kafka):
 
     def _patched_start_cmd(node):
         kafka_home = kafka.path.home(node)
-        storage_test_libs = os.path.join(kafka_home, "storage", "build", "libs", "*-test.jar")
+        storage_test_libs = os.path.join(kafka_home, "storage", "build", "libs", "*-test*.jar")
         prefix = (
             "export INCLUDE_TEST_JARS=true; "
             "export CLASSPATH=\"$(echo %s 2>/dev/null | tr ' ' ':')${CLASSPATH:+:$CLASSPATH}\"; "
