@@ -3,7 +3,8 @@ name: Inkless Vale
 
 on:
   pull_request:
-    types: [opened, synchronize, ready_for_review, reopened]
+    # Draft PRs already run Vale, so ready_for_review would re-run the same SHA.
+    types: [opened, synchronize, reopened]
   push:
     branches:
       - "main"
