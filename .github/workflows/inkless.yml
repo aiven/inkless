@@ -6,9 +6,8 @@ on:
   push:
     branches:
       - 'main'
-      - 'inkless-4.*'
-      # Release-prep branches (inkless-4.x-0.y) get CI from their pull request.
-      - '!inkless-4.*-*'
+      # Match release branches (inkless-X.Y) only; release-prep and sync branches get CI from their PRs.
+      - 'inkless-[0-9]+.[0-9]+'
   pull_request:
     # Draft PRs already run the full workflow, so ready_for_review would re-run the same SHA.
     types: [ opened, synchronize, reopened ]
