@@ -24,12 +24,18 @@ import org.apache.kafka.common.record.TimestampType;
 import org.apache.kafka.common.record.internal.RecordBatch;
 import org.apache.kafka.common.utils.Time;
 
+import org.jooq.DSLContext;
+import org.jooq.SQLDialect;
 import org.jooq.generated.enums.FileStateT;
 import org.jooq.generated.tables.records.BatchesRecord;
 import org.jooq.generated.tables.records.FilesRecord;
 import org.jooq.generated.tables.records.LogsRecord;
+import org.jooq.generated.udt.DeleteRecordsResponseV1;
+import org.jooq.generated.udt.records.DeleteRecordsRequestV1Record;
+import org.jooq.impl.DSL;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.TestInfo;
 import org.junit.jupiter.api.extension.ExtendWith;
 import org.junit.jupiter.params.ParameterizedTest;
@@ -42,10 +48,16 @@ import org.mockito.quality.Strictness;
 import org.testcontainers.junit.jupiter.Container;
 import org.testcontainers.junit.jupiter.Testcontainers;
 
+import java.sql.Connection;
+import java.sql.SQLException;
 import java.time.Instant;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Set;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.TimeUnit;
 import java.util.function.Consumer;
 import java.util.stream.Stream;
 
@@ -60,6 +72,8 @@ import io.aiven.inkless.test_utils.InklessPostgreSQLContainer;
 import io.aiven.inkless.test_utils.PostgreSQLTestContainer;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.awaitility.Awaitility.await;
+import static org.jooq.generated.Tables.DELETE_RECORDS_V1;
 
 @Testcontainers
 @ExtendWith(MockitoExtension.class)
@@ -204,6 +218,65 @@ class DeleteRecordsJobTest {
             new FilesRecord(2L, objectKey2, FORMAT, FileReason.PRODUCE, FileStateT.uploaded, BROKER_ID, filesCommittedAt, null, (long) file2Size),  // not a single batch deleted from file 2
             new FilesRecord(3L, objectKey3, FORMAT, FileReason.PRODUCE, FileStateT.uploaded, BROKER_ID, filesCommittedAt, null, (long) file3Size)
         );
+    }
+
+    @Test
+    void interleavedDeletesMarkSharedFile() throws Exception {
+        final String objectKey = "shared-obj";
+        new CommitFileJob(
+            time, pgContainer.getJooqCtx(), objectKey, ObjectFormat.WRITE_AHEAD_MULTI_SEGMENT, BROKER_ID, 200,
+            List.of(
+                CommitBatchRequest.of(0, T0P0, 0, 100, 0, 11, 1000, TimestampType.CREATE_TIME),
+                CommitBatchRequest.of(0, T0P1, 100, 100, 0, 11, 1000, TimestampType.CREATE_TIME)
+            ), durationCallback
+        ).call();
+
+        final ExecutorService executor = Executors.newSingleThreadExecutor();
+        try (Connection firstConn = pgContainer.getDataSource().getConnection()) {
+            firstConn.setAutoCommit(false);
+            final DSLContext firstCtx = DSL.using(firstConn, SQLDialect.POSTGRES);
+            firstCtx.select(DeleteRecordsResponseV1.ERROR)
+                .from(DELETE_RECORDS_V1.call(
+                    TimeUtils.now(time),
+                    new DeleteRecordsRequestV1Record[] {
+                        new DeleteRecordsRequestV1Record(T0P0.topicId(), T0P0.partition(), 12L)
+                    }
+                ))
+                .fetch();
+
+            final int firstPid = firstCtx.resultQuery("SELECT pg_backend_pid()").fetchOne(0, Integer.class);
+            final Future<List<DeleteRecordsResponse>> second = executor.submit(() -> new DeleteRecordsJob(
+                time, pgContainer.getJooqCtx(), List.of(new DeleteRecordsRequest(T0P1, 12)), duration -> {}
+            ).call());
+
+            await().atMost(30, TimeUnit.SECONDS)
+                .pollInterval(20, TimeUnit.MILLISECONDS)
+                .until(() -> second.isDone() || isBlockedBy(firstPid));
+
+            firstConn.commit();
+            assertThat(second.get(30, TimeUnit.SECONDS))
+                .containsExactly(new DeleteRecordsResponse(Errors.NONE, 12));
+        } finally {
+            executor.shutdownNow();
+        }
+
+        assertThat(DBUtils.getAllBatches(pgContainer.getDataSource())).isEmpty();
+        assertThat(DBUtils.getAllFiles(pgContainer.getDataSource()))
+            .filteredOn(file -> objectKey.equals(file.getObjectKey()))
+            .singleElement()
+            .satisfies(file -> assertThat(file.getState()).isEqualTo(FileStateT.deleting));
+    }
+
+    private boolean isBlockedBy(final int holderPid) {
+        try (Connection connection = pgContainer.getDataSource().getConnection()) {
+            final DSLContext ctx = DSL.using(connection, SQLDialect.POSTGRES);
+            final Integer blocked = ctx.resultQuery(
+                    "SELECT count(*) FROM pg_stat_activity WHERE " + holderPid + " = ANY(pg_blocking_pids(pid))")
+                .fetchOne(0, Integer.class);
+            return blocked != null && blocked > 0;
+        } catch (final SQLException e) {
+            throw new RuntimeException(e);
+        }
     }
 
     private static Stream<Arguments> deleteRecordsFromMultipleTopicsParams() {
