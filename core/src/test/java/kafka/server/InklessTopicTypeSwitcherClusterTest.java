@@ -814,7 +814,16 @@ public class InklessTopicTypeSwitcherClusterTest {
                 new NewTopic(topic, 1, (short) 3)
                     .configs(Map.of(TopicConfig.DISKLESS_ENABLE_CONFIG, "false"))
             )).all().get(30, TimeUnit.SECONDS);
-            TopicMetadataProbe.awaitVisible(admin, topic);
+            // Wait until every replica creates its online partition and local log before flipping
+            // `diskless.enable=true`. Otherwise the leader can receive topic creation and
+            // `CLASSIC_TO_DISKLESS_SWITCH_PENDING` in one coalesced delta without a local log,
+            // triggering `ReplicaManager`'s missing-log guard and leaving the switch at `-2`.
+            final TopicPartition tp = new TopicPartition(topic, 0);
+            TestUtils.waitForCondition(
+                () -> cluster.brokers().values().stream()
+                    .allMatch(broker -> broker.replicaManager().onlinePartition(tp).isDefined()),
+                30_000,
+                "All brokers must host " + tp + " before starting the switch");
 
             alterTopicConfigWithIncrementalAlterConfigs(
                 admin, topic, Map.of(TopicConfig.DISKLESS_ENABLE_CONFIG, "true"));

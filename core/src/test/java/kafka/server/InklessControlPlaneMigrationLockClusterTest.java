@@ -18,6 +18,7 @@ package kafka.server;
 
 import org.apache.kafka.clients.CommonClientConfigs;
 import org.apache.kafka.clients.admin.Admin;
+import org.apache.kafka.clients.admin.CreateTopicsResult;
 import org.apache.kafka.clients.admin.DescribeClusterOptions;
 import org.apache.kafka.clients.admin.NewTopic;
 import org.apache.kafka.clients.consumer.ConsumerConfig;
@@ -222,11 +223,18 @@ public class InklessControlPlaneMigrationLockClusterTest {
     /** Creates the diskless topic, and the classic topic with its only replica on {@code classicBrokerId}. */
     private Uuid createTopics(final String classicTopic, final int classicBrokerId) throws Exception {
         try (Admin admin = Admin.create(Map.of(CommonClientConfigs.BOOTSTRAP_SERVERS_CONFIG, cluster.bootstrapServers()))) {
-            admin.createTopics(List.of(
+            final CreateTopicsResult created = admin.createTopics(List.of(
                 new NewTopic(TOPIC_NAME, 1, (short) 1).configs(Map.of(TopicConfig.DISKLESS_ENABLE_CONFIG, "true")),
-                new NewTopic(classicTopic, Map.of(0, List.of(classicBrokerId))))).all().get(30, TimeUnit.SECONDS);
-            return admin.describeTopics(List.of(TOPIC_NAME)).allTopicNames().get(30, TimeUnit.SECONDS)
-                .get(TOPIC_NAME).topicId();
+                new NewTopic(classicTopic, Map.of(0, List.of(classicBrokerId)))));
+            created.all().get(30, TimeUnit.SECONDS);
+            final Uuid topicId = created.topicId(TOPIC_NAME).get(30, TimeUnit.SECONDS);
+            // `createTopics` returns once the controller commits the topics, before brokers apply
+            // the metadata delta. Wait for every broker so follow-up requests don't race metadata.
+            TestUtils.waitForCondition(() -> cluster.brokers().values().stream().allMatch(broker -> {
+                final var topics = broker.metadataCache().currentImage().topics();
+                return topics.getTopic(TOPIC_NAME) != null && topics.getTopic(classicTopic) != null;
+            }), 30_000, "Both topics must appear in every broker's metadata cache");
+            return topicId;
         }
     }
 
