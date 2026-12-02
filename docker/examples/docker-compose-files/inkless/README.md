@@ -30,8 +30,8 @@ See [Releases](../../../../docs/inkless/RELEASES.md#docker-images) for all avail
 ## Diskless Tiered Storage Unification
 
 Test the TS unification features: managed replicas, classic-to-diskless switch, and TS consolidation. The Inkless image bundles the
-[Aiven Tiered Storage plugin](https://github.com/Aiven-Open/tiered-storage-for-apache-kafka) (v1.1.1) —
-no local plugin build required.
+[Aiven Tiered Storage plugin](https://github.com/Aiven-Open/tiered-storage-for-apache-kafka) (v1.2.1), so
+you don't need a local plugin build.
 
 ### Quick start
 
