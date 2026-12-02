@@ -138,6 +138,21 @@ RUN mkdir -p /opt/tiered-storage-plugin/core /opt/tiered-storage-plugin/s3 && \
     tar xzf /tmp/s3.tgz -C /opt/tiered-storage-plugin/s3 --strip-components=1 && \
     rm /tmp/*.tgz
 
+# The s3 plugin ships only the apache5 HTTP client, but the broker classpath
+# carries the AWS SDK apache-client. The SDK scans every SdkHttpService it can
+# see from the plugin class loader and fails on the broker's copy ("not a
+# subtype"). A plugin-local apache-client shadows the broker's copy.
+ARG ts_plugin_maven_url=https://repo1.maven.org/maven2
+RUN cd /opt/tiered-storage-plugin/s3 && \
+    for jar in \
+        software/amazon/awssdk/apache-client/2.57.8/apache-client-2.57.8.jar \
+        org/apache/httpcomponents/httpclient/4.5.13/httpclient-4.5.13.jar \
+        org/apache/httpcomponents/httpcore/4.4.16/httpcore-4.4.16.jar \
+        commons-codec/commons-codec/1.17.1/commons-codec-1.17.1.jar \
+        commons-logging/commons-logging/1.2/commons-logging-1.2.jar; do \
+      curl -fsSL --retry 5 --retry-delay 5 -O "${ts_plugin_maven_url}/${jar}" || exit 1; \
+    done
+
 # MinIO client (mc) for consolidation system tests that assert object movement
 # (diskless WAL -> tiered-storage prefix) in MinIO. Upstream MinIO no longer
 # publishes mc images or binaries, so this uses the pgsty community fork.
