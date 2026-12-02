@@ -21,9 +21,8 @@ on:
       - 'trunk'
       - '4.0'
       - 'main'
-      - 'inkless-4.*'
-      # Release-prep and sync branches (inkless-4.x-0.y, inkless-4.x-sync-*) get CI from their PRs.
-      - '!inkless-4.*-*'
+      # Match release branches (inkless-X.Y) only; release-prep and sync branches get CI from their PRs.
+      - 'inkless-[0-9]+.[0-9]+'
 
   schedule:
     - cron: '0 0 * * 6,0'    # Run on Saturday and Sunday at midnight UTC
