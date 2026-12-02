@@ -1992,7 +1992,8 @@ class ReplicaManager(val config: KafkaConfig,
   /**
    * For every successfully-deleted consolidating diskless partition in `response`, advance the
    * control-plane cross-tier earliest (`remote_log_start_offset`) to the requested delete offset and
-   * return a replacement result whose low watermark is the stored value. `EARLIEST` is
+   * return a replacement result whose low watermark is the stored value. A delete below the current
+   * `EARLIEST` leaves it unchanged. `EARLIEST` is
    * `COALESCE(remote_log_start_offset, log_start_offset)`, so reporting the just-advanced (non-null)
    * `remote_log_start_offset` keeps the DeleteRecords low watermark and a subsequent
    * `ListOffsets(EARLIEST)` in agreement on every broker.
