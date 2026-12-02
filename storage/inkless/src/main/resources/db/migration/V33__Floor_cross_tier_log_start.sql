@@ -1,9 +1,8 @@
 -- Copyright (c) 2026 Aiven, Helsinki, Finland. https://aiven.io/
 
--- Replaces the cross-tier log start advance from V28__Soft_delete_logs.sql. The new version never stores a value
--- below the current EARLIEST. EARLIEST falls back to the WAL log start until the control plane stores the first
--- cross-tier value. A DeleteRecords request below the log start sends a lower offset, and storing it moves
--- EARLIEST below the first stored batch.
+-- Never store a cross-tier log start below the current EARLIEST, which falls back to the WAL log start until the
+-- first cross-tier value arrives. A DeleteRecords below the log start would otherwise move EARLIEST below the
+-- first stored batch.
 CREATE OR REPLACE FUNCTION advance_cross_tier_log_start_v1(
     arg_requests advance_cross_tier_log_start_request_v1[]
 )
@@ -15,7 +14,7 @@ BEGIN
     FOR l_request IN
         SELECT *
         FROM unnest(arg_requests)
-        ORDER BY topic_id, partition  -- ordering is important to prevent deadlocks
+        ORDER BY topic_id, partition  -- fixed lock order prevents deadlocks
     LOOP
         SELECT *
         FROM logs

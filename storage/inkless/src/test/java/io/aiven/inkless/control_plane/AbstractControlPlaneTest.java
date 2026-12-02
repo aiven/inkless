@@ -2113,7 +2113,6 @@ public abstract class AbstractControlPlaneTest {
 
             final long deletedUpTo = classicLogStart - 5;
             controlPlane.deleteRecords(List.of(new DeleteRecordsRequest(tidp, deletedUpTo)));
-            // The broker sends the requested offset even when the delete is a no-op below the log start.
             assertThat(controlPlane.advanceCrossTierLogStartOffset(List.of(
                 new AdvanceCrossTierLogStartOffsetRequest(topicId, 0, deletedUpTo)
             ))).containsExactly(AdvanceCrossTierLogStartOffsetResponse.success(classicLogStart));
