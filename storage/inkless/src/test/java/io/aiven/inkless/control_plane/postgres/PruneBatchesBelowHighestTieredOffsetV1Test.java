@@ -28,7 +28,9 @@ import org.jooq.generated.enums.FileStateT;
 import org.jooq.generated.enums.PruneBatchesBelowHighestTieredOffsetErrorV1;
 import org.jooq.generated.tables.records.BatchesRecord;
 import org.jooq.generated.tables.records.LogsRecord;
+import org.jooq.generated.udt.DeleteRecordsResponseV1;
 import org.jooq.generated.udt.PruneBatchesBelowHighestTieredOffsetResponseV1;
+import org.jooq.generated.udt.records.DeleteRecordsRequestV1Record;
 import org.jooq.generated.udt.records.PruneBatchesBelowHighestTieredOffsetRequestV1Record;
 import org.jooq.generated.udt.records.PruneBatchesBelowHighestTieredOffsetResponseV1Record;
 import org.jooq.impl.DSL;
@@ -65,6 +67,8 @@ import io.aiven.inkless.test_utils.PostgreSQLTestContainer;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.awaitility.Awaitility.await;
+import static org.jooq.generated.Tables.DELETE_RECORDS_V1;
+import static org.jooq.generated.Tables.FILES;
 import static org.jooq.generated.Tables.PRUNE_BATCHES_BELOW_HIGHEST_TIERED_OFFSET_V1;
 
 @Testcontainers
@@ -361,6 +365,96 @@ class PruneBatchesBelowHighestTieredOffsetV1Test {
             .satisfies(file -> assertThat(file.getState()).isEqualTo(FileStateT.deleting));
     }
 
+    @Test
+    void multiRequestPruneLocksFilesInFileIdOrder() throws Exception {
+        final TopicIdPartition first = new TopicIdPartition(new Uuid(0xF1L, 0xF1L), 0, "t-prune-tier-first");
+        final TopicIdPartition second = new TopicIdPartition(new Uuid(0xF2L, 0xF2L), 0, "t-prune-tier-second");
+        new TopicsAndPartitionsCreateJob(
+            Time.SYSTEM,
+            pgContainer.getJooqCtx(),
+            Set.of(
+                new CreateTopicAndPartitionsRequest(first.topicId(), first.topic(), 1),
+                new CreateTopicAndPartitionsRequest(second.topicId(), second.topic(), 1)
+            ),
+            durationCallback
+        ).run();
+        final String lowerObjectKey = "obj-prune-lower";
+        final String higherObjectKey = "obj-prune-higher";
+        new CommitFileJob(
+            time,
+            pgContainer.getJooqCtx(),
+            lowerObjectKey,
+            ObjectFormat.WRITE_AHEAD_MULTI_SEGMENT,
+            BROKER_ID,
+            200,
+            List.of(
+                CommitBatchRequest.of(0, T0P0, 0, 100, 0L, 10L, 1000L, TimestampType.CREATE_TIME),
+                CommitBatchRequest.of(0, first, 100, 100, 0L, 10L, 1000L, TimestampType.CREATE_TIME)
+            ),
+            durationCallback
+        ).call();
+        new CommitFileJob(
+            time,
+            pgContainer.getJooqCtx(),
+            higherObjectKey,
+            ObjectFormat.WRITE_AHEAD_MULTI_SEGMENT,
+            BROKER_ID,
+            100,
+            List.of(CommitBatchRequest.of(0, second, 0, 100, 0L, 10L, 1000L, TimestampType.CREATE_TIME)),
+            durationCallback
+        ).call();
+        final long lowerFileId = fileId(lowerObjectKey);
+        final long higherFileId = fileId(higherObjectKey);
+        assertThat(lowerFileId).isLessThan(higherFileId);
+
+        final ExecutorService executor = Executors.newSingleThreadExecutor();
+        try (Connection holderConn = pgContainer.getDataSource().getConnection()) {
+            holderConn.setAutoCommit(false);
+            final DSLContext holderCtx = DSL.using(holderConn, SQLDialect.POSTGRES);
+            holderCtx.select(DeleteRecordsResponseV1.ERROR)
+                .from(DELETE_RECORDS_V1.call(
+                    Instant.EPOCH,
+                    new DeleteRecordsRequestV1Record[] {
+                        new DeleteRecordsRequestV1Record(T0P0.topicId(), T0P0.partition(), 11L)
+                    }
+                ))
+                .fetch();
+
+            final int holderPid = holderCtx.resultQuery("SELECT pg_backend_pid()").fetchOne(0, Integer.class);
+            final Future<List<PruneBatchesBelowHighestTieredOffsetResponseV1Record>> prune = executor.submit(() ->
+                pgContainer.getJooqCtx().transactionResult(conf -> pruneV1On(conf.dsl(),
+                    new PruneBatchesBelowHighestTieredOffsetRequestV1Record(second.topicId(), second.partition(), 10L),
+                    new PruneBatchesBelowHighestTieredOffsetRequestV1Record(first.topicId(), first.partition(), 10L)
+                )));
+
+            await().atMost(30, TimeUnit.SECONDS)
+                .pollInterval(20, TimeUnit.MILLISECONDS)
+                .until(() -> prune.isDone() || isBlockedBy(holderPid));
+
+            holderCtx.selectOne().from(FILES).where(FILES.FILE_ID.eq(higherFileId)).forUpdate().fetch();
+            holderConn.commit();
+            assertThat(prune.get(30, TimeUnit.SECONDS))
+                .extracting(PruneBatchesBelowHighestTieredOffsetResponseV1Record::getError)
+                .containsOnly(PruneBatchesBelowHighestTieredOffsetErrorV1.none);
+        } finally {
+            executor.shutdownNow();
+        }
+
+        assertThat(DBUtils.getAllBatches(pgContainer.getDataSource())).isEmpty();
+        assertThat(DBUtils.getAllFiles(pgContainer.getDataSource()))
+            .filteredOn(file -> Set.of(lowerObjectKey, higherObjectKey).contains(file.getObjectKey()))
+            .hasSize(2)
+            .allSatisfy(file -> assertThat(file.getState()).isEqualTo(FileStateT.deleting));
+    }
+
+    private long fileId(final String objectKey) {
+        return DBUtils.getAllFiles(pgContainer.getDataSource()).stream()
+            .filter(file -> objectKey.equals(file.getObjectKey()))
+            .findFirst()
+            .orElseThrow()
+            .getFileId();
+    }
+
     private PruneBatchesBelowHighestTieredOffsetResponseV1Record pruneV1(final TopicIdPartition partition,
                                                                        final long highestTieredOffset) {
         return pgContainer.getJooqCtx().transactionResult(conf -> pruneV1On(conf.dsl(), partition, highestTieredOffset));
@@ -369,19 +463,24 @@ class PruneBatchesBelowHighestTieredOffsetV1Test {
     private PruneBatchesBelowHighestTieredOffsetResponseV1Record pruneV1On(final DSLContext ctx,
                                                                          final TopicIdPartition partition,
                                                                          final long highestTieredOffset) {
-        final PruneBatchesBelowHighestTieredOffsetRequestV1Record[] requests = {
+        final List<PruneBatchesBelowHighestTieredOffsetResponseV1Record> responses = pruneV1On(ctx,
             new PruneBatchesBelowHighestTieredOffsetRequestV1Record(
-                partition.topicId(), partition.partition(), highestTieredOffset)
-        };
-        final List<PruneBatchesBelowHighestTieredOffsetResponseV1Record> responses = ctx.select(
+                partition.topicId(), partition.partition(), highestTieredOffset));
+        assertThat(responses).hasSize(1);
+        return responses.get(0);
+    }
+
+    private List<PruneBatchesBelowHighestTieredOffsetResponseV1Record> pruneV1On(
+        final DSLContext ctx,
+        final PruneBatchesBelowHighestTieredOffsetRequestV1Record... requests
+    ) {
+        return ctx.select(
                 PruneBatchesBelowHighestTieredOffsetResponseV1.TOPIC_ID,
                 PruneBatchesBelowHighestTieredOffsetResponseV1.PARTITION,
                 PruneBatchesBelowHighestTieredOffsetResponseV1.LOG_START_OFFSET,
                 PruneBatchesBelowHighestTieredOffsetResponseV1.ERROR
             ).from(PRUNE_BATCHES_BELOW_HIGHEST_TIERED_OFFSET_V1.call(Instant.EPOCH, requests))
             .fetchInto(PruneBatchesBelowHighestTieredOffsetResponseV1Record.class);
-        assertThat(responses).hasSize(1);
-        return responses.get(0);
     }
 
     private boolean isBlockedBy(final int holderPid) {

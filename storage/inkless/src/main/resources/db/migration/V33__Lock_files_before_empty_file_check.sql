@@ -121,8 +121,8 @@ CREATE OR REPLACE FUNCTION prune_batches_below_highest_tiered_offset_v1(
     RETURNS SETOF prune_batches_below_highest_tiered_offset_response_v1 LANGUAGE plpgsql VOLATILE AS $$
 DECLARE
     l_request prune_batches_below_highest_tiered_offset_request_v1;
-    l_deleted_file_id BIGINT;
     l_deleted_file_ids BIGINT[];
+    l_affected_file_ids BIGINT[] = ARRAY[]::BIGINT[];
     l_deleted_bytes BIGINT;
     l_new_log_start_offset BIGINT;
     l_log logs%ROWTYPE;
@@ -182,17 +182,7 @@ BEGIN
             FROM deleted
             INTO l_deleted_bytes, l_deleted_file_ids;
 
-            PERFORM 1
-            FROM files
-            WHERE file_id = ANY(l_deleted_file_ids)
-            ORDER BY file_id
-            FOR UPDATE;
-
-            FOREACH l_deleted_file_id IN ARRAY l_deleted_file_ids LOOP
-                IF NOT EXISTS(SELECT 1 FROM batches WHERE file_id = l_deleted_file_id LIMIT 1) THEN
-                    PERFORM mark_file_to_delete_v1(arg_now, l_deleted_file_id);
-                END IF;
-            END LOOP;
+            l_affected_file_ids := l_affected_file_ids || l_deleted_file_ids;
 
             SELECT MIN(base_offset)
             FROM batches
@@ -234,6 +224,22 @@ BEGIN
                 'none'::prune_batches_below_highest_tiered_offset_error_v1
             )::prune_batches_below_highest_tiered_offset_response_v1;
         END LOOP;
+
+        -- Locking per request would take files in request order, which can deadlock with the
+        -- functions that lock files in ascending ID order.
+        PERFORM 1
+        FROM files
+        WHERE file_id = ANY(l_affected_file_ids)
+        ORDER BY file_id
+        FOR UPDATE;
+
+        PERFORM mark_file_to_delete_v1(arg_now, af.file_id)
+        FROM (SELECT DISTINCT unnest(l_affected_file_ids) AS file_id) AS af
+        WHERE NOT EXISTS (
+            SELECT 1
+            FROM batches AS b
+            WHERE b.file_id = af.file_id
+        );
     END IF;
 END;
 $$
