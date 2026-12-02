@@ -1029,6 +1029,82 @@ class ReplicaManagerInklessTest {
   }
 
   @Test
+  def testDeleteRecordsSwitchedConsolidatingPastSealAdvancesLeaderLocalLogStart(): Unit = {
+    val controlPlane = mock(classOf[ControlPlane])
+    when(controlPlane.deleteRecords(anyList())).thenReturn(util.List.of(CpDeleteRecordsResponse.success(150L)))
+    when(controlPlane.advanceCrossTierLogStartOffset(anyList()))
+      .thenReturn(util.List.of(AdvanceCrossTierLogStartOffsetResponse.success(150L)))
+    val replicaManager = createReplicaManager(
+      List(disklessTopicPartition.topic()),
+      controlPlane = Some(controlPlane),
+      topicIdMapping = Map(disklessTopicPartition.topic() -> disklessTopicPartition.topicId()),
+      disklessManagedReplicasEnabled = true,
+      disklessRemoteStorageConsolidationEnabled = true,
+      consolidatingDisklessTopics = Set(disklessTopicPartition.topic()),
+    )
+    try {
+      val partition = setupHybridLeaderPartition(replicaManager, disklessTopicPartition, localEndOffset = 200L)
+      when(replicaManager.inklessMetadataView().getClassicToDisklessStartOffset(disklessTopicPartition.topicPartition()))
+        .thenReturn(100L)
+
+      @volatile var responseData: Map[TopicPartition, DeleteRecordsResponseData.DeleteRecordsPartitionResult] = Map.empty
+      replicaManager.deleteRecords(
+        timeout = 0L,
+        offsetPerPartition = Map(disklessTopicPartition.topicPartition() -> 150L),
+        responseCallback = response => responseData = response,
+      )
+
+      waitUntilTrue(() => responseData.nonEmpty, "Switched consolidating delete records response was not completed")
+      assertEquals(Errors.NONE.code, responseData(disklessTopicPartition.topicPartition()).errorCode)
+      assertEquals(150L, responseData(disklessTopicPartition.topicPartition()).lowWatermark)
+      val log = partition.localLogOrException
+      assertEquals(150L, log.logStartOffset)
+      assertThrows(classOf[OffsetOutOfRangeException],
+        () => log.read(100L, Int.MaxValue, FetchIsolation.HIGH_WATERMARK, true))
+      verify(controlPlane, timeout(5000)).deleteRecords(anyList())
+      verify(controlPlane, timeout(5000)).advanceCrossTierLogStartOffset(anyList())
+    } finally {
+      replicaManager.shutdown(checkpointHW = false)
+    }
+  }
+
+  @Test
+  def testDeleteRecordsSwitchedConsolidatingPastLocalHighWatermarkCutsAtHighWatermark(): Unit = {
+    val controlPlane = mock(classOf[ControlPlane])
+    when(controlPlane.deleteRecords(anyList())).thenReturn(util.List.of(CpDeleteRecordsResponse.success(150L)))
+    when(controlPlane.advanceCrossTierLogStartOffset(anyList()))
+      .thenReturn(util.List.of(AdvanceCrossTierLogStartOffsetResponse.success(150L)))
+    val replicaManager = createReplicaManager(
+      List(disklessTopicPartition.topic()),
+      controlPlane = Some(controlPlane),
+      topicIdMapping = Map(disklessTopicPartition.topic() -> disklessTopicPartition.topicId()),
+      disklessManagedReplicasEnabled = true,
+      disklessRemoteStorageConsolidationEnabled = true,
+      consolidatingDisklessTopics = Set(disklessTopicPartition.topic()),
+    )
+    try {
+      val partition = setupHybridLeaderPartition(replicaManager, disklessTopicPartition, localEndOffset = 120L)
+      when(replicaManager.inklessMetadataView().getClassicToDisklessStartOffset(disklessTopicPartition.topicPartition()))
+        .thenReturn(100L)
+
+      @volatile var responseData: Map[TopicPartition, DeleteRecordsResponseData.DeleteRecordsPartitionResult] = Map.empty
+      replicaManager.deleteRecords(
+        timeout = 0L,
+        offsetPerPartition = Map(disklessTopicPartition.topicPartition() -> 150L),
+        responseCallback = response => responseData = response,
+      )
+
+      waitUntilTrue(() => responseData.nonEmpty, "Lagging switched consolidating delete records response was not completed")
+      assertEquals(Errors.NONE.code, responseData(disklessTopicPartition.topicPartition()).errorCode)
+      assertEquals(150L, responseData(disklessTopicPartition.topicPartition()).lowWatermark)
+      assertEquals(120L, partition.localLogOrException.logStartOffset)
+      verify(controlPlane, timeout(5000)).deleteRecords(anyList())
+    } finally {
+      replicaManager.shutdown(checkpointHW = false)
+    }
+  }
+
+  @Test
   def testDeleteRecordsConsolidatingOverridesLowWatermarkWithCrossTierEarliest(): Unit = {
     // For a hybrid consolidating delete (into the WAL) both legs run, but the reported low watermark
     // is the control-plane cross-tier earliest (advance), which may differ from the WAL log start.
