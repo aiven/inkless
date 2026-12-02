@@ -79,6 +79,7 @@ import org.mockito.{Answers, ArgumentCaptor, ArgumentMatchers, MockedConstructio
 
 import java.io.{ByteArrayInputStream, File, IOException}
 import java.net.InetAddress
+import java.nio.ByteBuffer
 import java.nio.charset.StandardCharsets
 import java.util
 import java.util.{Collections, Optional, OptionalInt, OptionalLong, Properties}
@@ -3808,6 +3809,106 @@ class ReplicaManagerInklessTest {
       assertEquals(1, result.size)
       val (_, partitionData) = result.head
       assertEquals(1024 - localRecords.sizeInBytes, partitionData.maxBytes)
+    } finally {
+      replicaManager.shutdown(checkpointHW = false)
+    }
+  }
+
+  @Test
+  def testBuildConsolidationSupplementFetchInfosSkipsWhenLocalReadEndsMidBatch(): Unit = {
+    val tp = disklessTopicPartition
+    // The local log grew past the log end offset captured at routing (20), so the last complete
+    // batch ends at 20 and passes the exhaustion guard. The byte budget cut the read inside the
+    // next batch, so the records end with a partial batch.
+    val supplements = mutable.HashMap(tp -> 20L)
+    def batch(baseOffset: Long) = MemoryRecords.withRecords(
+      2.toByte, baseOffset, Compression.NONE, TimestampType.CREATE_TIME, 123L, 0.toShort, 0, 0, false,
+      (0 until 10).map(i => new SimpleRecord(i, ("v" + i).getBytes())): _*)
+    val full = ByteBuffer.allocate(batch(0).sizeInBytes * 3)
+    Seq(0L, 10L, 20L).foreach(o => full.put(batch(o).buffer()))
+    full.flip()
+    val truncated = full.slice()
+    truncated.limit(truncated.limit() - 5)
+    val localRecords = MemoryRecords.readableRecords(truncated)
+    val fetchInfos = Seq(tp -> new PartitionData(tp.topicId(), 0L, 0L, 1024 * 1024, Optional.empty()))
+    val logReadResultMap = new util.HashMap[TopicIdPartition, LogReadResult]()
+    logReadResultMap.put(tp, new LogReadResult(
+      new FetchDataInfo(new LogOffsetMetadata(0L, 0L, 0), localRecords),
+      Optional.empty(), 0L, 0L, 0L, 0L, 0L, OptionalLong.empty(), Errors.NONE
+    ))
+
+    val replicaManager = createReplicaManager(List(tp.topic()))
+    try {
+      val result = replicaManager.buildConsolidationSupplementFetchInfos(supplements, fetchInfos, logReadResultMap)
+      assertTrue(result.isEmpty, s"Expected no supplement after a partial tail batch, got $result")
+    } finally {
+      replicaManager.shutdown(checkpointHW = false)
+    }
+  }
+
+  @Test
+  def testBuildConsolidationSupplementFetchInfosSkipsWhenFileRecordsEndsMidBatch(): Unit = {
+    val tp = disklessTopicPartition
+    val supplements = mutable.HashMap(tp -> 20L)
+    def batch(baseOffset: Long) = MemoryRecords.withRecords(
+      2.toByte, baseOffset, Compression.NONE, TimestampType.CREATE_TIME, 123L, 0.toShort, 0, 0, false,
+      (0 until 10).map(i => new SimpleRecord(i, ("v" + i).getBytes())): _*)
+    val full = ByteBuffer.allocate(batch(0).sizeInBytes * 3)
+    Seq(0L, 10L, 20L).foreach(o => full.put(batch(o).buffer()))
+    full.flip()
+    val fullRecords = MemoryRecords.readableRecords(full)
+    val twoBatchBytes = batch(0).sizeInBytes * 2
+    val fetchInfos = Seq(tp -> new PartitionData(tp.topicId(), 0L, 0L, 1024 * 1024, Optional.empty()))
+
+    val replicaManager = createReplicaManager(List(tp.topic()))
+    var fileRecords: FileRecords = null
+    try {
+      fileRecords = memoryRecordsToFileRecords(fullRecords)
+      // Check both a cut inside the batch body and a cut inside the batch header (fewer than 17 bytes).
+      for (sliceSize <- Seq(fileRecords.sizeInBytes - 5, twoBatchBytes + 8)) {
+        val slice = fileRecords.slice(0, sliceSize)
+        val logReadResultMap = new util.HashMap[TopicIdPartition, LogReadResult]()
+        logReadResultMap.put(tp, new LogReadResult(
+          new FetchDataInfo(new LogOffsetMetadata(0L, 0L, 0), slice),
+          Optional.empty(), 0L, 0L, 0L, 0L, 0L, OptionalLong.empty(), Errors.NONE
+        ))
+        val result = replicaManager.buildConsolidationSupplementFetchInfos(supplements, fetchInfos, logReadResultMap)
+        assertTrue(result.isEmpty, s"Expected no supplement for FileRecords slice of $sliceSize bytes, got $result")
+      }
+    } finally {
+      replicaManager.shutdown(checkpointHW = false)
+      if (fileRecords != null) fileRecords.close()
+    }
+  }
+
+  @Test
+  def testBuildConsolidationSupplementFetchInfosSkipsScanWhenIneligibleAndScansOnceWhenEligible(): Unit = {
+    val tp = disklessTopicPartition
+    val supplements = mutable.HashMap(tp -> 51L)
+    val replicaManager = createReplicaManager(List(tp.topic()))
+    try {
+      // Budget exhausted: remainingBytes == 0 must skip scanning batches.
+      val budgetExhaustedRecords = spy(singleRecordAt(50L))
+      val exhaustedInfos = Seq(tp -> new PartitionData(tp.topicId(), 50L, 0L, budgetExhaustedRecords.sizeInBytes, Optional.empty()))
+      val exhaustedMap = new util.HashMap[TopicIdPartition, LogReadResult]()
+      exhaustedMap.put(tp, logReadResult(budgetExhaustedRecords))
+      assertTrue(replicaManager.buildConsolidationSupplementFetchInfos(supplements, exhaustedInfos, exhaustedMap).isEmpty)
+      verify(budgetExhaustedRecords, never()).batches()
+
+      // Unusable local read: preferred read replica must skip scanning batches.
+      val redirectedRecords = spy(singleRecordAt(50L))
+      val eligibleInfos = Seq(tp -> new PartitionData(tp.topicId(), 50L, 0L, 1024, Optional.empty()))
+      val redirectedMap = new util.HashMap[TopicIdPartition, LogReadResult]()
+      redirectedMap.put(tp, logReadResult(redirectedRecords, preferredReadReplica = OptionalInt.of(2)))
+      assertTrue(replicaManager.buildConsolidationSupplementFetchInfos(supplements, eligibleInfos, redirectedMap).isEmpty)
+      verify(redirectedRecords, never()).batches()
+
+      // Eligible read: must walk batches once.
+      val eligibleRecords = spy(singleRecordAt(50L))
+      val eligibleMap = new util.HashMap[TopicIdPartition, LogReadResult]()
+      eligibleMap.put(tp, logReadResult(eligibleRecords))
+      assertEquals(1, replicaManager.buildConsolidationSupplementFetchInfos(supplements, eligibleInfos, eligibleMap).size)
+      verify(eligibleRecords, times(1)).batches()
     } finally {
       replicaManager.shutdown(checkpointHW = false)
     }
