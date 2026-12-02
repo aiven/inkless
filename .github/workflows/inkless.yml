@@ -143,7 +143,6 @@ jobs:
         run: ./.github/scripts/test-inkless-tag.sh
 
   test:
-    needs: validate
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
