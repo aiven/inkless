@@ -76,7 +76,7 @@ RUN set -eux ; \
     apk cache clean;
 
 # Aiven Tiered Storage plugin (classic remote storage support)
-ARG ts_plugin_version=1.1.1
+ARG ts_plugin_version=1.2.1
 ARG ts_plugin_base_url=https://github.com/Aiven-Open/tiered-storage-for-apache-kafka/releases/download/v${ts_plugin_version}
 
 ADD ${ts_plugin_base_url}/core-${ts_plugin_version}.tgz /tmp/core.tgz
