@@ -256,7 +256,7 @@ class PostgresControlPlaneStandbyProtectionTest {
     @Test
     void mixedMultiPartitionReturnsKafkaStorageErrorWhenPrimaryConfirmationFails() {
         // An unmigrated empty database accepts JDBC connections during `configure()` and fails on `find_batches_v2`.
-        final String brokenPrimaryDbUrl = createDatabase("broken_" + UUID.randomUUID().toString().replace("-", "").substring(0, 12));
+        final String brokenPrimaryDbUrl = createEmptyDatabase("broken_" + UUID.randomUUID().toString().replace("-", "").substring(0, 12));
         final PostgresControlPlane cp = openStandbyProtectedControlPlane(primaryDbUrl, standbyDbUrl, brokenPrimaryDbUrl, Map.of());
 
         final long confirmBefore = meterCount("FindBatchesPrimaryConfirmRate");
@@ -703,6 +703,11 @@ class PostgresControlPlaneStandbyProtectionTest {
 
     private String createDatabase(final String name) {
         pgContainer.createDatabase(name);
+        return pgContainer.getUserJdbcUrl();
+    }
+
+    private String createEmptyDatabase(final String name) {
+        pgContainer.createEmptyDatabase(name);
         return pgContainer.getUserJdbcUrl();
     }
 
