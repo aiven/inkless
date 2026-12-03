@@ -1813,7 +1813,7 @@ class ReplicaManager(val config: KafkaConfig,
             val needsDisklessDelete = requestedOffset == DeleteRecordsRequest.HIGH_WATERMARK ||
               requestedOffset > classicToDisklessStartOffset
             val localOffset = if (needsDisklessDelete && requestedOffset != DeleteRecordsRequest.HIGH_WATERMARK) {
-              classicToDisklessStartOffset
+              switchedLocalDeleteOffset(topicPartition, requestedOffset, classicToDisklessStartOffset)
             } else {
               requestedOffset
             }
@@ -1987,6 +1987,24 @@ class ReplicaManager(val config: KafkaConfig,
       val deleteRecordsResponseStatus = deleteRecordsStatus.map { case (k, status) => k -> status.responseStatus }
       maybeDeleteFromDiskless(deleteRecordsResponseStatus ++ crossTierResponseStatus)
     }
+  }
+
+  /**
+   * Returns the offset that the local leg of a switched partition deletes up to when `requestedOffset`
+   * lies past the seal.
+   *
+   * A consolidating leader's local log holds `[seal, highWatermark)`, and consumer fetches are gated
+   * only by the local log start, so cutting at the seal would keep serving deleted records. The local
+   * log start can't pass the high watermark, so the result is capped there.
+   */
+  private def switchedLocalDeleteOffset(topicPartition: TopicPartition,
+                                        requestedOffset: Long,
+                                        classicToDisklessStartOffset: Long): Long = {
+    val localHighWatermark = getPartitionOrError(topicPartition).toOption
+      .flatMap(_.log)
+      .map(_.highWatermark)
+      .getOrElse(classicToDisklessStartOffset)
+    Math.max(classicToDisklessStartOffset, Math.min(requestedOffset, localHighWatermark))
   }
 
   /**
