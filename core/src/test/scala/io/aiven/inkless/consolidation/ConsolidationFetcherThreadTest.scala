@@ -764,7 +764,7 @@ class ConsolidationFetcherThreadTest {
     val disklessHighWatermark = 200L
     val topicId = Uuid.randomUuid()
 
-    val logConfig = mock(classOf[LogConfig])
+    val logConfig = mock(classOf[org.apache.kafka.storage.internals.log.LogConfig])
     when(logConfig.segmentSize()).thenReturn(Int.MaxValue)
     when(logConfig.maxMessageSize()).thenReturn(1024 * 1024)
     val log = mock(classOf[UnifiedLog])

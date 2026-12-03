@@ -777,13 +777,12 @@ class ReplicaManagerInklessTest {
       val partition = setupHybridLeaderPartition(replicaManager, classicTopicPartition, localEndOffset = 50L)
       val localId = replicaManager.config.brokerId
       partition.makeLeader(
-        partitionRegistration(
+        partitionState(
           localId,
           leaderEpoch = 1,
           isr = Array(localId, 2),
           partitionEpoch = 1,
           replicas = Array(localId, 2)),
-        isNew = false,
         new LazyOffsetCheckpoints(replicaManager.highWatermarkCheckpoints.asJava),
         None)
       when(replicaManager.inklessMetadataView().isConsolidatingDisklessTopic(tp.topic)).thenReturn(true)
@@ -3733,7 +3732,7 @@ class ReplicaManagerInklessTest {
   ): LogReadResult =
     new LogReadResult(
       new FetchDataInfo(new LogOffsetMetadata(fetchOffset, 0L, 0), records),
-      Optional.empty(), 0L, 0L, 0L, 0L, 0L, OptionalLong.empty(), preferredReadReplica, Errors.NONE
+      Optional.empty(), 0L, 0L, 0L, 0L, 0L, OptionalLong.empty(), preferredReadReplica, Optional.empty()
     )
 
   /**
@@ -3847,7 +3846,7 @@ class ReplicaManagerInklessTest {
     val supplements = mutable.HashMap(tp -> 100L)
     val partitionData = new PartitionData(tp.topicId(), 50L, 0L, 1024, Optional.empty())
     val fetchInfos = Seq(tp -> partitionData)
-    val remoteFetch = new RemoteStorageFetchInfo(1024, false, tp, partitionData, FetchIsolation.HIGH_WATERMARK)
+    val remoteFetch = new RemoteStorageFetchInfo(1024, false, tp.topicPartition, partitionData, FetchIsolation.HIGH_WATERMARK)
     val logReadResultMap = new util.HashMap[TopicIdPartition, LogReadResult]()
     logReadResultMap.put(tp, new LogReadResult(
       new FetchDataInfo(new LogOffsetMetadata(50L, 0L, 0), MemoryRecords.EMPTY, false, Optional.empty(), Optional.of(remoteFetch)),
@@ -3910,7 +3909,7 @@ class ReplicaManagerInklessTest {
     val logReadResultMap = new util.HashMap[TopicIdPartition, LogReadResult]()
     logReadResultMap.put(tp, new LogReadResult(
       new FetchDataInfo(new LogOffsetMetadata(0L, 0L, 0), localRecords),
-      Optional.empty(), 0L, 0L, 0L, 0L, 0L, OptionalLong.empty(), Errors.NONE
+      Optional.empty(), 0L, 0L, 0L, 0L, 0L, OptionalLong.empty()
     ))
 
     val replicaManager = createReplicaManager(List(tp.topic()))
@@ -3946,7 +3945,7 @@ class ReplicaManagerInklessTest {
         val logReadResultMap = new util.HashMap[TopicIdPartition, LogReadResult]()
         logReadResultMap.put(tp, new LogReadResult(
           new FetchDataInfo(new LogOffsetMetadata(0L, 0L, 0), slice),
-          Optional.empty(), 0L, 0L, 0L, 0L, 0L, OptionalLong.empty(), Errors.NONE
+          Optional.empty(), 0L, 0L, 0L, 0L, 0L, OptionalLong.empty()
         ))
         val result = replicaManager.buildConsolidationSupplementFetchInfos(supplements, fetchInfos, logReadResultMap)
         assertTrue(result.isEmpty, s"Expected no supplement for FileRecords slice of $sliceSize bytes, got $result")
@@ -5671,13 +5670,12 @@ class ReplicaManagerInklessTest {
       val localBrokerId = replicaManager.config.brokerId
       val remoteLeaderId = localBrokerId + 1
       partition.makeFollower(
-        partitionRegistration(
+        partitionState(
           remoteLeaderId,
           leaderEpoch = 1,
           isr = if (inIsr) Array(remoteLeaderId, localBrokerId) else Array(remoteLeaderId),
           partitionEpoch = 1,
           replicas = Array(localBrokerId, remoteLeaderId)),
-        isNew = false,
         new LazyOffsetCheckpoints(replicaManager.highWatermarkCheckpoints.asJava),
         Some(disklessTopicPartition.topicId()))
       assertFalse(partition.isLeader)
@@ -5828,13 +5826,12 @@ class ReplicaManagerInklessTest {
       val partition = setupHybridLeaderPartition(replicaManager, disklessTopicPartition, localEndOffset = 101L)
       val remoteLeaderId = replicaManager.config.brokerId + 1
       partition.makeFollower(
-        partitionRegistration(
+        partitionState(
           remoteLeaderId,
           leaderEpoch = 1,
           isr = Array(remoteLeaderId, replicaManager.config.brokerId),
           partitionEpoch = 1,
           replicas = Array(replicaManager.config.brokerId, remoteLeaderId)),
-        isNew = false,
         new LazyOffsetCheckpoints(replicaManager.highWatermarkCheckpoints.asJava),
         Some(disklessTopicPartition.topicId()))
       assertFalse(partition.isLeader)
@@ -5961,13 +5958,12 @@ class ReplicaManagerInklessTest {
       val partition = setupHybridLeaderPartition(replicaManager, disklessTopicPartition, localEndOffset)
       val phaseTwoLeaderEpoch = 6
       partition.makeLeader(
-        partitionRegistration(
+        partitionState(
           replicaManager.config.brokerId,
           leaderEpoch = phaseTwoLeaderEpoch,
           isr = Array(replicaManager.config.brokerId),
           partitionEpoch = 1,
           replicas = Array(replicaManager.config.brokerId)),
-        isNew = false,
         new LazyOffsetCheckpoints(replicaManager.highWatermarkCheckpoints.asJava),
         None)
       val tp = disklessTopicPartition.topicPartition()
@@ -9607,8 +9603,10 @@ class ReplicaManagerInklessTest {
       .setLeaderEpoch(disklessLeaderEpoch - 1)
       .setEndOffset(400L)))
 
-    val fetchState = new TierStateMachine(source, replicaManager, false).start(tp, Optional.empty(),
-      disklessLeaderEpoch, new OffsetAndEpoch(sourceLocalLogStartOffset, disklessLeaderEpoch), 0L)
+    when(source.fetchEarliestLocalOffset(tp, disklessLeaderEpoch))
+      .thenReturn(new OffsetAndEpoch(sourceLocalLogStartOffset, disklessLeaderEpoch))
+
+    val fetchState = startTierStateMachine(new TierStateMachine(source, replicaManager, false), tp, disklessLeaderEpoch, 0L)
 
     assertEquals(sourceLocalLogStartOffset, fetchState.fetchOffset)
     verify(rlm, never()).fetchRemoteLogSegmentMetadata(tp, disklessLeaderEpoch - 1, sourceLocalLogStartOffset - 1)
@@ -11075,7 +11073,7 @@ class ReplicaManagerInklessTest {
         val leaderDelta = promoteFollowerToLeaderDelta(followerImage.topics(), topicId, tp.partition(), brokerId)
         replicaManager.applyDelta(leaderDelta, imageFromTopics(leaderDelta.apply()))
 
-        val partition = replicaManager.getPartition(tp).asInstanceOf[HostedPartition.Online[Partition]].partition
+        val partition = replicaManager.getPartition(tp).asInstanceOf[HostedPartition.Online].partition
         assertEquals(util.List.of(new EpochEntry(0, 0L), new EpochEntry(disklessLeaderEpoch, sealOffset)),
           partition.localLogOrException.leaderEpochCache.epochEntries)
 

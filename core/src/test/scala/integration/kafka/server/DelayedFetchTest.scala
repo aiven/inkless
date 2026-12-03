@@ -810,7 +810,7 @@ class DelayedFetchTest {
       else MemoryRecords.EMPTY
       new LogReadResult(
         new FetchDataInfo(new LogOffsetMetadata(fetchOffset), records, false, Optional.empty(), delayedRemoteStorageFetch),
-        Optional.empty(), -1L, -1L, -1L, -1L, -1L, OptionalLong.empty(), preferredReadReplica, Errors.NONE)
+        Optional.empty(), -1L, -1L, -1L, -1L, -1L, OptionalLong.empty(), preferredReadReplica, Optional.empty())
     }
 
     private def consolidatingStatus(tp: TopicIdPartition, fetchOffset: Long): FetchPartitionStatus =
@@ -837,11 +837,10 @@ class DelayedFetchTest {
       val secondFetchOffset = 400L
       val secondLogEndOffset = 1000L
 
-      val classicStatusMap = new util.LinkedHashMap[TopicIdPartition, FetchPartitionStatus]()
-      classicStatusMap.put(firstTp, consolidatingStatus(firstTp, firstFetchOffset))
-      classicStatusMap.put(secondTp, consolidatingStatus(secondTp, secondFetchOffset))
-      val disklessStatusMap = new util.LinkedHashMap[TopicIdPartition, FetchPartitionStatus]()
-      disklessStatusMap.put(disklessTp, consolidatingStatus(disklessTp, 0L))
+      val classicStatusMap = Seq(
+        firstTp -> consolidatingStatus(firstTp, firstFetchOffset),
+        secondTp -> consolidatingStatus(secondTp, secondFetchOffset))
+      val disklessStatusMap = Seq(disklessTp -> consolidatingStatus(disklessTp, 0L))
 
       val fetchParams = new FetchParams(-1, 1, 500L, 1024 * 1024, maxBytes, FetchIsolation.HIGH_WATERMARK, Optional.empty())
       @volatile var callbackResult: Option[Seq[(TopicIdPartition, FetchPartitionData)]] = None
@@ -900,8 +899,7 @@ class DelayedFetchTest {
       val consolidatingTp = new TopicIdPartition(Uuid.randomUuid(), 0, "consolidating")
       val fetchOffset = 100L
       val logEndOffset = 150L
-      val classicStatusMap = new util.LinkedHashMap[TopicIdPartition, FetchPartitionStatus]()
-      classicStatusMap.put(consolidatingTp, consolidatingStatus(consolidatingTp, fetchOffset))
+      val classicStatusMap = Seq(consolidatingTp -> consolidatingStatus(consolidatingTp, fetchOffset))
 
       val fetchParams = new FetchParams(-1, 1, 500L, 1024 * 1024, maxBytes, FetchIsolation.HIGH_WATERMARK, Optional.empty())
       @volatile var callbackResult: Option[Seq[(TopicIdPartition, FetchPartitionData)]] = None
@@ -940,7 +938,7 @@ class DelayedFetchTest {
     def testNoSupplementWhenLocalReReadIsRemoteStorageRedirect(): Unit = {
       val tp = new TopicIdPartition(Uuid.randomUuid(), 0, "consolidating")
       val partitionData = new FetchRequest.PartitionData(tp.topicId(), 100L, 0L, maxBytes, Optional.of[Integer](1))
-      val redirect = Optional.of(new RemoteStorageFetchInfo(maxBytes, false, tp, partitionData, FetchIsolation.HIGH_WATERMARK))
+      val redirect = Optional.of(new RemoteStorageFetchInfo(maxBytes, false, tp.topicPartition, partitionData, FetchIsolation.HIGH_WATERMARK))
       assertNoSupplementForLocalRead(consolidatingLocalReadResult(100L, 100L, delayedRemoteStorageFetch = redirect))
     }
 
