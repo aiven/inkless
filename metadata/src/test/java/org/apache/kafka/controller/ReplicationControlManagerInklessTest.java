@@ -7173,9 +7173,14 @@ public class ReplicationControlManagerInklessTest {
     @Test
     public void testAlterDisklessSwitchRejectsAnElectionThatWouldCompleteAReassignment() {
         ReplicationControlTestContext ctx = disklessSwitchTestContext();
-        // The adding replica is the whole ISR, so the next partition change completes the reassignment
-        // and drops removing replica 0.
+        // On 4.1 a reassignment completes only once every target replica is in the ISR. With the target
+        // replicas as the ISR, the next partition change completes the reassignment and drops removing
+        // replica 0.
         Uuid topicId = createSwitchingTestTopicWithStagedReassignment(ctx, 3);
+        ctx.replay(List.of(new ApiMessageAndVersion(new PartitionChangeRecord()
+            .setTopicId(topicId)
+            .setPartitionId(0)
+            .setIsr(List.of(3, 1, 2)), (short) 1)));
         PartitionRegistration before = ctx.replicationControl.getPartition(topicId, 0);
 
         InvalidRequestException e = assertThrows(InvalidRequestException.class, () ->
