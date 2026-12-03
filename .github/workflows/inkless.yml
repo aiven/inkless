@@ -143,7 +143,6 @@ jobs:
         run: ./.github/scripts/test-inkless-tag.sh
 
   test:
-    needs: validate
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
@@ -166,8 +165,10 @@ jobs:
         uses: ./.github/actions/setup-gradle
         with:
           java-version: ${{ matrix.java }}
-          # Only main writes Gradle caches; PRs read from main to stay within GitHub's 10 GB cache cap.
-          gradle-cache-read-only: ${{ github.ref != 'refs/heads/main' }}
+          # Only main's core-other-and-kafka shard writes test caches (it covers all six tested
+          # modules); other shards and PRs stay read-only so cache-cleanup does not upload a
+          # separate ~500 MB gradle-dependencies archive per shard into the 10 GB repo cap.
+          gradle-cache-read-only: ${{ github.ref != 'refs/heads/main' || matrix.shard != 'core-other-and-kafka' }}
           gradle-cache-write-only: false
           develocity-access-key: ${{ secrets.GE_ACCESS_TOKEN }}
       - name: Test
