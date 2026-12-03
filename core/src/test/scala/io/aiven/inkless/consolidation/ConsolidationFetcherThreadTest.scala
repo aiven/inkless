@@ -46,7 +46,7 @@ import org.apache.kafka.server.storage.log.FetchPartitionData
 import org.apache.kafka.storage.internals.checkpoint.LeaderEpochCheckpointFile
 import org.apache.kafka.storage.internals.epoch.LeaderEpochFileCache
 import org.apache.kafka.storage.internals.log.OffsetResultHolder.FileRecordsOrError
-import org.apache.kafka.storage.internals.log.{EpochEntry, LogAppendInfo, LogDirFailureChannel, UnifiedLog}
+import org.apache.kafka.storage.internals.log.{EpochEntry, LogAppendInfo, LogConfig, LogDirFailureChannel, UnifiedLog}
 import io.aiven.inkless.control_plane.{BatchInfo, BatchMetadata, FindBatchResponse}
 import org.apache.kafka.storage.log.metrics.BrokerTopicStats
 import org.junit.jupiter.api.Assertions._

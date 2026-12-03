@@ -9607,8 +9607,10 @@ class ReplicaManagerInklessTest {
       .setLeaderEpoch(disklessLeaderEpoch - 1)
       .setEndOffset(400L)))
 
-    val fetchState = new TierStateMachine(source, replicaManager, false).start(tp, Optional.empty(),
-      disklessLeaderEpoch, new OffsetAndEpoch(sourceLocalLogStartOffset, disklessLeaderEpoch), 0L)
+    when(source.fetchEarliestLocalOffset(tp, disklessLeaderEpoch))
+      .thenReturn(new OffsetAndEpoch(sourceLocalLogStartOffset, disklessLeaderEpoch))
+
+    val fetchState = startTierStateMachine(new TierStateMachine(source, replicaManager, false), tp, disklessLeaderEpoch, 0L)
 
     assertEquals(sourceLocalLogStartOffset, fetchState.fetchOffset)
     verify(rlm, never()).fetchRemoteLogSegmentMetadata(tp, disklessLeaderEpoch - 1, sourceLocalLogStartOffset - 1)
@@ -11075,7 +11077,7 @@ class ReplicaManagerInklessTest {
         val leaderDelta = promoteFollowerToLeaderDelta(followerImage.topics(), topicId, tp.partition(), brokerId)
         replicaManager.applyDelta(leaderDelta, imageFromTopics(leaderDelta.apply()))
 
-        val partition = replicaManager.getPartition(tp).asInstanceOf[HostedPartition.Online[Partition]].partition
+        val partition = replicaManager.getPartition(tp).asInstanceOf[HostedPartition.Online].partition
         assertEquals(util.List.of(new EpochEntry(0, 0L), new EpochEntry(disklessLeaderEpoch, sealOffset)),
           partition.localLogOrException.leaderEpochCache.epochEntries)
 

@@ -2058,9 +2058,9 @@ public class ReplicationControlManager {
             partitionId,
             replica -> replica == leaderId && isAcceptableLeader.test(replica),
             featureControl.metadataVersionOrThrow(),
-            getTopicEffectiveMinIsr(topicName),
-            featureControl.isElrFeatureEnabled()
+            getTopicEffectiveMinIsr(topicName)
         )
+            .setEligibleLeaderReplicasEnabled(featureControl.isElrFeatureEnabled())
             .setElection(PartitionChangeBuilder.Election.UNCLEAN)
             .setDefaultDirProvider(clusterDescriber)
             .build();
