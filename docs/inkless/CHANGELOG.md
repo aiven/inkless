@@ -41,6 +41,59 @@ Regenerate a draft with the `inkless-changelog` skill (or run it directly):
 
 ---
 
+## 0.52 (Kafka 4.1.2, 4.2.2, 4.3.2)
+
+### Features
+- (inkless:metrics) publish partition rate distributions per broker [KC-766] (#878)
+- (inkless:storage) add per-role storage config overrides (#879)
+
+### Fixes
+- (inkless:switch) seal and register a pending partition in the first delta after a restart [KC-752] (#877)
+- (inkless:switch) print partitions whose ListOffsets fails in topic switch state [KC-840] (#881)
+- (inkless:switch) keep a failing partition from stalling the diskless log init of others [KC-748] [KC-750] [KC-757] (#876)
+- (inkless:switch) skip ISR expansion while a phase 1 leader's log ends below the seal [KC-773] (#880)
+- (inkless:switch) end open transactions only on the leader at the switch [KC-753] (#874)
+- (inkless:switch) serve pending ListOffsets from the classic log and defer lookups past a stale high watermark [KC-756] [KC-763] (#873)
+- (inkless:delete) skip the ticks of the file cleaner during backoff instead of sleeping [KC-349] (#795)
+- (inkless:build) omit `commitId` in `make build_release` outside git (#856)
+- (inkless:switch) defer timestamp ListOffsets below the diskless log start [KC-761] (#870)
+- (inkless:release) add an upstream sync to a published release (#865)
+- (inkless:switch) cap tiered reads at the seal [KC-739] (#867)
+- (inkless:switch) advance a follower's high watermark to the seal when it applies the seal (#866)
+- (inkless:switch) recreate phase 2 replicas that don't hold the committed classic prefix [KC-702] (#857)
+- (inkless:consolidation) keep diskless leader epoch across leader changes [KC-727] (#864)
+- (inkless:switch) route pending-upload offsets to the classic log (#861)
+- (inkless:ci) continue when the Env step can't dump the GitHub context (#862)
+
+### Refactors
+- (inkless:switch) replace the seal and repair commands with rearm and lower-seal (#872)
+
+### Performance
+- (inkless:metadata) read topic type flags without copying the topic config (#875)
+
+### Tests
+- (inkless:switch) run switch system tests with consolidation and cover faults before phase 2 [KC-747] (#869)
+
+### Docs
+- (inkless:switch) describe the last-known-leader election in phase 1 [KC-759] (#871)
+- (inkless:sync) merge release sync PRs with a merge commit (#860)
+- (inkless:release) add 0.51 changelog and cherry-pick sessions (#858)
+
+### CI
+- (inkless) raise the test step timeout to 40 minutes (#893)
+- (inkless:system-tests) split the nightly ducktape suite into parallel shards [KC-838] (#886)
+
+### Config & metric changes
+- config added: `inkless.partition.rate.window.ms` (default 60000, 1 minute). It sets the snapshot interval of the partition rate metrics (#878).
+- config added: per-role storage overrides `inkless.storage.<role>.*`, where the role is `fetch`, `produce`, or `background`. A role key overrides the shared `inkless.storage.*` key for that client. The `background` role, which serves file cleaner deletes and consolidation cold reads, defaults to `s3.api.call.timeout=30000`, `s3.api.call.attempt.timeout=10000`, and `gcs.read.timeout=10000`. `configs.rst` doesn't list the prefixed keys (#879).
+- metrics added on `kafka.server:type=ReplicaManager,topicType="{topicType}"`: `PartitionBytesInRate{P50,P95,P99,P999,Max,Sum}`, `PartitionBytesOutRate{P50,P95,P99,P999,Max,Sum}`, `ActivePartitionsBytesIn`, `ActivePartitionsBytesOut`, and `HostedPartitions`. The same MBean with an `le` tag adds the `PartitionsByBytesInRate` and `PartitionsByBytesOutRate` buckets, and with a `role` tag adds `ActivePartitionsBytesOut` per role (#878).
+- metrics removed: `PostgresControlPlane` `RepairDisklessLog{QueryRate,QueryTime,LastSuccessfulQueryAgeMs}`, with the `repair` command (#872).
+
+### Postgres schema changes
+- migration added: `V32__Remove_repair_diskless_log.sql`. It drops the `repair_diskless_log_v1` function and its request and response types. It takes no table lock (#872).
+
+---
+
 ## 0.51 (Kafka 4.1.2, 4.2.2, 4.3.1)
 
 ### Features
