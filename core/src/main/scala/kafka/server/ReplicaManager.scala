@@ -21,10 +21,10 @@ import io.aiven.inkless.common.SharedState
 import io.aiven.inkless.common.metrics.PartitionRateTracker
 import io.aiven.inkless.consume.{ConcatenatedRecords, FetchHandler, FetchOffsetHandler, Reader}
 import io.aiven.inkless.storage_backend.common.ObjectFetcher
-import io.aiven.inkless.control_plane.{AdvanceCrossTierLogStartOffsetRequest, AdvanceCrossTierLogStartOffsetResponse, AvailabilityGatedControlPlane, BatchInfo, ControlPlaneAvailability, ControlPlaneUnavailableException, FindBatchRequest, FindBatchResponse, InitDisklessLogProducerState, ListOffsetsRequest => CpListOffsetsRequest}
+import io.aiven.inkless.control_plane.{AvailabilityGatedControlPlane, BatchInfo, ControlPlaneAvailability, ControlPlaneUnavailableException, FindBatchRequest, FindBatchResponse, InitDisklessLogProducerState, ListOffsetsRequest => CpListOffsetsRequest}
 import io.aiven.inkless.delete.{ConsolidatedDisklessLogPrunerMetrics, DeleteRecordsInterceptor, FileCleaner, RetentionEnforcer, TopicPurger}
 import io.aiven.inkless.produce.AppendHandler
-import io.aiven.inkless.consolidation.{ConsolidatedDisklessLogPruner, ConsolidationFetcherManager, ConsolidationMetrics, ConsolidationReconciler, DelayedConsolidationFetch}
+import io.aiven.inkless.consolidation.{ConsolidatedDisklessLogPruner, ConsolidationFetcherManager, ConsolidationMetrics, ConsolidationReconciler, CrossTierDeleteRecords, DelayedConsolidationFetch}
 import kafka.cluster.Partition
 import kafka.server.DisklessFetchOffsetRouter.ClassicSearchRange
 import org.apache.kafka.server.quota.QuotaFactory.QuotaManagers
@@ -1879,9 +1879,11 @@ class ReplicaManager(val config: KafkaConfig,
 
     // Report the cross-tier earliest of successfully-deleted consolidating diskless partitions to the
     // control plane and use it as their low watermark, so any broker (leader or the follower the
-    // metadata transformer routes clients to) returns the same value as ListOffsets(EARLIEST).
+    // metadata transformer routes clients to) returns the same value as ListOffsets(EARLIEST). If the
+    // report fails, the partition gets an error instead, so the caller receives the failure and can retry.
     def finalizeCrossTierAndRespond(response: Map[TopicPartition, DeleteRecordsPartitionResult]): Unit = {
-      val advanced = advanceCrossTierEarliestForDeleteRecords(response, remainingOffsets)
+      val advanced = inklessSharedState.map(state =>
+        CrossTierDeleteRecords.advance(state, _inklessMetadataView, response, remainingOffsets)).getOrElse(Map.empty)
       if (advanced.isEmpty) {
         effectiveCallback(response)
       } else {
@@ -1920,8 +1922,9 @@ class ReplicaManager(val config: KafkaConfig,
     // wait on the ISR low watermark (Partition.lowWatermarkIfLeader), which is pinned at the followers'
     // frozen, pre-switch logStartOffset. Their earliest is instead reported from the control plane in
     // finalizeCrossTierAndRespond; only classic partitions keep the ISR-gated delayed operation. The
-    // local leg above still ran to drive the leader's RemoteLogManager physical deletion of remote
-    // segments.
+    // local leg above still trimmed the leader's local log. RemoteLogManager reclaims their remote
+    // segments from the control-plane cross-tier start that finalizeCrossTierAndRespond advances, not
+    // from the local logStartOffset.
     // A partition that this request classified as classic keeps the wait, even if the record that starts its
     // switch arrived since: its followers still fetch, and they must learn the new log start offset.
     val (crossTierResults, classicResults) = localDeleteRecordsResults.partition { case (topicPartition, _) =>
@@ -2005,84 +2008,6 @@ class ReplicaManager(val config: KafkaConfig,
       .map(_.highWatermark)
       .getOrElse(classicToDisklessStartOffset)
     Math.max(classicToDisklessStartOffset, Math.min(requestedOffset, localHighWatermark))
-  }
-
-  /**
-   * For every successfully-deleted consolidating diskless partition in `response`, advance the
-   * control-plane cross-tier earliest (`remote_log_start_offset`) to the requested delete offset and
-   * return a replacement result whose low watermark is the stored value. A delete below the current
-   * `EARLIEST` leaves it unchanged. `EARLIEST` is
-   * `COALESCE(remote_log_start_offset, log_start_offset)`, so reporting the just-advanced (non-null)
-   * `remote_log_start_offset` keeps the DeleteRecords low watermark and a subsequent
-   * `ListOffsets(EARLIEST)` in agreement on every broker.
-   *
-   * Physical deletion is unchanged: the diskless WAL objects are freed by `delete_records_v1` +
-   * `FileCleaner`, and the remote-tier segments by the leader's `RemoteLogManager` (driven by the
-   * leader's local `logStartOffset`); this method only moves the logical earliest pointer.
-   *
-   * Returns the replacement results keyed by partition (empty when nothing applies). The control-plane
-   * call is synchronous; `DeleteRecords` is an infrequent admin operation.
-   */
-  private def advanceCrossTierEarliestForDeleteRecords(
-    response: Map[TopicPartition, DeleteRecordsPartitionResult],
-    offsetPerPartition: Map[TopicPartition, Long]
-  ): Map[TopicPartition, DeleteRecordsPartitionResult] = {
-    val sharedState = inklessSharedState.orNull
-    if (sharedState == null) {
-      return Map.empty
-    }
-
-    // Convert each delete offset: use the requested offset, or the leg's returned low watermark when
-    // the request was HIGH_WATERMARK (which always reaches the WAL, so the diskless leg ran).
-    val requests = new java.util.ArrayList[AdvanceCrossTierLogStartOffsetRequest]()
-    val partitionsInOrder = mutable.ArrayBuffer.empty[TopicPartition]
-    response.foreach { case (topicPartition, result) =>
-      // Non-consolidating partitions and errors will be skipped here as they're handled in the caller
-      // finalizeCrossTierAndRespond by returning their original response.
-      if (result.errorCode == Errors.NONE.code &&
-        _inklessMetadataView.isConsolidatingDisklessTopic(topicPartition.topic)) {
-        val requested = offsetPerPartition.getOrElse(topicPartition, DeleteRecordsRequest.HIGH_WATERMARK)
-        val convertedOffset = if (requested == DeleteRecordsRequest.HIGH_WATERMARK) result.lowWatermark else requested
-        val topicId = _inklessMetadataView.getTopicId(topicPartition.topic)
-        if (convertedOffset >= 0 && topicId != null && !topicId.equals(Uuid.ZERO_UUID)) {
-          partitionsInOrder += topicPartition
-          requests.add(new AdvanceCrossTierLogStartOffsetRequest(topicId, topicPartition.partition, convertedOffset))
-        }
-      }
-    }
-
-    if (requests.isEmpty) {
-      return Map.empty
-    }
-
-    try {
-      val responses = sharedState.controlPlane().advanceCrossTierLogStartOffset(requests)
-      val replacements = mutable.Map.empty[TopicPartition, DeleteRecordsPartitionResult]
-      for (i <- 0 until responses.size()) {
-        val topicPartition = partitionsInOrder(i)
-        val advanceResponse = responses.get(i)
-        if (advanceResponse.errors() == Errors.NONE &&
-          advanceResponse.remoteLogStartOffset() != AdvanceCrossTierLogStartOffsetResponse.NO_OFFSET) {
-          val stored = advanceResponse.remoteLogStartOffset()
-          // Write-through so the leader's local read path does not re-query the control plane.
-          sharedState.crossTierLogStartCache().put(
-            new TopicIdPartition(requests.get(i).topicId(), topicPartition.partition, topicPartition.topic), stored)
-          replacements += topicPartition -> new DeleteRecordsPartitionResult()
-            .setPartitionIndex(topicPartition.partition)
-            .setLowWatermark(stored)
-            .setErrorCode(Errors.NONE.code)
-        }
-      }
-      replacements.toMap
-    } catch {
-      case e: Exception =>
-        // Catch only Exception, not Throwable: control-plane failures are ControlPlaneException (a
-        // RuntimeException), but Errors (e.g. OutOfMemoryError) must propagate rather than fail open.
-        // Reporting failure must not fail the delete (the data is already deleted); leave the per-leg
-        // low watermark in place and let the RLM's own report reconcile the control plane later.
-        error(s"Failed to advance cross-tier log start offset for ${partitionsInOrder.mkString(", ")}", e)
-        Map.empty
-    }
   }
 
   /**
