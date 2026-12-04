@@ -128,6 +128,58 @@ class CrossTierLogStartReporterTest {
     }
 
     @Test
+    void closeFlushesPendingReports() {
+        asConsolidatingDiskless();
+        when(controlPlane.advanceCrossTierLogStartOffset(any()))
+            .thenReturn(List.of(AdvanceCrossTierLogStartOffsetResponse.success(50)));
+
+        reporter.enqueue(TP0, 50);
+        reporter.close();
+
+        verify(controlPlane).advanceCrossTierLogStartOffset(
+            List.of(new AdvanceCrossTierLogStartOffsetRequest(TOPIC_ID, 0, 50)));
+        assertThat(reporter.pendingView()).isEmpty();
+    }
+
+    @Test
+    void enqueueAfterCloseReportsSynchronously() {
+        asConsolidatingDiskless();
+        when(controlPlane.advanceCrossTierLogStartOffset(any()))
+            .thenReturn(List.of(AdvanceCrossTierLogStartOffsetResponse.success(70)));
+
+        reporter.close();
+        reporter.enqueue(TP0, 70);
+
+        verify(controlPlane).advanceCrossTierLogStartOffset(
+            List.of(new AdvanceCrossTierLogStartOffsetRequest(TOPIC_ID, 0, 70)));
+    }
+
+    @Test
+    void closeSwallowsControlPlaneFailure() {
+        asConsolidatingDiskless();
+        when(controlPlane.advanceCrossTierLogStartOffset(any()))
+            .thenThrow(new ControlPlaneUnavailableException("down"));
+
+        reporter.enqueue(TP0, 50);
+        reporter.close();
+
+        assertThat(reporter.pendingView()).containsExactly(java.util.Map.entry(TIDP0, 50L));
+    }
+
+    @Test
+    void unexpectedErrorKeepsReportPending() {
+        asConsolidatingDiskless();
+        when(controlPlane.advanceCrossTierLogStartOffset(any()))
+            .thenReturn(List.of(new AdvanceCrossTierLogStartOffsetResponse(
+                org.apache.kafka.common.protocol.Errors.UNKNOWN_SERVER_ERROR, AdvanceCrossTierLogStartOffsetResponse.NO_OFFSET)));
+
+        reporter.enqueue(TP0, 50);
+        reporter.run();
+
+        assertThat(reporter.pendingView()).containsExactly(java.util.Map.entry(TIDP0, 50L));
+    }
+
+    @Test
     void flushReportsAndWritesThroughCache() {
         asConsolidatingDiskless();
         when(controlPlane.advanceCrossTierLogStartOffset(any()))
