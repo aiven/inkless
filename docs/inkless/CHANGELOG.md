@@ -41,6 +41,73 @@ Regenerate a draft with the `inkless-changelog` skill (or run it directly):
 
 ---
 
+## 0.53 (Kafka 4.1.2, 4.2.2, 4.3.2, 4.4.0)
+
+> Upstream sync: main development base moved to Kafka 4.4.0-SNAPSHOT (from 4.3.0-SNAPSHOT) with the sync merge #897. This increment is the first release of `inkless-4.4` (Kafka 4.4.0).
+
+### Features
+- (inkless:control-plane) add standby circuit breaker with primary fallback [KC-858] (#910)
+- (inkless:switch) elect a chosen replica in phase 1 of the classic-to-diskless switch [KC-717] (#882)
+
+### Fixes
+- (inkless:switch) advance the leader's local log start past the seal on DeleteRecords [KC-880] (#927)
+- (inkless:ci) limit main cache writers and run validate in parallel with tests (#933)
+- (inkless:test) query topic state from a controller host in switch tests (#917)
+- (inkless:switch) keep DeleteRecords below the log start from regressing EARLIEST [KC-879] (#916)
+- (inkless:docker) bump the tiered-storage plugin to 1.2.1 in images (#928)
+- (inkless:test) eliminate races in how KRaft propagates topic metadata to integration tests (#921)
+- (inkless:consolidation) skip the diskless supplement when the local read ends mid-batch [KC-876] (#911)
+- (inkless:test) test the inkless tag suffix without the baked version file (#922)
+- (inkless:sync) name the release branch in the upstream merge commit title (#919)
+- (inkless:s3) switch default S3 retry mode to standard and record call-level timeouts [KC-874] (#915)
+- (inkless:control-plane) guard against stale PostgreSQL standby reads [KC-859] (#906)
+- (inkless:switch) skip partitions in phase 1 in the consolidated log pruner [KC-878] (#908)
+- (inkless:switch) rebuild a follower below the seal when the leader's local log starts past it [KC-872] (#905)
+- (inkless:test) load `inkless_produce_consume_test` without the Antithesis SDK (#887)
+- (inkless:consolidation) don't supplement an empty local read of a consolidating partition [KC-848] (#907)
+- (inkless:switch) reject DeleteRecords while the switch is pending or in phase 1 [KC-867] (#903)
+- (inkless:switch) return a diskless leader epoch with a diskless offset in ListOffsets [KC-865] (#900)
+- (inkless:metadata) prefer controller leader for managed replicas [KC-869] (#898)
+- (inkless:switch) answer OffsetsForLeaderEpoch on in-sync followers while the switch is pending [KC-870] (#904)
+- (inkless:switch) don't answer a classic epoch from a log that ends below the seal [KC-866] (#901)
+- (inkless:controller) reject a topic type flag that isn't true or false (#899)
+- (inkless:switch) stamp the diskless leader epoch on consumer fetches of a switched partition [KC-852] (#896)
+- (inkless:ci) skip push runs on release-prep branches (#894)
+
+### Tests
+- (inkless) speed up Postgres test setup and cluster test poll intervals (#924)
+- (inkless:control-plane) wait for topic metadata before describing it [KC-855] (#895)
+- (inkless:switch) pause at each switch step before injecting faults [KC-838] (#885)
+
+### Docs
+- (inkless:switch) document how to move local logs past the old seal after lower-seal [KC-837] (#889)
+
+### Chores
+- (inkless:ci) add one result job for branch rules (#918)
+- (ci) skip CI Complete and Pull Request Reviewed outside apache/kafka (#909)
+
+### CI
+- (inkless) tighten upstream CI triggers and build edge tarball once (#926)
+- (inkless) fix Gradle caching, add PR cancellation, and shard tests (#923)
+- add Dependabot for the inkless module dependencies (#913)
+
+### Upgrade notes
+- The default of `inkless.storage.s3.retry.mode` is `standard`. Before this release, the S3 client always used the AWS SDK `ADAPTIVE_V2` mode. With the bounded `s3.api.call.timeout` default of 2000 ms, its client-side token bucket can lock the client out after S3 throttling until the broker restarts. To keep the old behavior, set `inkless.storage.s3.retry.mode=adaptive_v2`. The per-role keys, such as `inkless.storage.fetch.s3.retry.mode`, override it for one client (#915).
+- The standby protection of #906 and #910 is opt-in. It turns on only when you configure both the `inkless.control.plane.read.*` standby pool and the new `inkless.control.plane.read.primary.*` pool. Without `read.primary.*`, reads behave as before.
+
+### Config & metric changes
+- config added: `inkless.storage.s3.retry.mode` (default `standard`, valid values `standard` and `adaptive_v2`, case-insensitive) (#915).
+- config added: the `inkless.control.plane.read.primary.*` pool, with `connection.string`, `username`, `password`, `connection.pool.timeout.ms` (default 5000), `max.connections` (default 10), `socket.timeout.ms` (default 5000), and `tcp.connect.timeout.ms` (default 5000). The control plane routes `listOffsets`, `getCrossTierLogStart`, and `getProducerState` to this pool, and confirms on it each `OFFSET_OUT_OF_RANGE` past the high watermark that the standby returns. `connection.string` is reconfigurable at runtime (#906).
+- config added: `inkless.control.plane.standby.fallback.max.concurrent` (default 0, which means 90% of `read.primary.max.connections`, at least 1). It caps the concurrent `findBatches` confirmations and fallbacks on the primary read pool (#906).
+- config added: `inkless.control.plane.standby.circuit.breaker.failure.threshold` (default 3) and `inkless.control.plane.standby.circuit.breaker.probe.interval.ms` (default 10000). After that many consecutive standby connectivity failures, the breaker routes `findBatches` to the primary read pool and probes the standby until it recovers (#910).
+- metrics added on `PostgresControlPlane`: `FindBatchesPrimaryQueryTime`, `FindBatchesPrimaryConfirmRate`, `FindBatchesPrimaryOverrideRate`, `FindBatchesPrimaryConfirmFailureRate`, and `PrimaryReadLimitRejectedRate` (#906), and `StandbyCircuitOpen`, `StandbyFallbackRate`, and `StandbyFallbackFailureRate` (#910).
+- metric changed: the S3 `configured-timeout-errors` count now includes call-level `ApiCallTimeoutException` failures, such as a timeout during a backoff wait before any HTTP attempt (#915).
+
+### Postgres schema changes
+- migration added: `V33__Floor_cross_tier_log_start.sql`. It replaces the `advance_cross_tier_log_start_v1` function so that a DeleteRecords below the log start can't store a cross-tier log start below the current EARLIEST. It takes no table lock (#916).
+
+---
+
 ## 0.52 (Kafka 4.1.2, 4.2.2, 4.3.2)
 
 ### Features
