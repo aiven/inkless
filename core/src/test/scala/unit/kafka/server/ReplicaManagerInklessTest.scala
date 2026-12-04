@@ -22,7 +22,7 @@ import io.aiven.inkless.common.SharedState
 import io.aiven.inkless.config.InklessConfig
 import io.aiven.inkless.consolidation.{ConsolidatedDisklessLogPruner, ConsolidationFetcherManager, DisklessLeaderEndPoint}
 import io.aiven.inkless.consume.{ConcatenatedRecords, FetchHandler, FetchOffsetHandler}
-import io.aiven.inkless.control_plane.{AdvanceCrossTierLogStartOffsetResponse, BatchInfo, BatchMetadata, ControlPlane, ControlPlaneException, FindBatchResponse, PruneDisklessLogsRequest, DeleteRecordsResponse => CpDeleteRecordsResponse, ListOffsetsRequest => CpListOffsetsRequest, ListOffsetsResponse => CpListOffsetsResponse}
+import io.aiven.inkless.control_plane.{AdvanceCrossTierLogStartOffsetRequest, AdvanceCrossTierLogStartOffsetResponse, BatchInfo, BatchMetadata, ControlPlane, ControlPlaneException, ControlPlaneUnavailableException, FindBatchResponse, PruneDisklessLogsRequest, DeleteRecordsResponse => CpDeleteRecordsResponse, ListOffsetsRequest => CpListOffsetsRequest, ListOffsetsResponse => CpListOffsetsResponse}
 import io.aiven.inkless.delete.ConsolidatedDisklessLogPrunerMetrics
 import io.aiven.inkless.produce.AppendHandler
 import kafka.cluster.Partition
@@ -77,6 +77,7 @@ import org.junit.jupiter.api.Assertions._
 import org.junit.jupiter.api.{AfterEach, BeforeEach, Test}
 import org.junit.jupiter.params.ParameterizedTest
 import org.junit.jupiter.params.provider.{CsvSource, ValueSource}
+import org.mockito.stubbing.OngoingStubbing
 import org.mockito.ArgumentMatchers._
 import org.mockito.Mockito._
 import org.mockito.{Answers, ArgumentCaptor, ArgumentMatchers, MockedConstruction, Mockito}
@@ -955,6 +956,8 @@ class ReplicaManagerInklessTest {
   def testDeleteRecordsConsolidatingDisklessWithLocalLogDeletesLocalThenDiskless(): Unit = {
     val controlPlane = mock(classOf[ControlPlane])
     when(controlPlane.deleteRecords(anyList())).thenReturn(util.List.of(CpDeleteRecordsResponse.success(150L)))
+    when(controlPlane.advanceCrossTierLogStartOffset(anyList()))
+      .thenReturn(util.List.of(AdvanceCrossTierLogStartOffsetResponse.success(150L)))
     val replicaManager = createReplicaManager(
       List(disklessTopicPartition.topic()),
       controlPlane = Some(controlPlane),
@@ -1018,7 +1021,7 @@ class ReplicaManagerInklessTest {
       assertEquals(Errors.NONE.code, responseData(disklessTopicPartition.topicPartition()).errorCode)
       // Low watermark comes from the control-plane cross-tier earliest (advance), not the ISR.
       assertEquals(50L, responseData(disklessTopicPartition.topicPartition()).lowWatermark)
-      // Local leg still ran (drives RLM remote deletion): local log start advanced to 50.
+      // Local leg still ran and trimmed the leader's local log: local log start advanced to 50.
       assertEquals(50L, partition.localLogOrException.logStartOffset)
       verify(controlPlane, timeout(5000)).advanceCrossTierLogStartOffset(anyList())
       // No WAL data below the classic prefix, so the diskless leg must not run.
@@ -1138,6 +1141,197 @@ class ReplicaManagerInklessTest {
       assertEquals(101L, partition.localLogOrException.logStartOffset)
       verify(controlPlane, timeout(5000)).deleteRecords(anyList())
       verify(controlPlane, timeout(5000)).advanceCrossTierLogStartOffset(anyList())
+    } finally {
+      replicaManager.shutdown(checkpointHW = false)
+    }
+  }
+
+  private def deleteRecordsWithAdvanceStub(stub: OngoingStubbing[util.List[AdvanceCrossTierLogStartOffsetResponse]] => Unit)
+  : DeleteRecordsResponseData.DeleteRecordsPartitionResult = {
+    val controlPlane = mock(classOf[ControlPlane])
+    when(controlPlane.deleteRecords(anyList())).thenReturn(util.List.of(CpDeleteRecordsResponse.success(150L)))
+    stub(when(controlPlane.advanceCrossTierLogStartOffset(anyList())))
+    val replicaManager = createReplicaManager(
+      List(disklessTopicPartition.topic()),
+      controlPlane = Some(controlPlane),
+      topicIdMapping = Map(disklessTopicPartition.topic() -> disklessTopicPartition.topicId()),
+      disklessManagedReplicasEnabled = true,
+      disklessRemoteStorageConsolidationEnabled = true,
+      consolidatingDisklessTopics = Set(disklessTopicPartition.topic()),
+    )
+    try {
+      setupHybridLeaderPartition(replicaManager, disklessTopicPartition, localEndOffset = 101L)
+      when(replicaManager.inklessMetadataView().getClassicToDisklessStartOffset(disklessTopicPartition.topicPartition()))
+        .thenReturn(PartitionRegistration.NO_CLASSIC_TO_DISKLESS_START_OFFSET)
+
+      @volatile var responseData: Map[TopicPartition, DeleteRecordsResponseData.DeleteRecordsPartitionResult] = Map.empty
+      replicaManager.deleteRecords(
+        timeout = 0L,
+        offsetPerPartition = Map(disklessTopicPartition.topicPartition() -> 150L),
+        responseCallback = response => responseData = response,
+      )
+
+      waitUntilTrue(() => responseData.nonEmpty, "Delete records response was not completed")
+      verify(controlPlane, timeout(5000)).advanceCrossTierLogStartOffset(anyList())
+      responseData(disklessTopicPartition.topicPartition())
+    } finally {
+      replicaManager.shutdown(checkpointHW = false)
+    }
+  }
+
+  @Test
+  def testDeleteRecordsConsolidatingFailsWithStorageErrorWhenControlPlaneUnavailable(): Unit = {
+    val result = deleteRecordsWithAdvanceStub(_.thenThrow(new ControlPlaneUnavailableException("unavailable")))
+    assertEquals(Errors.KAFKA_STORAGE_ERROR.code, result.errorCode)
+    assertEquals(DeleteRecordsResponse.INVALID_LOW_WATERMARK, result.lowWatermark)
+  }
+
+  @Test
+  def testDeleteRecordsConsolidatingFailsWithUnknownServerErrorWhenCrossTierAdvanceThrows(): Unit = {
+    val result = deleteRecordsWithAdvanceStub(_.thenThrow(new ControlPlaneException("boom")))
+    assertEquals(Errors.UNKNOWN_SERVER_ERROR.code, result.errorCode)
+    assertEquals(DeleteRecordsResponse.INVALID_LOW_WATERMARK, result.lowWatermark)
+  }
+
+  @Test
+  def testDeleteRecordsConsolidatingMapsCrossTierAdvanceErrorToUnknownServerError(): Unit = {
+    val result = deleteRecordsWithAdvanceStub(_.thenReturn(util.List.of(
+      new AdvanceCrossTierLogStartOffsetResponse(Errors.OFFSET_OUT_OF_RANGE, AdvanceCrossTierLogStartOffsetResponse.NO_OFFSET))))
+    assertEquals(Errors.UNKNOWN_SERVER_ERROR.code, result.errorCode)
+    assertEquals(DeleteRecordsResponse.INVALID_LOW_WATERMARK, result.lowWatermark)
+  }
+
+  @Test
+  def testDeleteRecordsConsolidatingFailsWhenSuccessfulAdvanceReturnsNoOffset(): Unit = {
+    val result = deleteRecordsWithAdvanceStub(_.thenReturn(util.List.of(
+      AdvanceCrossTierLogStartOffsetResponse.success(AdvanceCrossTierLogStartOffsetResponse.NO_OFFSET))))
+    assertEquals(Errors.UNKNOWN_SERVER_ERROR.code, result.errorCode)
+    assertEquals(DeleteRecordsResponse.INVALID_LOW_WATERMARK, result.lowWatermark)
+  }
+
+  @Test
+  def testDeleteRecordsConsolidatingKeepsResultWhenControlPlaneDoesNotTrackPartitionYet(): Unit = {
+    val result = deleteRecordsWithAdvanceStub(_.thenReturn(util.List.of(
+      AdvanceCrossTierLogStartOffsetResponse.unknownTopicOrPartition())))
+    assertEquals(Errors.NONE.code, result.errorCode)
+    assertEquals(150L, result.lowWatermark)
+  }
+
+  @Test
+  def testDeleteRecordsConsolidatingFailsWhenAdvanceResponseCountMismatches(): Unit = {
+    val result = deleteRecordsWithAdvanceStub(_.thenReturn(util.List.of()))
+    assertEquals(Errors.UNKNOWN_SERVER_ERROR.code, result.errorCode)
+  }
+
+  @Test
+  def testDeleteRecordsConsolidatingReportsEachPartitionsOwnAdvanceOutcome(): Unit = {
+    val disklessTopicPartition2 = new TopicIdPartition(Uuid.randomUuid(), 0, "diskless2")
+    val controlPlane = mock(classOf[ControlPlane])
+    when(controlPlane.advanceCrossTierLogStartOffset(anyList())).thenAnswer { invocation =>
+      val requests = invocation.getArgument[util.List[AdvanceCrossTierLogStartOffsetRequest]](0)
+      requests.asScala.map { request =>
+        if (request.topicId() == disklessTopicPartition.topicId()) AdvanceCrossTierLogStartOffsetResponse.success(50L)
+        else new AdvanceCrossTierLogStartOffsetResponse(Errors.OFFSET_OUT_OF_RANGE, AdvanceCrossTierLogStartOffsetResponse.NO_OFFSET)
+      }.asJava
+    }
+    val replicaManager = createReplicaManager(
+      List(disklessTopicPartition.topic(), disklessTopicPartition2.topic()),
+      controlPlane = Some(controlPlane),
+      topicIdMapping = Map(
+        disklessTopicPartition.topic() -> disklessTopicPartition.topicId(),
+        disklessTopicPartition2.topic() -> disklessTopicPartition2.topicId()),
+      disklessManagedReplicasEnabled = true,
+      disklessRemoteStorageConsolidationEnabled = true,
+      consolidatingDisklessTopics = Set(disklessTopicPartition.topic(), disklessTopicPartition2.topic()),
+    )
+    try {
+      Seq(disklessTopicPartition, disklessTopicPartition2).foreach { topicIdPartition =>
+        setupHybridLeaderPartition(replicaManager, topicIdPartition, localEndOffset = 200L)
+        when(replicaManager.inklessMetadataView().getClassicToDisklessStartOffset(topicIdPartition.topicPartition()))
+          .thenReturn(100L)
+      }
+
+      @volatile var responseData: Map[TopicPartition, DeleteRecordsResponseData.DeleteRecordsPartitionResult] = Map.empty
+      replicaManager.deleteRecords(
+        timeout = 0L,
+        offsetPerPartition = Map(
+          disklessTopicPartition.topicPartition() -> 50L,
+          disklessTopicPartition2.topicPartition() -> 60L),
+        responseCallback = response => responseData = response,
+      )
+
+      waitUntilTrue(() => responseData.nonEmpty, "Delete records response was not completed")
+      assertEquals(Errors.NONE.code, responseData(disklessTopicPartition.topicPartition()).errorCode)
+      assertEquals(50L, responseData(disklessTopicPartition.topicPartition()).lowWatermark)
+      assertEquals(Errors.UNKNOWN_SERVER_ERROR.code, responseData(disklessTopicPartition2.topicPartition()).errorCode)
+      assertEquals(DeleteRecordsResponse.INVALID_LOW_WATERMARK, responseData(disklessTopicPartition2.topicPartition()).lowWatermark)
+      verify(controlPlane).advanceCrossTierLogStartOffset(anyList())
+    } finally {
+      replicaManager.shutdown(checkpointHW = false)
+    }
+  }
+
+  @Test
+  def testDeleteRecordsConsolidatingFailsWithUnknownTopicWhenTopicIdIsUnresolved(): Unit = {
+    val controlPlane = mock(classOf[ControlPlane])
+    val replicaManager = createReplicaManager(
+      List(disklessTopicPartition.topic()),
+      controlPlane = Some(controlPlane),
+      disklessManagedReplicasEnabled = true,
+      disklessRemoteStorageConsolidationEnabled = true,
+      consolidatingDisklessTopics = Set(disklessTopicPartition.topic()),
+    )
+    try {
+      setupHybridLeaderPartition(replicaManager, disklessTopicPartition, localEndOffset = 200L)
+      when(replicaManager.inklessMetadataView().getClassicToDisklessStartOffset(disklessTopicPartition.topicPartition()))
+        .thenReturn(100L)
+
+      @volatile var responseData: Map[TopicPartition, DeleteRecordsResponseData.DeleteRecordsPartitionResult] = Map.empty
+      replicaManager.deleteRecords(
+        timeout = 0L,
+        offsetPerPartition = Map(disklessTopicPartition.topicPartition() -> 50L),
+        responseCallback = response => responseData = response,
+      )
+
+      waitUntilTrue(() => responseData.nonEmpty, "Delete records response was not completed")
+      assertEquals(Errors.UNKNOWN_TOPIC_OR_PARTITION.code, responseData(disklessTopicPartition.topicPartition()).errorCode)
+      assertEquals(DeleteRecordsResponse.INVALID_LOW_WATERMARK, responseData(disklessTopicPartition.topicPartition()).lowWatermark)
+      verify(controlPlane, never()).advanceCrossTierLogStartOffset(anyList())
+    } finally {
+      replicaManager.shutdown(checkpointHW = false)
+    }
+  }
+
+  @Test
+  def testDeleteRecordsConsolidatingHighWatermarkKeepsResultWhenLowWatermarkIsUnknown(): Unit = {
+    val controlPlane = mock(classOf[ControlPlane])
+    val replicaManager = createReplicaManager(
+      List(disklessTopicPartition.topic()),
+      controlPlane = Some(controlPlane),
+      topicIdMapping = Map(disklessTopicPartition.topic() -> disklessTopicPartition.topicId()),
+      disklessManagedReplicasEnabled = true,
+      disklessRemoteStorageConsolidationEnabled = true,
+      consolidatingDisklessTopics = Set(disklessTopicPartition.topic()),
+    )
+    try {
+      val partition = setupSwitchedLeaderWithOutOfSyncFollower(
+        replicaManager, disklessTopicPartition, followerId = 2, sealOffset = 100L)
+      when(replicaManager.inklessMetadataView().getClassicToDisklessStartOffset(disklessTopicPartition.topicPartition()))
+        .thenReturn(PartitionRegistration.CLASSIC_TO_DISKLESS_SWITCH_PENDING)
+
+      @volatile var responseData: Map[TopicPartition, DeleteRecordsResponseData.DeleteRecordsPartitionResult] = Map.empty
+      replicaManager.deleteRecords(
+        timeout = 0L,
+        offsetPerPartition = Map(disklessTopicPartition.topicPartition() -> DeleteRecordsRequest.HIGH_WATERMARK),
+        responseCallback = response => responseData = response,
+      )
+
+      waitUntilTrue(() => responseData.nonEmpty, "Delete records response was not completed")
+      assertEquals(Errors.NONE.code, responseData(disklessTopicPartition.topicPartition()).errorCode)
+      assertEquals(UnifiedLog.UNKNOWN_OFFSET, responseData(disklessTopicPartition.topicPartition()).lowWatermark)
+      assertEquals(100L, partition.localLogOrException.logStartOffset)
+      verify(controlPlane, never()).advanceCrossTierLogStartOffset(anyList())
+      verify(controlPlane, never()).deleteRecords(anyList())
     } finally {
       replicaManager.shutdown(checkpointHW = false)
     }
