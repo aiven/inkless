@@ -29,7 +29,7 @@ The paths are:
 - **TS-2 / TSU-4** (out of scope): Disable consolidation and revert a CDT to a pure diskless topic. CDT is a terminal state.
 - **TS-4** (out of scope): A diskless-to-classic topic switcher. TS consolidation is a subprocess of that larger problem, and it solves a different one.
 - **Classic to tiered**: The remote storage framework already implements this path.
-- **Tiered to classic**: KIP-950 is the planned path.
+- **Tiered to classic**: [KIP-950] is the planned path.
 
 ## High-level architecture
 
@@ -49,7 +49,7 @@ The fetcher splits interleaved WAL files into per-partition local segments. The 
 
 ### Log continuity
 
-In Kafka tiered storage, tiered and local offsets can overlap, as KIP-405 defines. The split between diskless and classic local offsets is similar. Diskless offsets usually overlap local offsets because the local log is a cache, not persistent storage.
+In Kafka tiered storage, tiered and local offsets can overlap, as [KIP-405] defines. The split between diskless and classic local offsets is similar. Diskless offsets usually overlap local offsets because the local log is a cache, not persistent storage.
 
 ![Log continuity: diskless offsets overlap the local log](img/consolidation/log-continuity-1.png)
 
@@ -563,7 +563,7 @@ Consolidation fetchers report first-hop lag through `ConsolidationLocalLag`. The
 - **ListOffsets**: `EARLIEST` returns the cross-tier earliest offset (remote + local). `EARLIEST_LOCAL` and `LATEST_TIERED` return the local log start and the highest tiered offset of the broker that receives the request. `LATEST` works as usual. A lookup by timestamp on a replica that hasn't rebuilt its tier state gets the retriable `OFFSET_NOT_AVAILABLE` (see [Remote reads after WAL prune](#remote-reads-after-wal-prune)).
 - **OffsetsForLeaderEpoch**: the broker supports it for switched partitions via the diskless leader epoch mapping. Epochs below the diskless leader epoch map to the seal. The diskless leader epoch and greater epochs map to the diskless LEO. Follower divergence truncation uses this answer. For a consumer, the local classic log answers epochs below `initialDisklessLeaderEpoch`, and that epoch and later ones map to the diskless LEO.
 - **DeleteRecords**: the broker supports it for hybrid (switched) partitions from phase 2 of the switch on. It rejects the request with `INVALID_REQUEST` while the switch of the partition is pending or in phase 1. For more information, see [Additional Behavior](CLASSIC_TO_DISKLESS_SWITCH.md#additional-behavior).
-  - *Known limitation (authorization).* With an authorizer active, `DeleteRecords` on a switched or consolidating partition requires the broker's inter-broker principal to have `DELETE` permission on the topic when the request arrives at a follower. Clients without an AZ receive the controller leader directly, while for AZ-aware clients `InklessTopicMetadataTransformer` advertises a same-AZ replica (often a follower) as the client-facing leader. The receiving broker forwards the leader-only leg to the real KRaft leader over the inter-broker listener (`DisklessDeleteRecordsForwarder`) as a plain `DeleteRecords`, which the leader authorizes against the forwarding broker's principal, not the original client's. If the broker principal lacks `DELETE` on the topic, the leader rejects the forwarded leg with `TOPIC_AUTHORIZATION_FAILED` and the operation fails. Deployments where the inter-broker principal is a super-user (the common case) don't hit this issue. Inkless accepts this limitation for now. The proper fix wraps the forwarded request in a KIP-590 envelope so the leader re-authorizes against the original client principal. That fix requires API work to accept `Envelope` requests on the broker inter-broker listener (today only the controller listener accepts them) and to add a broker-side envelope handler. That work remains deferred.
+  - *Known limitation (authorization).* With an authorizer active, `DeleteRecords` on a switched or consolidating partition requires the broker's inter-broker principal to have `DELETE` permission on the topic when the request arrives at a follower. Clients without an AZ receive the controller leader directly, while for AZ-aware clients `InklessTopicMetadataTransformer` advertises a same-AZ replica (often a follower) as the client-facing leader. The receiving broker forwards the leader-only leg to the real KRaft leader over the inter-broker listener (`DisklessDeleteRecordsForwarder`) as a plain `DeleteRecords`, which the leader authorizes against the forwarding broker's principal, not the original client's. If the broker principal lacks `DELETE` on the topic, the leader rejects the forwarded leg with `TOPIC_AUTHORIZATION_FAILED` and the operation fails. Deployments where the inter-broker principal is a super-user (the common case) don't hit this issue. Inkless accepts this limitation for now. The proper fix wraps the forwarded request in a [KIP-590] envelope so the leader re-authorizes against the original client principal. That fix requires API work to accept `Envelope` requests on the broker inter-broker listener (today only the controller listener accepts them) and to add a broker-side envelope handler. That work remains deferred.
 - **Transactions**: Transactional offset commits are allowed for diskless sources. Abort markers are preserved for the local portion of a consolidating partition. Transactions that span the consolidation boundary into the diskless portion are not supported: the broker logs a warning and those offsets have no abort markers.
 - **Unclean leader election**: Disabled on classic-to-diskless switch (KC-129).
 
@@ -585,3 +585,7 @@ System tests (ducktape) cover consolidating born-diskless topics and switched to
 - [FEATURES.md](FEATURES.md#managed-replicas): Managed replicas, the replica-assignment piece of TS unification.
 - [CLASSIC_TO_DISKLESS_SWITCH.md](CLASSIC_TO_DISKLESS_SWITCH.md): The classic-to-diskless migration that produces a consolidating topic. Sets `diskless.enable` and `remote.storage.enable` atomically.
 - [ARCHITECTURE.md](ARCHITECTURE.md), [GLOSSARY.md](GLOSSARY.md).
+
+[KIP-950]: https://cwiki.apache.org/confluence/display/KAFKA/KIP-950%3A++Tiered+Storage+Disablement
+[KIP-405]: https://cwiki.apache.org/confluence/display/KAFKA/KIP-405%3A+Kafka+Tiered+Storage
+[KIP-590]: https://cwiki.apache.org/confluence/display/KAFKA/KIP-590%3A+Redirect+Zookeeper+Mutation+Protocols+to+The+Controller

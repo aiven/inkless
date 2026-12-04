@@ -97,16 +97,16 @@ current Inkless version and add the tag to the published release. See
 
 | Kafka version | Branch        |
 |---------------|---------------|
-| 4.4           | `inkless-4.4` |
-| 4.3           | `inkless-4.3` |
-| 4.2           | `inkless-4.2` |
-| 4.1           | `inkless-4.1` |
+| 4.4           | [inkless-4.4] |
+| 4.3           | [inkless-4.3] |
+| 4.2           | [inkless-4.2] |
+| 4.1           | [inkless-4.1] |
 
 ### Inactive (no longer updated)
 
 | Kafka version | Branch        | Last release         |
 |---------------|---------------|----------------------|
-| 4.0           | `inkless-4.0` | `inkless-4.0.2-0.37` |
+| 4.0           | [inkless-4.0] | [inkless-4.0.2-0.37] |
 
 If a commit cannot be cleanly backported across active branches, they may diverge by one
 version increment (see [Versioning Strategy](VERSIONING-STRATEGY.md)).
@@ -119,7 +119,7 @@ The release process is fully automated via GitHub Actions once the release branc
 
 - All target inkless commits are merged to `main`.
 - Active release branches (`inkless-4.1`, `inkless-4.2`, ...) have been updated with those
-  commits via the cherry-pick sync process (see `inkless-sync/CHERRY-PICK-SYNC-GUIDE.md`).
+  commits via the cherry-pick sync process (see [`inkless-sync/CHERRY-PICK-SYNC-GUIDE.md`]).
 - Branches have been pushed to `origin`.
 
 ### Trigger the release
@@ -163,7 +163,7 @@ Don't cut a new one.
 3. Run **Inkless Release** with the same `inkless_version` and `resume=true`. The workflow builds
    the highest patch tag for each branch. Then it regenerates the release notes, which list every tag of the version, and uploads the binary.
 
-The `CHANGELOG.md` heading keeps the old Kafka version. The next release entry lists the new one.
+The [`CHANGELOG.md`] heading keeps the old Kafka version. The next release entry lists the new one.
 
 For the commands and the effects on the release assets, see
 [Release the sync under the current Inkless version](../../inkless-sync/RELEASE-SYNC-GUIDE.md#release-the-sync-under-the-current-inkless-version).
@@ -171,8 +171,8 @@ For the commands and the effects on the release assets, see
 ### Break-glass: build and publish by hand
 
 Only if the workflow is unavailable. This reproduces steps 4-5 using the same `make` targets the
-workflow calls (`inkless-publish.yml`). Do it per **Kafka-base tag** (one per active branch), building
-each architecture. `VERSION`/`DIST_VERSION` are derived from `gradle.properties` at the checked-out
+workflow calls ([`inkless-publish.yml`]). Do it per **Kafka-base tag** (one per active branch), building
+each architecture. `VERSION`/`DIST_VERSION` are derived from [`gradle.properties`] at the checked-out
 tag, so no version override is needed. The image tag is `<kafka-version>-<increment>-<arch>`
 (e.g. `4.1.2-0.45-amd64`) -- NOT `<increment>-<arch>`.
 
@@ -208,7 +208,7 @@ the workflow is available.
 
 Every release increment gets an entry in [CHANGELOG.md](CHANGELOG.md) and a curated GitHub
 release-notes summary. Both are generated from the commit history plus the auto-generated
-`configs.rst`/`metrics.rst` diffs between the previous and new `inkless-release-*` tags, then curated
+[`configs.rst`]/[`metrics.rst`] diffs between the previous and new `inkless-release-*` tags, then curated
 (metric deltas in particular need review -- see the changelog header for why).
 
 The **curated summary is injected into the GitHub Release body automatically** by the release
@@ -219,7 +219,7 @@ and re-running publish reproduces the same notes rather than clobbering them.
 The **detailed CHANGELOG.md entry is a manual commit to `main` via a normal PR** (there is no
 automation and no auto-PR). Because it is diffed from the new `inkless-release-<N>` tag, it can
 only be produced **after** the release workflow creates that tag -- in practice at the start of
-the next increment's prep. Generate it and prepend to `docs/inkless/CHANGELOG.md`:
+the next increment's prep. Generate it and prepend to [`docs/inkless/CHANGELOG.md`]:
 
 ```bash
 # Detailed CHANGELOG entry for inkless-release-<N> (prepend to CHANGELOG.md, then PR to main)
@@ -239,10 +239,24 @@ in future runs.
 
 For details on how Inkless versions work, see [Versioning Strategy](VERSIONING-STRATEGY.md).
 
-The increment number is carried only by tags, never by `gradle.properties`, so a release involves
+The increment number is carried only by tags, never by [`gradle.properties`], so a release involves
 no per-branch version bump commit.
 
 **Quick summary:**
 - Same Inkless version (e.g., `0.33`) across Kafka versions = same Inkless features
 - Higher Inkless version = newer features
 - Choose Kafka version based on your compatibility needs
+
+[`inkless-sync/CHERRY-PICK-SYNC-GUIDE.md`]: ../../inkless-sync/CHERRY-PICK-SYNC-GUIDE.md
+[`CHANGELOG.md`]: CHANGELOG.md
+[`inkless-publish.yml`]: ../../.github/workflows/inkless-publish.yml
+[`gradle.properties`]: ../../gradle.properties
+[`configs.rst`]: configs.rst
+[`metrics.rst`]: metrics.rst
+[`docs/inkless/CHANGELOG.md`]: CHANGELOG.md
+[inkless-4.4]: https://github.com/aiven/inkless/tree/inkless-4.4
+[inkless-4.3]: https://github.com/aiven/inkless/tree/inkless-4.3
+[inkless-4.2]: https://github.com/aiven/inkless/tree/inkless-4.2
+[inkless-4.1]: https://github.com/aiven/inkless/tree/inkless-4.1
+[inkless-4.0]: https://github.com/aiven/inkless/tree/inkless-4.0
+[inkless-4.0.2-0.37]: https://github.com/aiven/inkless/tree/inkless-4.0.2-0.37
