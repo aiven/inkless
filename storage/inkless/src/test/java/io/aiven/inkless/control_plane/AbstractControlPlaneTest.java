@@ -1994,12 +1994,26 @@ public abstract class AbstractControlPlaneTest {
         @Test
         void prunePreservesExistingCrossTierStart() {
             controlPlane.advanceCrossTierLogStartOffset(List.of(
-                new AdvanceCrossTierLogStartOffsetRequest(topicId, 0, 5)
+                new AdvanceCrossTierLogStartOffsetRequest(topicId, 0, 15)
             ));
 
             controlPlane.pruneDisklessLogs(List.of(new PruneDisklessLogsRequest(tidp, 19)), 0);
 
-            assertThat(controlPlane.getCrossTierLogStart(tidp)).hasValue(5);
+            assertThat(controlPlane.getCrossTierLogStart(tidp)).hasValue(15);
+        }
+
+        @Test
+        void advanceBelowWalStartBeforeFirstPruneKeepsWalStart() {
+            assertThat(controlPlane.advanceCrossTierLogStartOffset(List.of(
+                new AdvanceCrossTierLogStartOffsetRequest(topicId, 0, 5)
+            ))).containsExactly(AdvanceCrossTierLogStartOffsetResponse.success(10));
+
+            controlPlane.pruneDisklessLogs(List.of(new PruneDisklessLogsRequest(tidp, 19)), 0);
+
+            assertThat(controlPlane.getCrossTierLogStart(tidp)).hasValue(10);
+            assertThat(controlPlane.listOffsets(List.of(
+                new ListOffsetsRequest(tidp, EARLIEST_TIMESTAMP)
+            ))).containsExactly(ListOffsetsResponse.success(tidp, NO_TIMESTAMP, 10));
         }
     }
 
@@ -2090,6 +2104,25 @@ public abstract class AbstractControlPlaneTest {
             assertThat(controlPlane.listOffsets(List.of(
                 new ListOffsetsRequest(tidp, EARLIEST_TIMESTAMP)
             ))).containsExactly(ListOffsetsResponse.success(tidp, NO_TIMESTAMP, deletedUpTo));
+        }
+
+        @Test
+        void deleteRecordsBelowClassicStartKeepsEarliest() {
+            initSwitchedLog();
+            commitDisklessBatchAtSeal();
+
+            final long deletedUpTo = classicLogStart - 5;
+            controlPlane.deleteRecords(List.of(new DeleteRecordsRequest(tidp, deletedUpTo)));
+            assertThat(controlPlane.advanceCrossTierLogStartOffset(List.of(
+                new AdvanceCrossTierLogStartOffsetRequest(topicId, 0, deletedUpTo)
+            ))).containsExactly(AdvanceCrossTierLogStartOffsetResponse.success(classicLogStart));
+
+            controlPlane.pruneDisklessLogs(List.of(new PruneDisklessLogsRequest(tidp, seal - 1)), 0);
+
+            assertThat(controlPlane.getCrossTierLogStart(tidp)).hasValue(classicLogStart);
+            assertThat(controlPlane.listOffsets(List.of(
+                new ListOffsetsRequest(tidp, EARLIEST_TIMESTAMP)
+            ))).containsExactly(ListOffsetsResponse.success(tidp, NO_TIMESTAMP, classicLogStart));
         }
 
         @Test

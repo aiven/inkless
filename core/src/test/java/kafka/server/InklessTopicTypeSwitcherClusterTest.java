@@ -22,9 +22,14 @@ import org.apache.kafka.clients.CommonClientConfigs;
 import org.apache.kafka.clients.admin.Admin;
 import org.apache.kafka.clients.admin.AdminClient;
 import org.apache.kafka.clients.admin.AlterConfigOp;
+import org.apache.kafka.clients.admin.AlterDisklessSwitchOptions;
 import org.apache.kafka.clients.admin.ConfigEntry;
 import org.apache.kafka.clients.admin.CreateTopicsResult;
+import org.apache.kafka.clients.admin.ListOffsetsResult;
+import org.apache.kafka.clients.admin.NewPartitionReassignment;
 import org.apache.kafka.clients.admin.NewTopic;
+import org.apache.kafka.clients.admin.OffsetSpec;
+import org.apache.kafka.clients.admin.RecordsToDelete;
 import org.apache.kafka.clients.admin.TransactionDescription;
 import org.apache.kafka.clients.admin.TransactionState;
 import org.apache.kafka.clients.consumer.Consumer;
@@ -32,6 +37,7 @@ import org.apache.kafka.clients.consumer.ConsumerConfig;
 import org.apache.kafka.clients.consumer.ConsumerRecord;
 import org.apache.kafka.clients.consumer.ConsumerRecords;
 import org.apache.kafka.clients.consumer.KafkaConsumer;
+import org.apache.kafka.clients.consumer.OffsetAndMetadata;
 import org.apache.kafka.clients.producer.KafkaProducer;
 import org.apache.kafka.clients.producer.Producer;
 import org.apache.kafka.clients.producer.ProducerConfig;
@@ -54,20 +60,25 @@ import org.apache.kafka.coordinator.group.GroupCoordinatorConfig;
 import org.apache.kafka.metadata.InitDisklessLogFields;
 import org.apache.kafka.metadata.PartitionRegistration;
 import org.apache.kafka.server.IntegrationTestUtils;
+import org.apache.kafka.server.config.KRaftConfigs;
 import org.apache.kafka.server.config.ReplicationConfigs;
 import org.apache.kafka.server.config.ServerConfigs;
+import org.apache.kafka.server.config.ServerLogConfigs;
 import org.apache.kafka.server.log.remote.metadata.storage.TopicBasedRemoteLogMetadataManager;
 import org.apache.kafka.server.log.remote.metadata.storage.TopicBasedRemoteLogMetadataManagerConfig;
 import org.apache.kafka.server.log.remote.storage.RemoteLogManagerConfig;
 import org.apache.kafka.storage.internals.log.UnifiedLog;
+import org.apache.kafka.test.TestUtils;
 
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.TestInfo;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.EnumSource;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.testcontainers.junit.jupiter.Container;
@@ -81,6 +92,7 @@ import java.util.Collection;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.CountDownLatch;
@@ -100,6 +112,7 @@ import io.aiven.inkless.test_utils.PostgreSQLTestContainer;
 import io.aiven.inkless.test_utils.S3TestContainer;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertInstanceOf;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
@@ -129,6 +142,22 @@ public class InklessTopicTypeSwitcherClusterTest {
         LEGACY
     }
 
+    /**
+     * Tags a test that keeps a switched partition in phase 1. For such a test, the setup configures the
+     * tiered storage plugin with a bucket that doesn't exist. Segment uploads fail, and the remote copy
+     * task retries them, until the test creates the bucket.
+     */
+    private static final String BLOCKS_REMOTE_UPLOADS = "blocks-remote-uploads";
+
+    /**
+     * Tags a test that stops a broker like a crash. For such a test, the setup turns off the controlled
+     * shutdown and sets the broker session timeout to 30 seconds. The stopped broker then stays in the ISR
+     * until its session expires.
+     */
+    private static final String NO_CONTROLLED_SHUTDOWN = "no-controlled-shutdown";
+
+    private String tieredStorageBucket;
+
     @BeforeEach
     public void setup(final TestInfo testInfo) throws Exception {
         log.warn("[stage=setup] Initializing containers and 3-broker cluster");
@@ -149,6 +178,10 @@ public class InklessTopicTypeSwitcherClusterTest {
             ));
         }
 
+        tieredStorageBucket = testInfo.getTags().contains(BLOCKS_REMOTE_UPLOADS)
+            ? "tiered-" + UUID.randomUUID().toString().substring(0, 8)
+            : s3Container.getBucketName();
+
         final TestKitNodes nodes = new TestKitNodes.Builder()
             .setCombined(true)
             .setNumBrokerNodes(3)
@@ -156,14 +189,15 @@ public class InklessTopicTypeSwitcherClusterTest {
             .setPerServerProperties(perServerProps)
             .build();
 
-        cluster = new KafkaClusterTestKit.Builder(nodes)
+        final KafkaClusterTestKit.Builder clusterBuilder = new KafkaClusterTestKit.Builder(nodes)
             .setConfigProp(GroupCoordinatorConfig.OFFSETS_TOPIC_REPLICATION_FACTOR_CONFIG, "1")
             .setConfigProp(ServerConfigs.DISKLESS_STORAGE_SYSTEM_ENABLE_CONFIG, "true")
             .setConfigProp(ServerConfigs.DISKLESS_MANAGED_REPLICAS_ENABLE_CONFIG, "true")
             .setConfigProp(ServerConfigs.DISKLESS_REMOTE_STORAGE_CONSOLIDATION_ENABLE_CONFIG, "true")
             .setConfigProp(ServerConfigs.DISKLESS_ALLOW_FROM_CLASSIC_ENABLE_CONFIG, "true")
             .setConfigProp(RemoteLogManagerConfig.REMOTE_LOG_STORAGE_SYSTEM_ENABLE_PROP, "true")
-            .setConfigProp(RemoteLogManagerConfig.REMOTE_LOG_MANAGER_TASK_INTERVAL_MS_PROP, "5000")
+            .setConfigProp(RemoteLogManagerConfig.REMOTE_LOG_MANAGER_TASK_INTERVAL_MS_PROP, "1000")
+            .setConfigProp(ServerLogConfigs.LOG_CLEANUP_INTERVAL_MS_CONFIG, "500")
             .setConfigProp(RemoteLogManagerConfig.REMOTE_LOG_MANAGER_FOLLOWER_THREAD_POOL_SIZE_PROP, "4")
             .setConfigProp(RemoteLogManagerConfig.REMOTE_LOG_METADATA_MANAGER_CLASS_NAME_PROP, TopicBasedRemoteLogMetadataManager.class.getName())
             .setConfigProp(RemoteLogManagerConfig.REMOTE_LOG_METADATA_MANAGER_LISTENER_NAME_PROP, "EXTERNAL")
@@ -178,7 +212,7 @@ public class InklessTopicTypeSwitcherClusterTest {
             .setConfigProp(RSM_CONFIG_PREFIX + "custom.metadata.fields.include", "REMOTE_SIZE")
             .setConfigProp(RSM_CONFIG_PREFIX + "key.prefix", "switch-int-test/")
             .setConfigProp(RSM_CONFIG_PREFIX + "storage.backend.class", "io.aiven.kafka.tieredstorage.storage.s3.S3Storage")
-            .setConfigProp(RSM_CONFIG_PREFIX + "storage.s3.bucket.name", s3Container.getBucketName())
+            .setConfigProp(RSM_CONFIG_PREFIX + "storage.s3.bucket.name", tieredStorageBucket)
             .setConfigProp(RSM_CONFIG_PREFIX + "storage.s3.region", s3Container.getRegion())
             .setConfigProp(RSM_CONFIG_PREFIX + "storage.s3.endpoint.url", s3Container.getEndpoint())
             .setConfigProp(RSM_CONFIG_PREFIX + "storage.s3.path.style.access.enabled", "true")
@@ -195,8 +229,13 @@ public class InklessTopicTypeSwitcherClusterTest {
             .setConfigProp(InklessConfig.PREFIX + InklessConfig.STORAGE_PREFIX + S3StorageConfig.S3_ENDPOINT_URL_CONFIG, s3Container.getEndpoint())
             .setConfigProp(InklessConfig.PREFIX + InklessConfig.STORAGE_PREFIX + S3StorageConfig.S3_PATH_STYLE_ENABLED_CONFIG, "true")
             .setConfigProp(InklessConfig.PREFIX + InklessConfig.STORAGE_PREFIX + S3StorageConfig.AWS_ACCESS_KEY_ID_CONFIG, s3Container.getAccessKey())
-            .setConfigProp(InklessConfig.PREFIX + InklessConfig.STORAGE_PREFIX + S3StorageConfig.AWS_SECRET_ACCESS_KEY_CONFIG, s3Container.getSecretKey())
-            .build();
+            .setConfigProp(InklessConfig.PREFIX + InklessConfig.STORAGE_PREFIX + S3StorageConfig.AWS_SECRET_ACCESS_KEY_CONFIG, s3Container.getSecretKey());
+        if (testInfo.getTags().contains(NO_CONTROLLED_SHUTDOWN)) {
+            clusterBuilder
+                .setConfigProp(ServerConfigs.CONTROLLED_SHUTDOWN_ENABLE_CONFIG, "false")
+                .setConfigProp(KRaftConfigs.BROKER_SESSION_TIMEOUT_MS_CONFIG, "30000");
+        }
+        cluster = clusterBuilder.build();
 
         cluster.format();
         cluster.startup();
@@ -300,6 +339,151 @@ public class InklessTopicTypeSwitcherClusterTest {
 
         log.warn("[stage=consume-verify] Produced counts before consume verification={}", producedCounts);
         consumeAndAssertTopicCounts(baseConsumerConfigs(), topics, producedCounts);
+    }
+
+    // The consumer tails the log. Its fetches wait at the log end, and diskless storage answers
+    // them. A second consumer in the same group validates the committed position with
+    // `OffsetsForLeaderEpoch` before its first fetch, and resets if the answer is below the position.
+    @Test
+    public void testConsumerResumesFromCommittedOffsetPastSeal() throws Exception {
+        final String topic = "resume-past-seal-" + UUID.randomUUID().toString().substring(0, 8);
+        final TopicPartition tp = new TopicPartition(topic, 0);
+        final int classicRecords = 20;
+        final int disklessRecords = 30;
+        final int recordsAfterCommit = 5;
+
+        final Map<String, Object> consumerConfigs = baseConsumerConfigs();
+        consumerConfigs.put(ConsumerConfig.ENABLE_AUTO_COMMIT_CONFIG, "false");
+
+        try (Admin admin = AdminClient.create(baseClientConfigs());
+             Producer<byte[], byte[]> producer = new KafkaProducer<>(producerConfigs())) {
+            admin.createTopics(List.of(new NewTopic(topic, 1, (short) 3)
+                .configs(Map.of(TopicConfig.DISKLESS_ENABLE_CONFIG, "false")))).all().get(30, TimeUnit.SECONDS);
+
+            for (int i = 0; i < classicRecords; i++) {
+                assertTrue(sendWithRetry(producer, new ProducerRecord<>(topic, 0, null, ("classic-" + i).getBytes(StandardCharsets.UTF_8))));
+            }
+
+            alterTopicConfigWithIncrementalAlterConfigs(admin, topic, Map.of(TopicConfig.DISKLESS_ENABLE_CONFIG, "true"));
+            TopicMetadataProbe.awaitValue(admin, topic, TopicConfig.DISKLESS_ENABLE_CONFIG, "true");
+
+            final long committedOffset;
+            try (Consumer<byte[], byte[]> consumer = new KafkaConsumer<>(consumerConfigs)) {
+                consumer.assign(List.of(tp));
+                final long deadline = System.currentTimeMillis() + Duration.ofSeconds(120).toMillis();
+                while (consumer.position(tp) < classicRecords && System.currentTimeMillis() < deadline) {
+                    consumer.poll(Duration.ofMillis(200));
+                }
+                for (int i = 0; i < disklessRecords; i++) {
+                    producer.send(new ProducerRecord<>(topic, 0, null, ("diskless-" + i).getBytes(StandardCharsets.UTF_8)));
+                    while (consumer.position(tp) < classicRecords + i + 1 && System.currentTimeMillis() < deadline) {
+                        consumer.poll(Duration.ofMillis(200));
+                    }
+                }
+                consumer.commitSync();
+                final var committed = consumer.committed(Set.of(tp)).get(tp);
+                log.warn("[stage=committed] committed={}", committed);
+                committedOffset = committed.offset();
+                assertTrue(committed.leaderEpoch().orElse(-1) > 0,
+                    "A position past the seal carries a diskless leader epoch, but the commit has " + committed.leaderEpoch());
+            }
+            assertEquals(classicRecords + disklessRecords, committedOffset);
+
+            for (int i = 0; i < recordsAfterCommit; i++) {
+                assertTrue(sendWithRetry(producer, new ProducerRecord<>(topic, 0, null, ("after-commit-" + i).getBytes(StandardCharsets.UTF_8))));
+            }
+
+            try (Consumer<byte[], byte[]> consumer = new KafkaConsumer<>(consumerConfigs)) {
+                consumer.assign(List.of(tp));
+                final long deadline = System.currentTimeMillis() + Duration.ofSeconds(90).toMillis();
+                ConsumerRecords<byte[], byte[]> records = ConsumerRecords.empty();
+                while (records.isEmpty() && System.currentTimeMillis() < deadline) {
+                    records = consumer.poll(Duration.ofSeconds(1));
+                }
+                assertTrue(!records.isEmpty(), "The resumed consumer read no records");
+                assertEquals(committedOffset, records.iterator().next().offset(),
+                    "The resumed consumer didn't start at its committed offset");
+            }
+        }
+    }
+
+    // Local retention deletes the consolidated segments that the leader uploaded, so the local log of the leader
+    // starts past the seal. A replica that a reassignment adds starts below the seal, and it rebuilds its log from
+    // the consolidated segment in remote storage that ends before the local log start of the leader. On an idle
+    // leader, local retention also rolls the last segment, and the broker uploads and deletes it. The local log of
+    // the leader is then empty.
+    @ParameterizedTest(name = "idleLeader={0}")
+    @ValueSource(booleans = {false, true})
+    public void testAddedReplicaRebuildsWhenLeaderLocalLogStartsPastSeal(final boolean idleLeader) throws Exception {
+        final String topic = "switch-added-replica-" + UUID.randomUUID().toString().substring(0, 8);
+        final TopicPartition tp = new TopicPartition(topic, 0);
+        final int classicRecords = 300;
+        final int disklessRecords = 2500;
+        final byte[] value = new byte[1500];
+
+        try (Admin admin = AdminClient.create(baseClientConfigs());
+             Producer<byte[], byte[]> producer = new KafkaProducer<>(producerConfigs())) {
+            // Consolidation fetches one batch at a time unless a segment is larger than the largest batch.
+            admin.createTopics(List.of(new NewTopic(topic, Map.of(0, List.of(0, 1))).configs(Map.of(
+                TopicConfig.DISKLESS_ENABLE_CONFIG, "false",
+                TopicConfig.SEGMENT_BYTES_CONFIG, "1048576",
+                TopicConfig.MAX_MESSAGE_BYTES_CONFIG, "262144")))).all().get(30, TimeUnit.SECONDS);
+            TopicMetadataProbe.awaitVisible(admin, topic);
+            for (int i = 0; i < classicRecords; i++) {
+                producer.send(new ProducerRecord<>(topic, 0, null, value));
+            }
+            producer.flush();
+            alterTopicConfigWithIncrementalAlterConfigs(admin, topic, Map.of(TopicConfig.DISKLESS_ENABLE_CONFIG, "true"));
+            final long seal = waitForSealOffset(admin, topic, 0, offset -> offset >= 0);
+            assertEquals(classicRecords, seal);
+            waitForClassicPrefixInRemoteStorage(admin, topic);
+            for (int i = 0; i < disklessRecords; i++) {
+                producer.send(new ProducerRecord<>(topic, 0, null, value));
+            }
+            producer.flush();
+            final long endOffset = seal + disklessRecords;
+
+            final int leaderId = cluster.brokers().get(0).replicaManager().getPartitionOrException(tp).isLeader() ? 0 : 1;
+            final UnifiedLog leaderLog = cluster.brokers().get(leaderId).replicaManager().getLog(tp).get();
+            alterTopicConfigWithIncrementalAlterConfigs(admin, topic, Map.of(TopicConfig.LOCAL_LOG_RETENTION_MS_CONFIG, "1000"));
+            final long expectedLocalLogStart = idleLeader ? endOffset : seal + 1;
+            TestUtils.waitForCondition(() -> leaderLog.localLogStartOffset() >= expectedLocalLogStart, 240_000L,
+                () -> "Local retention didn't move the local log start of the leader to " + expectedLocalLogStart
+                    + ": it's " + leaderLog.localLogStartOffset() + ", and the log end offset is "
+                    + leaderLog.logEndOffset());
+
+            admin.alterPartitionReassignments(Map.of(tp, Optional.of(new NewPartitionReassignment(List.of(0, 1, 2)))))
+                .all().get(30, TimeUnit.SECONDS);
+            final ReplicaManager addedReplica = cluster.brokers().get(2).replicaManager();
+            // The classic fetcher rebuilds the log, and it evicts the partition when it hands off to consolidation.
+            TestUtils.waitForCondition(
+                () -> addedReplica.getLog(tp).isDefined() && addedReplica.getLog(tp).get().logEndOffset() >= seal
+                    && addedReplica.replicaFetcherManager().getFetcher(tp).isEmpty(),
+                60_000L,
+                () -> "The added replica didn't rebuild its log up to the seal " + seal + " and hand off to "
+                    + "consolidation: its log end offset is "
+                    + (addedReplica.getLog(tp).isDefined() ? addedReplica.getLog(tp).get().logEndOffset() : -1)
+                    + ", and the classic fetcher " + (addedReplica.replicaFetcherManager().getFetcher(tp).isEmpty()
+                        ? "doesn't hold" : "still holds") + " the partition");
+
+            // Broker 2 is in az3. The metadata routing sends a consumer in that zone to the added replica.
+            final Map<String, Object> consumerConfigs = baseConsumerConfigs();
+            consumerConfigs.put(ConsumerConfig.ENABLE_AUTO_COMMIT_CONFIG, "false");
+            consumerConfigs.put(ConsumerConfig.CLIENT_ID_CONFIG, "added-replica,diskless_az=az3");
+            try (Consumer<byte[], byte[]> consumer = new KafkaConsumer<>(consumerConfigs)) {
+                consumer.assign(List.of(tp));
+                consumer.seek(tp, 0L);
+                long nextOffset = 0;
+                final long deadline = System.currentTimeMillis() + Duration.ofSeconds(60).toMillis();
+                while (nextOffset < endOffset && System.currentTimeMillis() < deadline) {
+                    for (ConsumerRecord<byte[], byte[]> record : consumer.poll(Duration.ofMillis(500))) {
+                        assertEquals(nextOffset, record.offset());
+                        nextOffset++;
+                    }
+                }
+                assertEquals(endOffset, nextOffset, "The consumer in az3 didn't read every record");
+            }
+        }
     }
 
     private Map<String, Object> baseClientConfigs() {
@@ -442,6 +626,83 @@ public class InklessTopicTypeSwitcherClusterTest {
         admin.incrementalAlterConfigs(Map.of(topicResource, operations)).all().get(20, TimeUnit.SECONDS);
     }
 
+    // The metadata routing sends a client to an alive ISR member while the switch is pending. A consumer validates
+    // a position that has a leader epoch with OffsetsForLeaderEpoch before it fetches. An in-sync follower must
+    // answer that request.
+    @Test
+    @Tag(NO_CONTROLLED_SHUTDOWN)
+    public void testConsumerRoutedToInSyncFollowerReadsWhileSwitchIsPending() throws Exception {
+        final String topic = "switch-pending-follower-" + UUID.randomUUID().toString().substring(0, 8);
+        final TopicPartition tp = new TopicPartition(topic, 0);
+        final long position = 5;
+
+        try (Admin admin = AdminClient.create(baseClientConfigs())) {
+            admin.createTopics(List.of(new NewTopic(topic, 1, (short) 3)
+                .configs(Map.of(TopicConfig.DISKLESS_ENABLE_CONFIG, "false")))).all().get(30, TimeUnit.SECONDS);
+            TopicMetadataProbe.awaitVisible(admin, topic);
+            produceRecords(topic, 20);
+
+            final var partition = admin.describeTopics(List.of(topic)).allTopicNames()
+                .get(10, TimeUnit.SECONDS).get(topic).partitions().get(0);
+            final int leader = partition.leader().id();
+            final List<Integer> followers = partition.replicas().stream()
+                .map(node -> node.id()).filter(id -> id != leader).sorted().toList();
+            // Broker 0 also runs the controller. The test stops the follower with the higher ID, which is never broker 0.
+            final int follower = followers.get(0);
+            final int stoppedFollower = followers.get(1);
+            final int classicLeaderEpoch =
+                cluster.brokers().get(leader).replicaManager().onlinePartition(tp).get().getLeaderEpoch();
+
+            // The stopped follower stays in the ISR and never fetches the next record. The leader's high watermark
+            // then stays below its log end offset, and the leader doesn't propose the seal.
+            cluster.brokers().get(stoppedFollower).shutdown();
+            final Map<String, Object> acksOneConfigs = baseClientConfigs();
+            acksOneConfigs.put(ProducerConfig.ACKS_CONFIG, "1");
+            acksOneConfigs.put(ProducerConfig.ENABLE_IDEMPOTENCE_CONFIG, "false");
+            try (Producer<byte[], byte[]> producer = new KafkaProducer<>(acksOneConfigs)) {
+                producer.send(new ProducerRecord<>(topic, 0, null, "unreplicated".getBytes(StandardCharsets.UTF_8)))
+                    .get(30, TimeUnit.SECONDS);
+            }
+
+            alterTopicConfigWithIncrementalAlterConfigs(admin, topic, Map.of(TopicConfig.DISKLESS_ENABLE_CONFIG, "true"));
+            final InklessMetadataView followerView = cluster.brokers().get(follower).replicaManager().inklessMetadataView();
+            final long pendingDeadline = System.currentTimeMillis() + Duration.ofSeconds(10).toMillis();
+            while (followerView.getClassicToDisklessStartOffset(tp) != PartitionRegistration.CLASSIC_TO_DISKLESS_SWITCH_PENDING
+                    && System.currentTimeMillis() < pendingDeadline) {
+                Thread.sleep(10);
+            }
+            assertEquals(PartitionRegistration.CLASSIC_TO_DISKLESS_SWITCH_PENDING,
+                followerView.getClassicToDisklessStartOffset(tp), "The follower didn't apply the pending switch");
+
+            // Broker N is in zone az(N+1). A client in the follower's zone gets the follower as the leader.
+            final String followerZone = "az" + (follower + 1);
+            final Map<String, Object> zoneAdminConfigs = baseClientConfigs();
+            zoneAdminConfigs.put(CommonClientConfigs.CLIENT_ID_CONFIG, "pending-follower-admin,diskless_az=" + followerZone);
+            try (Admin zoneAdmin = AdminClient.create(zoneAdminConfigs)) {
+                assertEquals(follower, zoneAdmin.describeTopics(List.of(topic)).allTopicNames()
+                    .get(10, TimeUnit.SECONDS).get(topic).partitions().get(0).leader().id());
+            }
+
+            final Map<String, Object> consumerConfigs = baseConsumerConfigs();
+            consumerConfigs.put(ConsumerConfig.ENABLE_AUTO_COMMIT_CONFIG, "false");
+            consumerConfigs.put(ConsumerConfig.CLIENT_ID_CONFIG, "pending-follower-consumer,diskless_az=" + followerZone);
+            try (Consumer<byte[], byte[]> consumer = new KafkaConsumer<>(consumerConfigs)) {
+                consumer.assign(List.of(tp));
+                // A consumer that resumes from a committed offset has the leader epoch of that offset.
+                consumer.seek(tp, new OffsetAndMetadata(position, Optional.of(classicLeaderEpoch), ""));
+                final long deadline = System.currentTimeMillis() + Duration.ofSeconds(15).toMillis();
+                ConsumerRecords<byte[], byte[]> records = ConsumerRecords.empty();
+                while (records.isEmpty() && System.currentTimeMillis() < deadline) {
+                    records = consumer.poll(Duration.ofMillis(250));
+                }
+                assertFalse(records.isEmpty(), "The consumer read no record from the in-sync follower");
+                assertEquals(position, records.iterator().next().offset());
+            }
+            assertEquals(PartitionRegistration.CLASSIC_TO_DISKLESS_SWITCH_PENDING,
+                followerView.getClassicToDisklessStartOffset(tp), "The switch didn't stay pending during the read");
+        }
+    }
+
     @Test
     public void testSwitchRejectedWhenPartitionIsOfflineOrUnderReplicated() throws Exception {
         final String topic = "switch-unhealthy-" + UUID.randomUUID().toString().substring(0, 8);
@@ -553,7 +814,16 @@ public class InklessTopicTypeSwitcherClusterTest {
                 new NewTopic(topic, 1, (short) 3)
                     .configs(Map.of(TopicConfig.DISKLESS_ENABLE_CONFIG, "false"))
             )).all().get(30, TimeUnit.SECONDS);
-            TopicMetadataProbe.awaitVisible(admin, topic);
+            // Wait until every replica creates its online partition and local log before flipping
+            // `diskless.enable=true`. Otherwise the leader can receive topic creation and
+            // `CLASSIC_TO_DISKLESS_SWITCH_PENDING` in one coalesced delta without a local log,
+            // triggering `ReplicaManager`'s missing-log guard and leaving the switch at `-2`.
+            final TopicPartition tp = new TopicPartition(topic, 0);
+            TestUtils.waitForCondition(
+                () -> cluster.brokers().values().stream()
+                    .allMatch(broker -> broker.replicaManager().onlinePartition(tp).isDefined()),
+                30_000,
+                "All brokers must host " + tp + " before starting the switch");
 
             alterTopicConfigWithIncrementalAlterConfigs(
                 admin, topic, Map.of(TopicConfig.DISKLESS_ENABLE_CONFIG, "true"));
@@ -568,6 +838,255 @@ public class InklessTopicTypeSwitcherClusterTest {
                 assertEquals(sealOffset, readSealOffset(admin, topic, 0));
             }
         }
+    }
+
+    @Test
+    @Tag(BLOCKS_REMOTE_UPLOADS)
+    public void testElectedReplicaOutsideTheIsrRecoversAPhaseOnePartition() throws Exception {
+        final String topic = "switch-elect-" + UUID.randomUUID().toString().substring(0, 8);
+        final TopicPartition tp = new TopicPartition(topic, 0);
+        final int lostLeader = 1;
+        final int electedReplica = 2;
+        final int classicRecords = 20;
+        final int disklessRecords = 10;
+
+        // The bucket of the tiered storage plugin doesn't exist yet. Uploads fail, and the classic prefix
+        // stays on the local disks.
+        try (Admin admin = AdminClient.create(baseClientConfigs())) {
+            // Broker 0 isn't a replica and stays up for the test's clients.
+            admin.createTopics(List.of(
+                new NewTopic(topic, Map.of(0, List.of(lostLeader, electedReplica)))
+                    .configs(Map.of(TopicConfig.DISKLESS_ENABLE_CONFIG, "false"))
+            )).all().get(30, TimeUnit.SECONDS);
+            TopicMetadataProbe.awaitVisible(admin, topic);
+            produceRecords(topic, classicRecords);
+
+            alterTopicConfigWithIncrementalAlterConfigs(
+                admin, topic, Map.of(TopicConfig.DISKLESS_ENABLE_CONFIG, "true"));
+            final long sealOffset = waitForSealOffset(admin, topic, 0, offset -> offset >= 0);
+            assertEquals(classicRecords, sealOffset);
+
+            // The follower leaves the ISR with the whole classic prefix. The leader is then the only ISR
+            // member, and its shutdown stands for the loss of its disk.
+            cluster.brokers().get(electedReplica).shutdown();
+            waitForIsrShrink(admin, topic, 0, 2);
+            assertEquals(List.of(lostLeader), waitForLeader(admin, topic, lostLeader));
+            assertFalse(readClassicPrefixInRemoteStorage(admin, topic, 0),
+                "The partition must still be in phase 1 when its last ISR member goes away");
+            cluster.brokers().get(lostLeader).shutdown();
+            cluster.brokers().get(electedReplica).startup();
+
+            // The replica is back, but it's outside the ISR, and phase 1 blocks unclean leader election.
+            assertFalse(waitForLeader(admin, topic, -1).contains(electedReplica));
+            assertFalse(readClassicPrefixInRemoteStorage(admin, topic, 0));
+
+            admin.alterDisklessSwitch(topic, 0, PartitionRegistration.NO_CLASSIC_TO_DISKLESS_START_OFFSET,
+                new AlterDisklessSwitchOptions().leaderId(electedReplica)).all().get(20, TimeUnit.SECONDS);
+            assertEquals(List.of(electedReplica), waitForLeader(admin, topic, electedReplica));
+            assertEquals(sealOffset, readSealOffset(admin, topic, 0));
+
+            // The elected replica's log ends at the seal, so it serves the whole classic prefix.
+            assertEquals(classicRecords, countCommittedRecordsUpTo(tp, sealOffset));
+
+            // The partition also takes diskless records again.
+            produceRecords(topic, disklessRecords);
+            assertEquals(classicRecords + disklessRecords,
+                countCommittedRecordsUpTo(tp, sealOffset + disklessRecords));
+
+            // The old leader follows the elected replica and rejoins the ISR. It's the preferred replica,
+            // so the controller can move leadership back to it afterward.
+            cluster.brokers().get(lostLeader).startup();
+            waitForIsrRecovery(admin, topic, 0, 2);
+
+            // With the bucket in place, the leader uploads the classic prefix, and phase 2 starts.
+            try (var s3Client = s3Container.getS3Client()) {
+                s3Client.createBucket(request -> request.bucket(tieredStorageBucket));
+            }
+            waitForClassicPrefixInRemoteStorage(admin, topic);
+        }
+    }
+
+    // A consumer validates a position and its leader epoch with OffsetsForLeaderEpoch. For a classic epoch, the end
+    // offset in the response is at or below the seal, so ListOffsets must return a diskless epoch with a diskless offset.
+    @Test
+    @Tag(BLOCKS_REMOTE_UPLOADS)
+    public void testConsumerKeepsAPositionFromListOffsetsOnASwitchedPartition() throws Exception {
+        final String topic = "switch-list-offsets-epoch-" + UUID.randomUUID().toString().substring(0, 8);
+        final TopicPartition tp = new TopicPartition(topic, 0);
+        try (Admin admin = AdminClient.create(baseClientConfigs())) {
+            admin.createTopics(List.of(new NewTopic(topic, 1, (short) 3)
+                .configs(Map.of(TopicConfig.DISKLESS_ENABLE_CONFIG, "false")))).all().get(30, TimeUnit.SECONDS);
+            TopicMetadataProbe.awaitVisible(admin, topic);
+            produceRecords(topic, 20);
+            alterTopicConfigWithIncrementalAlterConfigs(admin, topic, Map.of(TopicConfig.DISKLESS_ENABLE_CONFIG, "true"));
+            assertEquals(20L, waitForSealOffset(admin, topic, 0, offset -> offset >= 0));
+            produceRecords(topic, 30);
+
+            // Phase 1.
+            assertConsumerKeepsTheLatestPosition(admin, tp, 50L);
+
+            try (var s3Client = s3Container.getS3Client()) {
+                s3Client.createBucket(request -> request.bucket(tieredStorageBucket));
+            }
+            waitForClassicPrefixInRemoteStorage(admin, topic);
+
+            // Phase 2 set a new diskless leader epoch.
+            assertConsumerKeepsTheLatestPosition(admin, tp, 55L);
+        }
+    }
+
+    private void assertConsumerKeepsTheLatestPosition(final Admin admin,
+                                                      final TopicPartition tp,
+                                                      final long expectedLatest) throws Exception {
+        final ListOffsetsResult.ListOffsetsResultInfo latest = admin.listOffsets(Map.of(tp, OffsetSpec.latest()))
+            .partitionResult(tp).get(30, TimeUnit.SECONDS);
+        assertEquals(expectedLatest, latest.offset());
+        assertTrue(latest.leaderEpoch().isPresent(), "ListOffsets returned no leader epoch for a diskless offset");
+
+        final Map<String, Object> consumerConfigs = baseConsumerConfigs();
+        consumerConfigs.put(ConsumerConfig.ENABLE_AUTO_COMMIT_CONFIG, "false");
+        try (Consumer<byte[], byte[]> consumer = new KafkaConsumer<>(consumerConfigs)) {
+            consumer.assign(List.of(tp));
+            // librdkafka keeps the epoch of a ListOffsets reset. A Java client does the same with this seek.
+            consumer.seek(tp, new OffsetAndMetadata(latest.offset(), latest.leaderEpoch(), ""));
+            produceRecords(tp.topic(), 5);
+            final long deadline = System.currentTimeMillis() + Duration.ofSeconds(30).toMillis();
+            ConsumerRecords<byte[], byte[]> records = ConsumerRecords.empty();
+            while (records.isEmpty() && System.currentTimeMillis() < deadline) {
+                records = consumer.poll(Duration.ofMillis(500));
+            }
+            assertFalse(records.isEmpty(), "The consumer read no records");
+            assertEquals(latest.offset(), records.iterator().next().offset(),
+                "The consumer didn't start at the offset and leader epoch from ListOffsets");
+        }
+    }
+
+    // DeleteRecords moves the log start of the leader only. In phase 1 the followers don't fetch, so they would keep
+    // serving the deleted records. The broker rejects the request until phase 2.
+    @Test
+    @Tag(BLOCKS_REMOTE_UPLOADS)
+    public void testDeleteRecordsIsRejectedUntilPhaseTwo() throws Exception {
+        final String topic = "switch-delete-records-" + UUID.randomUUID().toString().substring(0, 8);
+        final TopicPartition tp = new TopicPartition(topic, 0);
+        final int classicRecords = 20;
+        final long deleteBefore = 10;
+
+        try (Admin admin = AdminClient.create(baseClientConfigs())) {
+            admin.createTopics(List.of(new NewTopic(topic, 1, (short) 3)
+                .configs(Map.of(TopicConfig.DISKLESS_ENABLE_CONFIG, "false")))).all().get(30, TimeUnit.SECONDS);
+            TopicMetadataProbe.awaitVisible(admin, topic);
+            produceRecords(topic, classicRecords);
+            alterTopicConfigWithIncrementalAlterConfigs(admin, topic, Map.of(TopicConfig.DISKLESS_ENABLE_CONFIG, "true"));
+            assertEquals(classicRecords, waitForSealOffset(admin, topic, 0, offset -> offset >= 0));
+            waitForIsrRecovery(admin, topic, 0, 3);
+            assertFalse(readClassicPrefixInRemoteStorage(admin, topic, 0));
+
+            final ExecutionException rejected = assertThrows(ExecutionException.class, () ->
+                admin.deleteRecords(Map.of(tp, RecordsToDelete.beforeOffset(deleteBefore)))
+                    .lowWatermarks().get(tp).get(30, TimeUnit.SECONDS));
+            assertInstanceOf(InvalidRequestException.class, rejected.getCause());
+            for (Map.Entry<Integer, BrokerServer> broker : cluster.brokers().entrySet()) {
+                assertEquals(0L, broker.getValue().replicaManager().getLog(tp).get().logStartOffset(),
+                    "Broker " + broker.getKey() + " moved its log start offset");
+            }
+            // Brokers 0, 1, and 2 are in az1, az2, and az3. Each consumer reads from the replica in its zone.
+            for (int zone = 1; zone <= 3; zone++) {
+                assertEquals(0L, firstOffsetReadFromTheStart(tp, "az" + zone), "The consumer in az" + zone);
+            }
+
+            // With the bucket in place, the leader uploads the classic prefix, and phase 2 starts.
+            try (var s3Client = s3Container.getS3Client()) {
+                s3Client.createBucket(request -> request.bucket(tieredStorageBucket));
+            }
+            // `Admin` reads the phase from one broker. The leader rejects the request until its own
+            // metadata shows phase 2, and the client doesn't retry `INVALID_REQUEST`.
+            waitForPhaseTwoOnEveryBroker(tp);
+            assertEquals(deleteBefore, admin.deleteRecords(Map.of(tp, RecordsToDelete.beforeOffset(deleteBefore)))
+                .lowWatermarks().get(tp).get(30, TimeUnit.SECONDS).lowWatermark());
+        }
+    }
+
+    private void waitForPhaseTwoOnEveryBroker(final TopicPartition tp) throws Exception {
+        final long deadline = System.currentTimeMillis() + Duration.ofSeconds(90).toMillis();
+        while (System.currentTimeMillis() < deadline) {
+            if (cluster.brokers().values().stream().allMatch(broker ->
+                    broker.replicaManager().inklessMetadataView().isClassicPrefixInRemoteStorage(tp))) {
+                return;
+            }
+            Thread.sleep(100);
+        }
+        throw new AssertionError("Not every broker applied phase 2 of " + tp + " within timeout");
+    }
+
+    private long firstOffsetReadFromTheStart(final TopicPartition tp, final String zone) {
+        final Map<String, Object> configs = baseConsumerConfigs();
+        configs.put(ConsumerConfig.ENABLE_AUTO_COMMIT_CONFIG, "false");
+        configs.put(ConsumerConfig.CLIENT_ID_CONFIG, "delete-records,diskless_az=" + zone);
+        try (Consumer<byte[], byte[]> consumer = new KafkaConsumer<>(configs)) {
+            consumer.assign(List.of(tp));
+            consumer.seek(tp, 0L);
+            final long deadline = System.currentTimeMillis() + Duration.ofSeconds(30).toMillis();
+            while (System.currentTimeMillis() < deadline) {
+                final ConsumerRecords<byte[], byte[]> records = consumer.poll(Duration.ofMillis(500));
+                if (!records.isEmpty()) {
+                    return records.iterator().next().offset();
+                }
+            }
+            throw new AssertionError("The consumer in " + zone + " read no record from " + tp);
+        }
+    }
+
+    private void waitForClassicPrefixInRemoteStorage(final Admin admin, final String topic) throws Exception {
+        final long deadline = System.currentTimeMillis() + Duration.ofSeconds(90).toMillis();
+        while (System.currentTimeMillis() < deadline) {
+            if (readClassicPrefixInRemoteStorage(admin, topic, 0)) {
+                return;
+            }
+            Thread.sleep(500);
+        }
+        throw new AssertionError("Partition " + topic + "-0 did not enter phase 2 within timeout");
+    }
+
+    private void produceRecords(final String topic, final int count) throws Exception {
+        try (Producer<byte[], byte[]> producer = new KafkaProducer<>(producerConfigs())) {
+            for (int i = 0; i < count; i++) {
+                producer.send(new ProducerRecord<>(topic, 0, null,
+                    ("record-" + i).getBytes(StandardCharsets.UTF_8))).get(30, TimeUnit.SECONDS);
+            }
+        }
+    }
+
+    /**
+     * Waits until partition 0 of the topic has the leader, and returns its ISR at that time. A leader of
+     * `-1` means no leader.
+     */
+    private List<Integer> waitForLeader(final Admin admin,
+                                        final String topic,
+                                        final int expectedLeader) throws Exception {
+        final long deadline = System.currentTimeMillis() + Duration.ofSeconds(60).toMillis();
+        int leader = -1;
+        while (System.currentTimeMillis() < deadline) {
+            final var partition = admin.describeTopics(List.of(topic)).allTopicNames()
+                .get(10, TimeUnit.SECONDS).get(topic).partitions().get(0);
+            leader = partition.leader() == null ? -1 : partition.leader().id();
+            if (leader == expectedLeader) {
+                return partition.isr().stream().map(node -> node.id()).sorted().toList();
+            }
+            Thread.sleep(200);
+        }
+        throw new AssertionError("Partition " + topic + "-0 did not reach leader=" + expectedLeader
+            + " within timeout; last observed leader=" + leader);
+    }
+
+    private boolean readClassicPrefixInRemoteStorage(final Admin admin,
+                                                     final String topic,
+                                                     final int partition) throws Exception {
+        return admin.describeTopicPartitions(List.of(topic)).rawResponse().get(10, TimeUnit.SECONDS)
+            .topics().find(topic).partitions().stream()
+            .filter(p -> p.partitionIndex() == partition)
+            .findFirst()
+            .map(p -> InitDisklessLogFields.decodeClassicPrefixInRemoteStorage(p.unknownTaggedFields()))
+            .orElseThrow();
     }
 
     @Test

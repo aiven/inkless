@@ -35,6 +35,7 @@ The switch state lives in the KRaft metadata log, but `classicToDisklessStartOff
 * **Sentinel is normally not serialized.** When `classicToDisklessStartOffset == -1`, automatic paths (`toRecord()` snapshots and ordinary change records) omit the tag entirely to save space; on read, an absent tag decodes back to `-1` (`NO_CLASSIC_TO_DISKLESS_START_OFFSET`).
 * **Replay and merge.** On load, `PartitionRegistration` decodes the tag from `PartitionRecord.unknownTaggedFields()`. `merge(PartitionChangeRecord)` applies updates from change records and carries the existing value forward when a change record **omits** the tag. `toRecord()` re-encodes it. `decodeClassicToDisklessStartOffsetIfPresent` returns an empty `OptionalLong` only when the tag is absent, so `merge` keeps the existing value for an omitted tag and applies a present tag verbatim, including an explicit `-1`. Brokers get the value through metadata-log replay and metadata deltas.
 * **Phase 2 fields.** The record that starts phase 2 sets `classicPrefixInRemoteStorage` (tag `103`, one byte) and `lastClassicLeaderEpoch` (tag `104`, a big-endian `int32`). The second field is the leader epoch of the record at `classicToDisklessStartOffset - 1`. The record omits tag `104` if the value is `-1`, and an absent tag decodes to `-1`. `merge` keeps both fields when a change record omits them.
+* **Initial diskless leader epoch.** The record that commits the seal also sets `initialDisklessLeaderEpoch` (tag `105`, a big-endian `int32`) to the diskless leader epoch of that commit. The record that starts phase 2 and a lowered seal set tag `102` again and omit tag `105`, and `merge` keeps the field. Undoing the switch clears the field. If the epoch of a consumer position is below this field, the broker treats it as a classic epoch. For more information, see [Diskless leader epoch for truncation](DISKLESS_CONSOLIDATION.md#diskless-leader-epoch-for-truncation).
 
 ## Protocol Steps
 
@@ -193,9 +194,18 @@ When a broker applies a newly committed seal offset, it reconciles the local cla
 
 * if local LEO is above the seal, it truncates to the seal because offsets at and above the seal belong to diskless storage
 * if the partition is in phase 1, this replica is in the ISR, local LEO is at or past the seal, and the high watermark is below it, it advances the high watermark to the seal. In phase 1 the leader admits a replica to the ISR only after a fetch at the seal validated its log, and it requests the seal only after its high watermark reaches its frozen LEO, so the records of such a replica below the seal are the committed ones. A follower doesn't wait for a fetch response with that high watermark: the fetcher drops the response if the seal's leader epoch arrives first, and the leader's fetch session omits a sealed partition from later responses because nothing in it changes. In phase 2 the controller adds replicas to the ISR without checking their logs. A replica there keeps its high watermark and reconciles through a fetch
-* if a leader's local LEO is below the seal, it marks the partition offline because the classic prefix is incomplete
+* if a leader's local LEO is below the seal, it marks the partition offline because the classic prefix is incomplete. In phase 2 it keeps the partition online, and consolidation rebuilds the log from remote storage, or starts it at the cross-tier earliest offset if the prefix is already deleted. Until then the leader returns `NOT_LEADER_OR_FOLLOWER` to `OffsetsForLeaderEpoch` for a classic epoch. For more information, see [Diskless leader epoch for truncation](DISKLESS_CONSOLIDATION.md#diskless-leader-epoch-for-truncation)
 
-A broker answers `ListOffsets` from its local classic log while the switch is pending, because the control plane has no entry for the partition yet. The leader and the in-sync followers answer client requests, because the metadata routing sends clients to any alive ISR member. A replica outside the ISR answers `NOT_LEADER_OR_FOLLOWER`. After the controller commits the final start offset and until the leader initializes the control plane, `ListOffsets` for the latest offset fails with the retriable `UNKNOWN_TOPIC_OR_PARTITION`. On a consolidating topic, `ListOffsets` for the earliest offset fails the same way.
+A broker answers `ListOffsets` from its local classic log while the switch is pending, because the control plane has no entry for the partition yet. The leader and the in-sync followers answer client requests, because the metadata routing sends clients to any alive ISR member. A replica outside the ISR answers `NOT_LEADER_OR_FOLLOWER`. After the controller commits the final start offset and until the leader initializes the control plane, `ListOffsets` for the latest offset fails with the retriable `UNKNOWN_TOPIC_OR_PARTITION`. On a consolidating topic, `ListOffsets` for the earliest offset fails the same way. The leader and the in-sync followers also answer `OffsetsForLeaderEpoch` from the local classic log while the switch is pending. A consumer sends that request to validate its position after the leader epoch changes. An in-sync follower has no end offset for a leader epoch higher than the last one in its log, such as the leader epoch of the switch. It answers `NOT_LEADER_OR_FOLLOWER` for that epoch, and the consumer retries.
+
+The broker rejects `DeleteRecords` for a partition with `INVALID_REQUEST` while its switch is pending or in phase 1. In that window, only `DeleteRecords` can move the log start offset. Remote retention waits until the control plane stores the remote log start offset of the partition. The first prune of the WAL pruner stores that offset, and the pruner skips a partition until phase 2. For more information, see [WAL pruning](DISKLESS_CONSOLIDATION.md#wal-pruning). The followers stop fetching at the seal, so they would never learn a new log start offset, and the metadata routing sends consumers to them. Send the request again after the partition enters phase 2. Kafka Streams purges its repartition topics with `DeleteRecords`, and it sends a new request at the next purge interval.
+
+The leader decides from its own metadata, so a `DeleteRecords` request that the leader receives before it applies the record that starts the switch is a request for a classic partition. The leader deletes the records. It proposes the seal as soon as its high watermark equals its log end offset, and it doesn't wait for the followers to report the new log start offset. This has two effects:
+
+* The request can time out although the leader deleted the records. The leader completes the request when the followers report the new log start offset in a fetch, and the followers stop fetching at the seal.
+* The broker doesn't guarantee that every follower has the new log start offset before it stops fetching. A follower that doesn't have it serves the deleted records until phase 2.
+
+Don't send `DeleteRecords` for a topic right before you switch it. If a request times out, send it again after the partition enters phase 2.
 
 If leadership changes while the switch is pending, the new leader seals and re-drives the `InitDisklessLog` controller request. A leader that restarts while the switch is pending does the same when it applies its first metadata image. After a crash, that image can still show the broker as the leader in the same leader epoch, because the controller keeps the old broker session until `broker.session.timeout.ms` expires. If leadership changes after the controller commits the final offset, the new leader skips the controller step and initializes the control plane directly from metadata. If the flag is still unset, the new leader also rolls its active segment when that segment holds part of the classic prefix, so the remote log manager can copy it. The new leader then watches the upload itself, as in [Step 6](#step-6-request-the-classicprefixinremotestorage-flag).
 
@@ -233,7 +243,7 @@ A switched partition runs in one of two phases. The `classicPrefixInRemoteStorag
 | Unclean leader election | Blocked, even if `unclean.leader.election.enable` is `true`. See [Unclean leader election](#unclean-leader-election). The last-known-leader election of KIP-966 still runs. See [Last-known-leader election](#last-known-leader-election). | Allowed if `unclean.leader.election.enable` is `true`, as for a born-diskless topic. |
 | ISR expansion when a broker unfences | Skipped. As for a classic partition, only `AlterPartition` expands the ISR. | The controller re-adds the unfenced replica and completes an in-flight reassignment. |
 | Reassignment | The controller stages the move as it does for a classic topic. New replicas are adding and dropped replicas are removing until the adding replicas join the ISR. | The target replicas replace the current replicas in one step. |
-| `AlterDisklessSwitch` | Accepted for a seal lower than the committed seal. See [Lower a committed seal](#lower-a-committed-seal). While the switch is pending, accepted only with `-2`. See [Re-arm a pending switch](#re-arm-a-pending-switch). | Rejected with `INVALID_REQUEST`. |
+| `AlterDisklessSwitch` | Accepted for a seal lower than the committed seal. See [Lower a committed seal](#lower-a-committed-seal). While the switch is pending, accepted only with `-2`. See [Re-arm a pending switch](#re-arm-a-pending-switch). Accepted with a leader ID in both states. See [Elect a chosen replica in phase 1](#elect-a-chosen-replica-in-phase-1). | Rejected with `INVALID_REQUEST`. |
 
 The controller sets the flag when it handles a `SetClassicPrefixInRemoteStorage` request from the current leader. In the same record, the controller sets the ISR, can complete a reassignment, and elects a leader if needed. The leader sends this request after the remote log manager uploads the classic prefix, or after retention or `DeleteRecords` removes it. For more information, see [Step 6](#step-6-request-the-classicprefixinremotestorage-flag).
 
@@ -246,6 +256,7 @@ Brokers also follow different rules in each phase. The consolidation rows apply 
 | Replica with a divergent classic prefix | Truncates on the classic fetcher. Only an ISR member can lead. | Deletes and recreates its log before it leads or fetches, and rebuilds it from remote storage. See [Divergent classic tails in phase 2](#divergent-classic-tails-in-phase-2). |
 | Local classic prefix | Kept, and serves reads below the seal. | Deleted. Reads below the seal come from remote storage. |
 | Metadata routing | Clients go to alive ISR members only. | Clients go to any replica, by the managed replica rules. |
+| `DeleteRecords` | Rejected with `INVALID_REQUEST`, also while the switch is pending. | Accepted. |
 
 The broker applies the metadata routing rules to every switched partition. The replication factor and the remote storage config don't change them. The broker also applies the phase 1 rule while the switch is pending, because the ISR members are the only replicas with a complete copy of the classic prefix.
 
@@ -259,6 +270,8 @@ In phase 1, only the ISR members store a complete copy of the classic prefix. An
 * It skips the unclean election in the other paths that can run one: broker fencing, `AlterPartition`, reassignment cancellation, and the periodic check for leaderless partitions.
 
 These guards also apply if the cluster default enables unclean leader election, which the topic config check doesn't cover. They don't block the last-known-leader election of eligible leader replicas. For more information, see [Last-known-leader election](#last-known-leader-election).
+
+If no ISR member holds the classic prefix anymore, these guards keep the partition offline. An operator can then elect a replica outside the ISR for that partition alone. For more information, see [Elect a chosen replica in phase 1](#elect-a-chosen-replica-in-phase-1).
 
 ### Last-known-leader election
 
@@ -275,11 +288,11 @@ A replica leaves the ELR when it registers after an unclean shutdown. So the ele
 If the unclean shutdown cost the last known leader records, the partition loses those records, even though the high watermark covered them. KIP-966 accepts the same loss for a classic topic. The switch changes how the loss shows up:
 
 * If the last known leader holds the whole classic prefix, its log end offset equals the seal. The leader serves the partition, and the switch goes on.
-* If the leader lost records, its log end offset is below the seal, because the local log in phase 1 ends at the seal. The leader marks the partition offline without telling the controller, as described in [Additional Behavior](#additional-behavior). The controller keeps that leader and an ISR of one. No other replica can lead, because none is in the ISR or the ELR and phase 1 blocks unclean leader election. The remote log manager can't upload the prefix, so phase 2 doesn't start.
+* If the leader lost records, its log end offset is below the seal, because the local log in phase 1 ends at the seal. The leader marks the partition offline without telling the controller, as described in [Additional Behavior](#additional-behavior). The controller keeps that leader and an ISR of one. The controller elects no other replica, because none is in the ISR or the ELR and phase 1 blocks unclean leader election. The remote log manager can't upload the prefix, so phase 2 doesn't start.
 
-If the partition is offline, lower the seal to the leader's log end offset. The partition loses the records between that offset and the old seal. To recover the partition, follow these steps:
+If the log of another replica contains more of the classic prefix than the leader's log, elect that replica first. For more information, see [Elect a chosen replica in phase 1](#elect-a-chosen-replica-in-phase-1). Otherwise, lower the seal to the leader's log end offset. The partition loses the records between that offset and the old seal. To recover the partition, follow these steps:
 
-1. Find the leader's log end offset in the broker log message that marks the partition offline. The message starts with `Leader partition <topic>-<partition> has LEO`.
+1. Find the leader's log end offset in the broker log message that marks the partition offline. The message starts with `Leader partition <topic>-<partition> has LEO`. The same message has the committed seal. Note it as the old seal: after the partition enters phase 2, you need it to [move the local logs past the old seal](#move-the-local-logs-past-the-old-seal).
 2. Lower the seal to that offset:
 
    ```bash
@@ -290,7 +303,7 @@ If the partition is offline, lower the seal to the leader's log end offset. The 
 
 3. Restart the leader. A broker doesn't apply metadata changes to a partition that it marked offline. The partition doesn't serve requests until the restart. After the restart, the leader's log end offset equals the seal. The other replicas truncate to the seal and rejoin the ISR.
 
-The remote log manager then uploads the prefix, and the partition enters phase 2. A consumer that reads across the lost offsets gets the diskless records from the old seal on. The broker doesn't return an error for the missing offsets.
+The remote log manager then uploads the prefix, and the partition enters phase 2. Then follow [Move the local logs past the old seal](#move-the-local-logs-past-the-old-seal). A consumer that reads across the lost offsets gets the diskless records from the old seal on. The broker doesn't return an error for the missing offsets.
 
 The same election can run while the switch is pending. The leader then seals at its own log end offset, and the switch goes on. As on a classic topic, the partition loses the records that the leader lost, and you don't need to run any recovery steps.
 
@@ -331,11 +344,13 @@ Otherwise, the broker stops the replica as it stops a deleted partition. It dele
 
 A storage error can stop the deletion of one of the logs. A future log that the broker didn't delete would restart the log directory move on the new log. So if the broker can't delete both logs or cancel the remote log tasks, it marks the replica offline, as it does after a storage error in a leadership change. The broker cancels the remote log tasks even if a deletion fails, so no copy task keeps the remote progress of the old log.
 
-In phase 2, every rebuild from remote storage starts the local log at the seal. Upstream tiered storage looks up the remote segment that holds the record before the local log start of the source. A classic leader or the current log of a log directory move can still hold local records below the seal, and a segment from a discarded epoch can hold that record too. The tier-state machine looks up the segment that holds `seal - 1` in `lastClassicLeaderEpoch` instead, whatever the local log start of the source is. Each leader epoch has one leader, so the records of that segment below the seal are the committed prefix, even if the segment also covers discarded records past the seal:
+In phase 2, a rebuild from remote storage starts the local log at the seal if the local log of the source starts at or below the seal. Upstream tiered storage looks up the remote segment that holds the record before the local log start of the source. A classic leader or the current log of a log directory move can still hold local records below the seal, and a segment from a discarded epoch can hold that record too. For such a source, the tier-state machine looks up the segment that holds `seal - 1` in `lastClassicLeaderEpoch` instead. Each leader epoch has one leader, so the records of that segment below the seal are the committed prefix, even if the segment also covers discarded records past the seal:
 
 * The tier-state machine keeps the epochs of that segment that start below the seal.
 * If the segment ends past the seal, the tier-state machine doesn't restore its producer snapshot. The producer state starts empty at the seal. Sealing aborts undecided transactions, and no transaction is open there.
 * A leader then reads the records from the seal on through consolidation. A follower on the classic fetcher ends at the seal and hands off to consolidation. For more information, see [Forced deletion of the local classic prefix](#forced-deletion-of-the-local-classic-prefix).
+
+If the local log of the source starts past the seal, the record before the local log start is a consolidated record. Consolidation writes every record from the seal on in `disklessLeaderEpoch`, which is also the leader epoch of the local log start. The tier-state machine looks up the remote segment that holds the record in that epoch. It doesn't request the end offset of the leader epoch before it from the source. A leader returns the diskless end offset for that epoch, which a consumer needs to validate its position, and no remote segment has that epoch. The rebuilt log starts after that segment, past the seal. On an idle leader, local retention also deletes the last local segment, and the local log is empty from its start offset on. Such a leader can't read at the seal. It validates the next fetch of the follower at its local log start, and the follower hands off to consolidation.
 
 The record that starts phase 2 bumps the leader epoch. Live replicas then become the leader or followers of a new leader epoch, and run the check. A replica that is offline then, or that a reassignment adds later, runs it when it first applies the partition. Changes that keep the leader epoch, such as ISR changes, don't restart the fetchers, and the replica skips the check for them.
 
@@ -353,7 +368,7 @@ After an unclean leader election before the switch, a remote segment can cross t
 
 Every step of the switch runs on the leader. Only the leader knows its log end offset and the producer states that the seal commits, so `rearm` takes no seal offset.
 
-If a switch doesn't leave the pending state, you can restart it without moving the leader. Run `kafka-topic-switch.sh rearm --topic <topic> --partition <partition>` with `--bootstrap-server` or `--bootstrap-controller`. The command sends the `AlterDisklessSwitch` controller RPC with a seal offset of `-2`. The controller authorizes the RPC as `ALTER` on the cluster. The controller writes a `PartitionChangeRecord` that keeps `classicToDisklessStartOffset` at `-2` and re-sets the leader, which bumps the leader epoch. The leader then seals again and re-drives `InitDisklessLog`, as after any leadership change while the switch is pending. A leader election has the same effect.
+If a switch doesn't leave the pending state, you can restart it without moving the leader. To move leadership to another replica instead, see [Elect a chosen replica in phase 1](#elect-a-chosen-replica-in-phase-1). Run `kafka-topic-switch.sh rearm --topic <topic> --partition <partition>` with `--bootstrap-server` or `--bootstrap-controller`. The command sends the `AlterDisklessSwitch` controller RPC with a seal offset of `-2`. The controller authorizes the RPC as `ALTER` on the cluster. The controller writes a `PartitionChangeRecord` that keeps `classicToDisklessStartOffset` at `-2` and re-sets the leader, which bumps the leader epoch. The leader then seals again and re-drives `InitDisklessLog`, as after any leadership change while the switch is pending. A leader election has the same effect.
 
 The controller rejects the request with `INVALID_REQUEST` in these cases:
 
@@ -364,7 +379,7 @@ To see the switch state of each partition, run `kafka-topic-switch.sh state --to
 
 ## Lower a committed seal
 
-A last-known-leader election in phase 1 can elect a leader whose log ends below the committed seal. That leader marks the partition offline, and no other replica can lead it. For more information, see [Last-known-leader election](#last-known-leader-election). To bring the partition back, lower the seal to the leader's log end offset with `kafka-topic-switch.sh lower-seal --topic <topic> --partition <partition> --offset <offset>`, with `--bootstrap-server` or `--bootstrap-controller`. Then restart the leader.
+A last-known-leader election or an operator election in phase 1 can elect a leader whose log ends below the committed seal. That leader marks the partition offline. For more information, see [Last-known-leader election](#last-known-leader-election) and [Elect a chosen replica in phase 1](#elect-a-chosen-replica-in-phase-1). To bring the partition back, lower the seal to the leader's log end offset with `kafka-topic-switch.sh lower-seal --topic <topic> --partition <partition> --offset <offset>`, with `--bootstrap-server` or `--bootstrap-controller`. Then restart the leader.
 
 The command sends the `AlterDisklessSwitch` controller RPC with the new seal. The controller authorizes the RPC as `ALTER` on the cluster. The controller writes a `PartitionChangeRecord` with the new `classicToDisklessStartOffset` and the current leader epoch as the diskless leader epoch, as the leader-driven commit does. The record keeps the leader, the leader epoch, and the producer states.
 
@@ -378,3 +393,63 @@ The controller rejects the request with `INVALID_REQUEST` in these cases:
 * The new seal isn't lower than the committed seal.
 
 The command rejects a negative offset before it sends the request, because the controller reads `-2` as a re-arm.
+
+### Move the local logs past the old seal
+
+After a lowered seal, consolidation appends the diskless records at the old seal, and each replica's leader epoch cache maps the lost offsets to a classic epoch. While a replica holds local segments below the old seal, a broker restart or a leader change makes replicas truncate or recreate their consolidated records, and a follower can stop consolidating. To end that state, follow these steps after the partition enters phase 2 and holds diskless records:
+
+1. Note the values of `segment.ms` and `local.retention.ms` on the topic. Then set both to a low value, such as `1000`.
+2. On every replica, check the base offset of the first `.log` file in the partition directory. Wait until it's past the old seal, which you noted before you lowered the seal. The broker deletes local segments every `log.retention.check.interval.ms`.
+3. If the first `.log` file of a replica stays at the new seal after the other replicas pass step 2, that replica stopped consolidating. Restart the partition leader, and wait until that replica passes step 2.
+4. Set the two topic configs back to the values that you noted. Remove a config that had no value.
+
+Until the partition receives its first diskless record, every local log ends at the new seal. A restart or a leader change then truncates nothing, and no segment can start past the old seal, so wait for a record before you start. From that record until every replica passes step 2, don't restart a replica or move leadership of the partition, apart from the restart in step 3.
+
+## Elect a chosen replica in phase 1
+
+In phase 1, only the ISR members store a complete copy of the classic prefix, and the controller blocks unclean leader election. If the only ISR member loses its disk, the partition goes offline and nothing brings it back:
+
+* If the log directory of the replica is offline, the controller elects no leader.
+* If the broker returns with a log that ends below a committed seal, it leads the partition and marks it offline.
+* If the broker returns without a log for the partition after the seal commits, the controller keeps it as the leader, but the broker doesn't create the partition. No broker serves it.
+
+To bring the partition back, elect a replica whose log still contains the classic prefix, even if that replica is outside the ISR:
+
+```bash
+kafka-topic-switch.sh elect --bootstrap-server <broker> --topic <topic> --partition <partition> --replica <broker-id>
+```
+
+The command also accepts `--bootstrap-controller`. It sends the `AlterDisklessSwitch` controller RPC with the leader ID and a seal offset of `-1`, which keeps the seal. The controller authorizes the RPC as `ALTER` on the cluster. The controller applies the unclean leader election rules to the chosen replica alone:
+
+* If the replica is outside the ISR, the controller makes it the leader and resets the ISR to that replica. The controller also sets the leader recovery state to `RECOVERING`.
+* If the replica is in the ISR, the controller makes it the leader and keeps the ISR.
+
+The controller runs the election whether or not the partition has a leader, so you can also move leadership off a leader that marked the partition offline. The other phase 1 guards still apply, and `unclean.leader.election.enable` keeps its value.
+
+The controller rejects the request with `INVALID_REQUEST` in these cases:
+
+* The topic doesn't have `diskless.enable=true`.
+* The partition isn't in phase 1: `classicToDisklessStartOffset` is `-1`, or the partition is in phase 2. In phase 2, use `kafka-leader-election.sh`.
+* The broker isn't a replica of the partition, isn't active, or the log directory of its replica is offline.
+* The broker already leads the partition.
+* A reassignment is adding the broker, and the broker is outside the ISR. In phase 1 the controller stages a reassignment, so an adding replica is a replica of the partition before it joins the ISR. With an ISR of only that replica, the next partition change completes the reassignment and drops the removing replicas, which can store the only copy of the classic prefix. During a reassignment, elect a replica that the reassignment doesn't add.
+* The election would complete a reassignment. If every adding replica is already in the ISR, the controller completes the reassignment before it elects a leader, and it drops the removing replicas.
+* The request also contains a seal offset other than `-1`.
+
+The controller doesn't know replica log end offsets, so it can't check that the log of the chosen replica contains the classic prefix. The elected broker checks its own log against a committed seal:
+
+* If its log ends at the seal, it serves the partition. The remote log manager uploads the prefix, and the partition enters phase 2. If the replica's log matches the committed prefix, the partition keeps every record.
+* If its log ends past the seal, the broker truncates it to the seal and serves the partition.
+* If its log ends below the seal, the broker marks the partition offline and logs its log end offset. Elect another replica, or lower the seal to that offset and restart the broker. The partition then loses the records between that offset and the old seal. For more information, see [Lower a committed seal](#lower-a-committed-seal).
+* If it has no log for the partition, the broker doesn't create the partition, and the broker log has no message with a log end offset. Elect another replica.
+
+If the switch is still pending, the partition has no committed seal to check the log against. The elected leader seals at its own log end offset, and the controller commits that offset as the seal. The other replicas then truncate to it. So a replica with a shorter log costs the partition the difference as soon as you elect it, without a `lower-seal` command.
+
+A broker doesn't apply metadata changes to a partition that it marked offline. Restart such a broker so that it follows the new leader. The other replicas truncate to the new leader's log when they follow it, and rejoin the ISR.
+
+The election has these limitations:
+
+* The election needs another replica whose log contains the classic prefix. It can't recover records that no replica's log contains, and a topic with one replica per partition has no other replica to elect.
+* A replica outside the ISR can hold records of an older leader epoch that a later leader discarded. If that log ends at or past the seal, the broker's check passes, and those records become part of the classic prefix. An unclean leader election on a classic topic has the same effect.
+* The partition keeps only the records of the elected replica. If remote storage holds a part of the prefix that the elected replica doesn't hold, the election and the lower seal still drop that part.
+* The command also moves leadership off a leader that serves the partition, and the partition then loses the records that the chosen replica's log doesn't contain. Before you run it, check that the current ISR members can't serve the partition.

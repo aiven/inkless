@@ -20,8 +20,8 @@ complete-multipart-upload-requests-rate    Rate of complete multi-part upload op
 complete-multipart-upload-requests-total   Total number of complete multi-part upload operations                        
 complete-multipart-upload-time-avg         Average time spent completing a new multi-part upload operation              
 complete-multipart-upload-time-max         Maximum time spent completing a new multi-part upload operation              
-configured-timeout-errors-rate             Rate of configured timeout errors                                            
-configured-timeout-errors-total            Total number of configured timeout errors                                    
+configured-timeout-errors-rate             Rate of configured attempt and call timeout errors                           
+configured-timeout-errors-total            Total number of configured attempt and call timeout errors                   
 create-multipart-upload-requests-rate      Rate of create multi-part upload operations                                  
 create-multipart-upload-requests-total     Total number of create multi-part upload operations                          
 create-multipart-upload-time-avg           Average time spent creating a new multi-part upload operation                
@@ -59,20 +59,20 @@ upload-part-time-max                       Maximum time spent uploading a single
 io.aiven.inkless.storage:type=s3-client-metrics,operation="{operation}"
 -----------------------------------------------------------------------
 
-================================  ==========================================================
-Attribute name                    Description                                               
-================================  ==========================================================
-configured-timeout-errors-rate    Rate of configured timeout errors per S3 operation        
-configured-timeout-errors-total   Total number of configured timeout errors per S3 operation
-io-errors-rate                    Rate of IO errors per S3 operation                        
-io-errors-total                   Total number of IO errors per S3 operation                
-other-errors-rate                 Rate of other errors per S3 operation                     
-other-errors-total                Total number of other errors per S3 operation             
-server-errors-rate                Rate of server errors per S3 operation                    
-server-errors-total               Total number of server errors per S3 operation            
-throttling-errors-rate            Rate of throttling errors per S3 operation                
-throttling-errors-total           Total number of throttling errors per S3 operation        
-================================  ==========================================================
+================================  ===========================================================================
+Attribute name                    Description                                                                
+================================  ===========================================================================
+configured-timeout-errors-rate    Rate of configured attempt and call timeout errors per S3 operation        
+configured-timeout-errors-total   Total number of configured attempt and call timeout errors per S3 operation
+io-errors-rate                    Rate of IO errors per S3 operation                                         
+io-errors-total                   Total number of IO errors per S3 operation                                 
+other-errors-rate                 Rate of other errors per S3 operation                                      
+other-errors-total                Total number of other errors per S3 operation                              
+server-errors-rate                Rate of server errors per S3 operation                                     
+server-errors-total               Total number of server errors per S3 operation                             
+throttling-errors-rate            Rate of throttling errors per S3 operation                                 
+throttling-errors-total           Total number of throttling errors per S3 operation                         
+================================  ===========================================================================
 
 
 AzureBlobStorage metrics
@@ -394,6 +394,10 @@ FilesDeleteLastSuccessfulQueryAgeMs                Milliseconds since the last s
 FilesDeleteQueryRate                               Total number of FilesDelete queries executed                                                                               
 FilesDeleteQueryTime                               Time spent executing the FilesDelete query in milliseconds                                                                 
 FindBatchesLastSuccessfulQueryAgeMs                Milliseconds since the last successful FindBatches query completed; -1 if no query has succeeded since startup             
+FindBatchesPrimaryConfirmFailureRate               Rate of above-HWM OFFSET_OUT_OF_RANGE partitions whose primary confirmation fails or hits the concurrency limit per second 
+FindBatchesPrimaryConfirmRate                      Rate of above-HWM OFFSET_OUT_OF_RANGE partitions that the broker confirms on the primary database per second               
+FindBatchesPrimaryOverrideRate                     Rate of stale standby OFFSET_OUT_OF_RANGE partitions that the primary database overrides with valid data per second        
+FindBatchesPrimaryQueryTime                        Time in milliseconds spent executing the FindBatches query on the primary database                                         
 FindBatchesQueryRate                               Total number of FindBatches queries executed                                                                               
 FindBatchesQueryTime                               Time spent executing the FindBatches query in milliseconds                                                                 
 GetCrossTierLogStartLastSuccessfulQueryAgeMs       Milliseconds since the last successful GetCrossTierLogStart query completed; -1 if no query has succeeded since startup    
@@ -417,6 +421,7 @@ InitDisklessLogQueryTime                           Time spent executing the Init
 ListOffsetsLastSuccessfulQueryAgeMs                Milliseconds since the last successful ListOffsets query completed; -1 if no query has succeeded since startup             
 ListOffsetsQueryRate                               Total number of ListOffsets queries executed                                                                               
 ListOffsetsQueryTime                               Time spent executing the ListOffsets query in milliseconds                                                                 
+PrimaryReadLimitRejectedRate                       Rate of primary read fallback and confirmation calls rejected per second when the concurrency limiter is full              
 PruneDisklessLogsLastSuccessfulQueryAgeMs          Milliseconds since the last successful PruneDisklessLogs query completed; -1 if no query has succeeded since startup       
 PruneDisklessLogsQueryRate                         Total number of PruneDisklessLogs queries executed                                                                         
 PruneDisklessLogsQueryTime                         Time spent executing the PruneDisklessLogs query in milliseconds                                                           
@@ -426,6 +431,9 @@ PurgeDeletedLogsQueryTime                          Time spent executing the Purg
 SafeDeleteFileCheckLastSuccessfulQueryAgeMs        Milliseconds since the last successful SafeDeleteFileCheck query completed; -1 if no query has succeeded since startup     
 SafeDeleteFileCheckQueryRate                       Total number of SafeDeleteFileCheck queries executed                                                                       
 SafeDeleteFileCheckQueryTime                       Time spent executing the SafeDeleteFileCheck query in milliseconds                                                         
+StandbyCircuitOpen                                 1 when the standby circuit breaker is open and findBatches traffic routes to the primary read pool; 0 otherwise            
+StandbyFallbackFailureRate                         Rate of standby fallback findBatches calls that fail on the primary read pool or hit the concurrency limit per second      
+StandbyFallbackRate                                Rate of findBatches calls routed to the primary read pool when the standby fails or the circuit breaker is open per second 
 TopicCreateLastSuccessfulQueryAgeMs                Milliseconds since the last successful TopicCreate query completed; -1 if no query has succeeded since startup             
 TopicCreateQueryRate                               Total number of TopicCreate queries executed                                                                               
 TopicCreateQueryTime                               Time spent executing the TopicCreate query in milliseconds                                                                 

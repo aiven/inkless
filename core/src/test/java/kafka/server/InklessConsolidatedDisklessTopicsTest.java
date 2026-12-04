@@ -176,7 +176,7 @@ public class InklessConsolidatedDisklessTopicsTest {
             // Enable diskless topic consolidation (diskless.enable + remote.storage.enable on new topics)
             .setConfigProp(ServerConfigs.DISKLESS_REMOTE_STORAGE_CONSOLIDATION_ENABLE_CONFIG, "true")
             // Run consolidated diskless WAL pruning frequently enough for the test wait windows
-            .setConfigProp(InklessConfig.PREFIX + InklessConfig.CONSOLIDATION_CLEANUP_INTERVAL_MS_CONFIG, 5000)
+            .setConfigProp(InklessConfig.PREFIX + InklessConfig.CONSOLIDATION_CLEANUP_INTERVAL_MS_CONFIG, 1000)
             // PG control plane config
             .setConfigProp(InklessConfig.PREFIX + InklessConfig.CONTROL_PLANE_CLASS_CONFIG, PostgresControlPlane.class.getName())
             .setConfigProp(InklessConfig.PREFIX + InklessConfig.CONTROL_PLANE_PREFIX + PostgresControlPlaneConfig.CONNECTION_STRING_CONFIG, pgContainer.getJdbcUrl())
@@ -192,7 +192,7 @@ public class InklessConsolidatedDisklessTopicsTest {
             .setConfigProp(InklessConfig.PREFIX + InklessConfig.STORAGE_PREFIX + S3StorageConfig.AWS_SECRET_ACCESS_KEY_CONFIG, s3Container.getSecretKey())
             // Tiered storage configs
             .setConfigProp(RemoteLogManagerConfig.REMOTE_LOG_STORAGE_SYSTEM_ENABLE_PROP, "true")
-            .setConfigProp(RemoteLogManagerConfig.REMOTE_LOG_MANAGER_TASK_INTERVAL_MS_PROP, "5000")
+            .setConfigProp(RemoteLogManagerConfig.REMOTE_LOG_MANAGER_TASK_INTERVAL_MS_PROP, "1000")
             .setConfigProp(RemoteLogManagerConfig.REMOTE_LOG_MANAGER_FOLLOWER_THREAD_POOL_SIZE_PROP, "4")
             .setConfigProp(RemoteLogManagerConfig.REMOTE_LOG_METADATA_MANAGER_CLASS_NAME_PROP, TopicBasedRemoteLogMetadataManager.class.getName())
             .setConfigProp(RemoteLogManagerConfig.REMOTE_LOG_METADATA_MANAGER_LISTENER_NAME_PROP, "EXTERNAL")
@@ -505,7 +505,7 @@ public class InklessConsolidatedDisklessTopicsTest {
 
         // No creep: give the RLM a couple of reclaim cycles and confirm the earliest stays at the delete
         // boundary rather than drifting up to the seal (the over-reclaim symptom this branch fixes).
-        Thread.sleep(TimeUnit.SECONDS.toMillis(15));
+        Thread.sleep(TimeUnit.SECONDS.toMillis(5));
         assertBrokerEarliestOffsets(commonConfigs, Map.of(p0, 7L, p1, 7L), "after waiting out RLM reclaim cycles");
 
         // The survivors [7, seal) on each partition are still readable and contiguous across the cut.

@@ -39,11 +39,39 @@ jobs:
           SHORT_SHA=$(echo "$GITHUB_SHA" | cut -c1-7)
           echo "tag=edge-${SHORT_SHA}" >> $GITHUB_OUTPUT
 
-  # Build on each architecture using native runners
-  # TODO: Kafka distribution is arch-independent but rebuilds on each runner.
-  # Could build once and share via artifacts to reduce build time.
+  # Build the arch-independent Kafka distribution once and share it with the Docker jobs.
+  build-dist:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+
+      - name: Setup Gradle
+        uses: ./.github/actions/setup-gradle
+        with:
+          java-version: 17
+          gradle-cache-read-only: true
+
+      - name: Build Kafka distribution
+        run: make build_release
+
+      - name: Upload Kafka distribution
+        uses: actions/upload-artifact@v4
+        with:
+          name: inkless-dist
+          path: |
+            core/build/distributions/kafka_2.13-*.tgz
+            !core/build/distributions/*-site-docs.tgz
+          retention-days: 1
+          if-no-files-found: error
+
+  # Build each architecture image on a native runner using the shared distribution tarball
   build:
-    needs: prepare
+    needs: [prepare, build-dist]
     runs-on: ${{ matrix.runner }}
     permissions:
       contents: read
@@ -59,18 +87,15 @@ jobs:
 
     steps:
       - name: Checkout code
-        uses: actions/checkout@v4
+        uses: actions/checkout@v5
         with:
           persist-credentials: false
 
-      - name: Setup Gradle
-        uses: ./.github/actions/setup-gradle
+      - name: Download Kafka distribution
+        uses: actions/download-artifact@v5
         with:
-          java-version: 17
-          gradle-cache-read-only: false
-
-      - name: Build Kafka distribution
-        run: make build_release
+          name: inkless-dist
+          path: core/build/distributions
 
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v3
