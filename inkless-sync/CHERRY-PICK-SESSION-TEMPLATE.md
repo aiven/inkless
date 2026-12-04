@@ -4,7 +4,7 @@
 - **Date**: [YYYY-MM-DD]
 - **Source**: origin/main
 - **Target**: [inkless-X.Y]
-- **Base**: [commit hash] ([base description, e.g., "Merge tag '4.0.2' into inkless-4.0"])
+- **Base**: [tag or commit hash, as a link] ([base description, such as "Merge tag '4.0.2' into inkless-4.0"])
 - **Status**: [In Progress | Blocked | Complete]
 
 ---
@@ -15,9 +15,11 @@ List commits in main branch order (oldest first). Exclude commits not applicable
 
 In the `Hash` column, record the hash of the commit on `main`, as `branch-consistency.sh --missing` prints it. Don't record the hash of the cherry-pick on the release branch: `git cherry-pick` creates a new hash, and a rebase of the release-prep branch changes it again.
 
+Link each hash and PR number, as in the example row. Define the links at the end of the file.
+
 | # | Hash | PR | Subject | Status |
 |---|------|-----|---------|--------|
-| 1 | | # | | Pending |
+| 1 | [abcdef1234] | [#NNN] | | Pending |
 
 ---
 
@@ -110,3 +112,16 @@ Commits that could not be cherry-picked and the reason:
 
 ## Notes
 [Any additional observations or learnings from this session]
+
+<!--
+Reference links: link commit hashes, PR numbers, tags, commit ranges, release
+branches, KIPs, upstream Jira issues, and repository files with reference-style
+links, and put the definitions here at the end of the file. Leave internal Jira
+keys (KC-) as plain text. Write file paths relative to inkless-sync/sessions/,
+where the session file is archived. For the formats, see "Reference links" in
+AGENTS.md. For example:
+
+[#NNN]: https://github.com/aiven/inkless/pull/NNN
+[abcdef1234]: https://github.com/aiven/inkless/commit/<full 40-character hash>
+[`gradle.properties`]: ../../gradle.properties
+-->
