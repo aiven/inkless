@@ -16,6 +16,36 @@ to narrow the suite; a scheduled run uses `tests/kafkatest/tests/inkless/`.
 No other workflow covers these tests. `inkless.yml` and `ci.yml` run JUnit suites only, so a
 failure here is the sole signal that multi-broker behavior regressed.
 
+### Upstream system tests
+
+The `Inkless Upstream System Tests` workflow runs the Apache Kafka ducktape suite under
+`tests/kafkatest/tests/` (everything except `inkless/`) against this fork. It runs on Fridays at
+22:00 UTC and on demand from **Actions > Inkless Upstream System Tests > Run workflow**.
+
+The suite is far larger than one GitHub Actions job can run, so
+[`upstream-system-test-shards.py`](../../.github/scripts/upstream-system-test-shards.py) splits it
+into shards of whole test files. Each shard runs as its own job with its own ducker cluster,
+and the shards run in parallel. The dispatch inputs are:
+
+- `ref`: the branch, tag, or SHA to test. A scheduled run tests the default branch, so dispatch
+  the workflow with `ref` set to test a release branch such as `inkless-4.1`.
+- `shards`: a comma-separated list of shard names. If empty, every shard runs.
+- `max-parallel`: the number of shards that run at once. Set it to `1` to run the shards one
+  after another.
+
+To list the shards and the nodes each one needs, run:
+
+```shell
+python3 .github/scripts/upstream-system-test-shards.py --matrix
+```
+
+When an upstream sync adds a test file, the workflow's `Prepare shards` job fails until you add
+the file to a shard. To check locally, run `python3 .github/scripts/upstream-system-test-shards.py --check`.
+
+Shards pass whole files to `ducker-ak test`, because its `bash -c` wrapper strips the quotes
+from parametrized targets such as `file.py::Class.test@{...}`. To run one parametrized test
+locally, call `ducktape` in the `ducker01` container with `docker exec`.
+
 ## Prerequisites
 
 - Docker installed and running

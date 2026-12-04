@@ -1,0 +1,131 @@
+# Copyright (c) 2026 Aiven, Helsinki, Finland. https://aiven.io/
+# Workflow for the upstream Apache Kafka ducktape system tests
+name: Inkless Upstream System Tests
+
+on:
+  # Fridays at 22:00 UTC, so the run finishes before the Saturday `ci.yml` cron and the
+  # weekday `inkless-system-tests.yml` cron start. Scheduled workflows run on the default
+  # branch only. To test a release branch, dispatch the workflow and set `ref`.
+  schedule:
+    - cron: '0 22 * * 5'
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: "Branch, tag, or SHA whose tests and code to run. If empty, the dispatched ref."
+        required: false
+        default: ""
+        type: string
+      shards:
+        description: "Comma-separated shard names to run. If empty, every shard runs. The shard script lists the names (.github/scripts/upstream-system-test-shards.py)."
+        required: false
+        default: ""
+        type: string
+      max-parallel:
+        description: "Maximum number of shards that run at the same time. Lower it to run the shards mostly in series."
+        required: false
+        default: 16
+        type: number
+
+concurrency:
+  group: inkless-upstream-system-tests-${{ github.event_name }}-${{ inputs.ref || github.ref }}-${{ inputs.shards }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  # Reads the shard definitions from the dispatched workflow commit, so a release branch under
+  # test doesn't need the script.
+  prepare:
+    name: Prepare shards
+    runs-on: ubuntu-latest
+    outputs:
+      matrix: ${{ steps.matrix.outputs.matrix }}
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+
+      - name: Check that every upstream test file is in a shard
+        run: python3 -I .github/scripts/upstream-system-test-shards.py --check
+
+      - name: Build the shard matrix
+        id: matrix
+        env:
+          REQUESTED_SHARDS: ${{ inputs.shards }}
+        run: |
+          matrix=$(python3 -I .github/scripts/upstream-system-test-shards.py --matrix "$REQUESTED_SHARDS")
+          echo "matrix=$matrix" >> "$GITHUB_OUTPUT"
+          echo "$matrix" | jq -r '.include[] | "- \(.shard): \(.nodes) nodes"' >> "$GITHUB_STEP_SUMMARY"
+
+  upstream-system-tests:
+    name: Upstream system tests (${{ matrix.shard }})
+    needs: prepare
+    runs-on: ubuntu-latest
+    # Stays above the 300m ducker run so the inner `timeout` fires first, yielding exit 124
+    # and leaving the archive and cleanup steps to run. GitHub's ceiling for hosted runners
+    # is 360m. If a shard outgrows these limits, split it in the shard script.
+    timeout-minutes: 350
+    strategy:
+      # A failing shard doesn't cancel the others, so one run reports every failure.
+      fail-fast: false
+      max-parallel: ${{ fromJSON(inputs.max-parallel || 16) }}
+      matrix: ${{ fromJSON(needs.prepare.outputs.matrix) }}
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v5
+        with:
+          ref: ${{ inputs.ref }}
+          persist-credentials: false
+
+      - name: Setup Python
+        uses: ./.github/actions/setup-python
+
+      - name: Setup Gradle
+        uses: ./.github/actions/setup-gradle
+        with:
+          java-version: 17
+          gradle-cache-read-only: true
+          develocity-access-key: ${{ secrets.DEVELOCITY_ACCESS_KEY }}
+
+      - name: Build system test libraries
+        run: ./gradlew --build-cache --no-scan -PcommitId=xxxxxxxxxxxxxxxx systemTestLibs
+
+      - name: Start ducker cluster
+        env:
+          NODES: ${{ matrix.nodes }}
+        run: bash tests/docker/ducker-ak up -n "$NODES"
+
+      - name: Run upstream system tests
+        id: system-tests
+        env:
+          TARGETS: ${{ matrix.targets }}
+        run: |
+          set +e
+          # `targets` holds whole test files, which `ducker-ak test` passes through unmodified.
+          # shellcheck disable=SC2086
+          timeout 300m bash tests/docker/ducker-ak test $TARGETS -- --test-runner-timeout 7200000
+          exitcode="$?"
+          echo "exitcode=$exitcode" >> "$GITHUB_OUTPUT"
+
+      - name: Archive ducktape results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: upstream-system-tests-results-${{ matrix.shard }}
+          path: |
+            results/**
+            tests/results/**
+            **/build/reports/**
+          compression-level: 9
+          if-no-files-found: ignore
+
+      - name: Cleanup Docker
+        if: always()
+        run: bash tests/docker/ducker-ak down -f || true
+
+      - name: Check test result
+        if: always() && steps.system-tests.outputs.exitcode != '0'
+        run: exit 1
