@@ -80,22 +80,22 @@ Please help me execute this release sync process.
 ### Version Files
 
 Files that need `inkless` suffix:
-- `gradle.properties` → `version=4.0.1-inkless`
-- `tests/kafkatest/__init__.py` → `__version__ = '4.0.1+inkless'` (PEP 440 local version label)
-- `tests/kafkatest/version.py` → `DEV_VERSION = KafkaVersion("4.0.1-inkless")` (must match `gradle.properties` exactly; verified by the `:verifyVersionConsistency` Gradle task)
+- [`gradle.properties`] → `version=4.0.1-inkless`
+- [`tests/kafkatest/__init__.py`] → `__version__ = '4.0.1+inkless'` (PEP 440 local version label)
+- [`tests/kafkatest/version.py`] → `DEV_VERSION = KafkaVersion("4.0.1-inkless")` (must match [`gradle.properties`] exactly; verified by the `:verifyVersionConsistency` Gradle task)
 - `docs/js/templateData.js` → `"fullDotVersion": "4.0.1-inkless"`
-- `committer-tools/kafka-merge-pr.py` → `DEFAULT_FIX_VERSION = "4.0.1-inkless"`
+- [`committer-tools/kafka-merge-pr.py`] → `DEFAULT_FIX_VERSION = "4.0.1-inkless"`
 
 ### POM files (use the `-inkless` version)
 
-These files must match `gradle.properties` exactly (`:verifyVersionConsistency` enforces this):
-- `streams/quickstart/pom.xml`
-- `streams/quickstart/java/pom.xml`
-- `streams/quickstart/java/src/main/resources/archetype-resources/pom.xml`
+These files must match [`gradle.properties`] exactly (`:verifyVersionConsistency` enforces this):
+- [`streams/quickstart/pom.xml`]
+- [`streams/quickstart/java/pom.xml`]
+- [`streams/quickstart/java/src/main/resources/archetype-resources/pom.xml`]
 
 ### Dependencies
 
-In `gradle/dependencies.gradle`:
+In [`gradle/dependencies.gradle`]:
 - Add new upstream dependencies
 - Verify inkless-specific dependencies are actually used (search for imports)
 - Remove unused dependencies that upstream removed
@@ -108,7 +108,7 @@ Scala/Java files may have import reorganization conflicts:
 
 ## Session File Template
 
-Use the template at `inkless-sync/RELEASE-SYNC-SESSION-TEMPLATE.md`:
+Use the template at [`inkless-sync/RELEASE-SYNC-SESSION-TEMPLATE.md`]:
 
 ```bash
 mkdir -p .inkless-sync
@@ -153,3 +153,13 @@ Usually import reorganization - accept upstream, remove duplicates.
 Check for:
 - Missing dependencies (add to gradle/dependencies.gradle)
 - API changes (may need inkless-specific fixes)
+
+[`gradle.properties`]: ../gradle.properties
+[`tests/kafkatest/__init__.py`]: ../tests/kafkatest/__init__.py
+[`tests/kafkatest/version.py`]: ../tests/kafkatest/version.py
+[`committer-tools/kafka-merge-pr.py`]: ../committer-tools/kafka-merge-pr.py
+[`streams/quickstart/pom.xml`]: ../streams/quickstart/pom.xml
+[`streams/quickstart/java/pom.xml`]: ../streams/quickstart/java/pom.xml
+[`streams/quickstart/java/src/main/resources/archetype-resources/pom.xml`]: ../streams/quickstart/java/src/main/resources/archetype-resources/pom.xml
+[`gradle/dependencies.gradle`]: ../gradle/dependencies.gradle
+[`inkless-sync/RELEASE-SYNC-SESSION-TEMPLATE.md`]: RELEASE-SYNC-SESSION-TEMPLATE.md

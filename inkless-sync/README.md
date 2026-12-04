@@ -26,20 +26,20 @@ Context for the agent:
 
 | Script | Purpose |
 |--------|---------|
-| `main-sync.sh` | Sync main branch with Apache Kafka trunk |
-| `release-sync.sh` | Sync release branches with upstream patch releases |
-| `sync-status.sh` | Check how far behind branches are from upstream |
-| `branch-consistency.sh` | Check if inkless commits from main are in release branches |
-| `create-release-branch.sh` | Create new inkless release branches |
-| `cherry-pick-to-release.sh` | Cherry-pick inkless commits to release branches |
+| [`main-sync.sh`] | Sync main branch with Apache Kafka trunk |
+| [`release-sync.sh`] | Sync release branches with upstream patch releases |
+| [`sync-status.sh`] | Check how far behind branches are from upstream |
+| [`branch-consistency.sh`] | Check if inkless commits from main are in release branches |
+| [`create-release-branch.sh`] | Create new inkless release branches |
+| [`cherry-pick-to-release.sh`] | Cherry-pick inkless commits to release branches |
 
 ## Three Types of Sync
 
 | Type | Branch | Script | Use Case |
 |------|--------|--------|----------|
-| **Main Sync** | `main` | `main-sync.sh` | Weekly/biweekly sync with Apache Kafka trunk |
-| **Release Sync** | `inkless-4.0`, etc. | `release-sync.sh` | Sync release branches with upstream patch releases |
-| **Cherry-pick Sync** | `inkless-4.0`, etc. | `cherry-pick-to-release.sh` | Backport inkless features from main to release branches |
+| **Main Sync** | `main` | [`main-sync.sh`] | Weekly/biweekly sync with Apache Kafka trunk |
+| **Release Sync** | `inkless-4.0`, etc. | [`release-sync.sh`] | Sync release branches with upstream patch releases |
+| **Cherry-pick Sync** | `inkless-4.0`, etc. | [`cherry-pick-to-release.sh`] | Backport inkless features from main to release branches |
 
 ### When to Use Each
 
@@ -239,7 +239,7 @@ manifest — there is no separate patterns file. The sync extracts the **OWNED**
 [`lib/common.sh`](lib/common.sh) and auto-resolves those with "ours" during conflicts.
 
 **INTERLEAVED** entries (dual-owner `@aiven/inkless @apache/kafka` — upstream files carrying
-inkless edits, e.g. `ReplicaManager.scala`) are intentionally excluded, so they fall into
+inkless edits, e.g. [`ReplicaManager.scala`]) are intentionally excluded, so they fall into
 manual review. To change what is protected, edit `INKLESS_OWNERSHIP`.
 
 ### Adding Apache Remote
@@ -280,7 +280,7 @@ merge: apache/kafka trunk <target-sha>
 
 Use the first form for `--before-version X.Y`, and the second when the target is trunk HEAD. The sync that pins `main` to the 4.4 cut uses `merge: apache/kafka trunk 3afec2a52d (before 4.4 branch)`.
 
-State the branch, not a `-SNAPSHOT` version. The commit where `apache/X.Y` branches off trunk is itself at `X.Y.0-SNAPSHOT`, so a label such as `(before X.Y.0-SNAPSHOT)` points to an earlier cut. `main-sync.sh` sets this message, and a plain `git commit --no-edit` after you resolve the conflicts keeps it.
+State the branch, not a `-SNAPSHOT` version. The commit where `apache/X.Y` branches off trunk is itself at `X.Y.0-SNAPSHOT`, so a label such as `(before X.Y.0-SNAPSHOT)` points to an earlier cut. [`main-sync.sh`] sets this message, and a plain `git commit --no-edit` after you resolve the conflicts keeps it.
 
 ## Troubleshooting
 
@@ -310,12 +310,12 @@ If the script reports manual conflicts:
 
 This script is designed to be run by an automated agent (e.g., Claude):
 
-1. Agent runs `./inkless-sync/main-sync.sh`
+1. Agent runs [`./inkless-sync/main-sync.sh`]
 2. If manual conflicts: Agent reports to human via PR/issue
 3. If compilation errors: Agent attempts fixes, commits separately
 4. If test failures: Agent analyzes and fixes or reports
 5. Agent creates PR with sync report and the `upstream` label (`gh pr create --label upstream`);
-   `.github/workflows/inkless-pr-labels.yml` also adds the label when it detects `apache/kafka`
+   [`.github/workflows/inkless-pr-labels.yml`] also adds the label when it detects `apache/kafka`
    commits in the PR
 
 The structured commit approach makes it easy to:
@@ -331,3 +331,13 @@ The structured commit approach makes it easy to:
 - [Cherry-pick Sync Guide](CHERRY-PICK-SYNC-GUIDE.md)
 - [Conflict Resolution Strategy](CONFLICT-RESOLUTION-STRATEGY.md)
 - [Main Sync Prompt](MAIN-SYNC-PROMPT.md)
+
+[`main-sync.sh`]: main-sync.sh
+[`release-sync.sh`]: release-sync.sh
+[`sync-status.sh`]: sync-status.sh
+[`branch-consistency.sh`]: branch-consistency.sh
+[`create-release-branch.sh`]: create-release-branch.sh
+[`cherry-pick-to-release.sh`]: cherry-pick-to-release.sh
+[`ReplicaManager.scala`]: ../core/src/main/scala/kafka/server/ReplicaManager.scala
+[`./inkless-sync/main-sync.sh`]: main-sync.sh
+[`.github/workflows/inkless-pr-labels.yml`]: ../.github/workflows/inkless-pr-labels.yml

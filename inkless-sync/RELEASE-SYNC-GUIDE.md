@@ -156,17 +156,17 @@ The next sync finds its starting point with `git merge-base` between the base br
 
 The branch already holds a `Merge upstream <tag>` commit. The button adds a second commit, `Merge pull request #<n> from ...`, on top of it. This extra commit is harmless:
 
-- The `Merge upstream <tag>` commit stays on the second-parent side. Its upstream parents keep their SHAs, so `git merge-base` and `sync-status.sh` give the same result as with one merge.
+- The `Merge upstream <tag>` commit stays on the second-parent side. Its upstream parents keep their SHAs, so `git merge-base` and [`sync-status.sh`] give the same result as with one merge.
 - The extra commit doesn't change any file. It only records the PR number.
 - Don't avoid it with a direct push. A direct push doesn't link the PR and needs a manual check that the base branch didn't move.
 
-The team merged PRs #657 (4.2.1) and #771 (main sync) with the button and pushed 4.3.1 and 4.2.2 directly. Both ways keep the merge base. New syncs use the button, so the process is the same every time.
+The team merged PRs [#657] (4.2.1) and [#771] (main sync) with the button and pushed 4.3.1 and 4.2.2 directly. Both ways keep the merge base. New syncs use the button, so the process is the same every time.
 
 ### Steps
 
 1. Check that the PR shows the text `This branch has no conflicts with the base branch`. If the base branch moved, merge it into the sync branch and wait for CI.
 2. Choose **Create a merge commit** in the merge dropdown.
-3. Fetch the base branch. Tag the new head with `inkless-<upstream version>-<inkless release>`. The tag for upstream 4.3.2 and Inkless 0.51 is `inkless-4.3.2-0.51`. Push the tag. Check `docs/inkless/RELEASES.md` for what the tag builds.
+3. Fetch the base branch. Tag the new head with `inkless-<upstream version>-<inkless release>`. The tag for upstream 4.3.2 and Inkless 0.51 is `inkless-4.3.2-0.51`. Push the tag. Check [`docs/inkless/RELEASES.md`] for what the tag builds.
 
 ## Handling Conflicts
 
@@ -174,15 +174,15 @@ Common conflict areas when syncing release branches:
 
 | File | Reason | Resolution |
 |------|--------|------------|
-| `gradle.properties` | Version changes | Use `{version}-inkless` pattern |
-| `tests/kafkatest/__init__.py` | Version changes | Use `{version}+inkless` (PEP 440 local version label) |
-| `tests/kafkatest/version.py` | DEV_VERSION | Use `{version}-inkless` (matches `gradle.properties` exactly) |
+| [`gradle.properties`] | Version changes | Use `{version}-inkless` pattern |
+| [`tests/kafkatest/__init__.py`] | Version changes | Use `{version}+inkless` (PEP 440 local version label) |
+| [`tests/kafkatest/version.py`] | DEV_VERSION | Use `{version}-inkless` (matches [`gradle.properties`] exactly) |
 | `docs/js/templateData.js` | Version strings | Use inkless version pattern |
-| `committer-tools/kafka-merge-pr.py` | DEFAULT_FIX_VERSION | Use inkless version |
-| `gradle/dependencies.gradle` | Dependency changes | Add new upstream deps, verify inkless deps are used |
-| `streams/quickstart/**/pom.xml` | Maven versions | Use `{version}-inkless` (matches `gradle.properties` exactly) |
+| [`committer-tools/kafka-merge-pr.py`] | DEFAULT_FIX_VERSION | Use inkless version |
+| [`gradle/dependencies.gradle`] | Dependency changes | Add new upstream deps, verify inkless deps are used |
+| `streams/quickstart/**/pom.xml` | Maven versions | Use `{version}-inkless` (matches [`gradle.properties`] exactly) |
 | `*.scala` / `*.java` | Import organization | Accept upstream, remove duplicates |
-| `.gitignore` | Inkless-specific entries | Keep both inkless and upstream |
+| [`.gitignore`] | Inkless-specific entries | Keep both inkless and upstream |
 
 ### Conflict Resolution Patterns
 
@@ -217,7 +217,7 @@ var context={
 
 #### POM files (use the `-inkless` version)
 
-The `streams/quickstart` POMs must match `gradle.properties` exactly; the
+The `streams/quickstart` POMs must match [`gradle.properties`] exactly; the
 `:verifyVersionConsistency` Gradle task enforces this:
 ```xml
 <version>4.0.1-inkless</version>
@@ -259,11 +259,11 @@ Options:
 
 After a successful merge, the script automatically updates the main Gradle version:
 
-- `gradle.properties` - Main version property (updated by the script)
+- [`gradle.properties`] - Main version property (updated by the script)
 
 Python version files are **not** modified by the script and should be updated manually if needed:
 
-- `tests/kafkatest/__init__.py` - Python test version (update manually if required)
+- [`tests/kafkatest/__init__.py`] - Python test version (update manually if required)
 
 ## Troubleshooting
 
@@ -317,7 +317,7 @@ After sync completes, archive the session file to committed history. A session f
 mv .inkless-sync/RELEASE-SESSION-*.md inkless-sync/sessions/
 ```
 
-See `inkless-sync/RELEASE-SYNC-SESSION-TEMPLATE.md` for the full template with sections for:
+See [`inkless-sync/RELEASE-SYNC-SESSION-TEMPLATE.md`] for the full template with sections for:
 - Session info and status tracking
 - Conflict summary by category
 - Version file resolutions
@@ -363,7 +363,7 @@ The first case was `inkless-4.2.2-0.49`. The team tagged it after release 0.49, 
 
 ### Steps
 
-1. Merge the sync PR into the release branch. Check that `gradle.properties` shows the new Kafka version.
+1. Merge the sync PR into the release branch. Check that [`gradle.properties`] shows the new Kafka version.
 2. Create the Kafka-base tag on the merge commit, with the existing tag message format:
 
    ```bash
@@ -380,7 +380,7 @@ The first case was `inkless-4.2.2-0.49`. The team tagged it after release 0.49, 
 4. Wait for the `Inkless Publish` run that the tag push starts. It builds the `4.3.2-0.51` image and moves the `4.3-latest` alias. The run leaves the GitHub Release unchanged.
 5. Run the `Inkless Release` workflow with `inkless_version` set to `0.51` and `resume` set to `true`. The workflow skips tagging. It rebuilds the images and binaries. Then it regenerates the release notes and uploads the binaries to `inkless-release-0.51`.
 
-The `CHANGELOG.md` heading of the release keeps the old Kafka version. The entry of the next release lists the new version.
+The [`CHANGELOG.md`] heading of the release keeps the old Kafka version. The entry of the next release lists the new version.
 
 ### What the `resume` run does
 
@@ -404,3 +404,16 @@ The asset list must include `kafka_2.13-4.3.2-inkless.tgz`. The release notes mu
 ## AI-Assisted Sync
 
 For AI-assisted release syncs, see [RELEASE-SYNC-PROMPT.md](RELEASE-SYNC-PROMPT.md) for a ready-to-use prompt.
+
+[`sync-status.sh`]: sync-status.sh
+[#657]: https://github.com/aiven/inkless/pull/657
+[#771]: https://github.com/aiven/inkless/pull/771
+[`docs/inkless/RELEASES.md`]: ../docs/inkless/RELEASES.md
+[`gradle.properties`]: ../gradle.properties
+[`tests/kafkatest/__init__.py`]: ../tests/kafkatest/__init__.py
+[`tests/kafkatest/version.py`]: ../tests/kafkatest/version.py
+[`committer-tools/kafka-merge-pr.py`]: ../committer-tools/kafka-merge-pr.py
+[`gradle/dependencies.gradle`]: ../gradle/dependencies.gradle
+[`.gitignore`]: ../.gitignore
+[`inkless-sync/RELEASE-SYNC-SESSION-TEMPLATE.md`]: RELEASE-SYNC-SESSION-TEMPLATE.md
+[`CHANGELOG.md`]: ../docs/inkless/CHANGELOG.md
