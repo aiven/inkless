@@ -51,6 +51,8 @@ class ConsolidationFetcherThread(name: String,
 
   override protected def shouldRecordReplicationBytesIn: Boolean = false
 
+  override def shouldFetchFromLastTieredOffset(topicPartition: TopicPartition, leaderEndOffset: Long, replicaEndOffset: Long): Boolean = false
+
   // `ConsolidationLocalLag` is the external first-hop lag signal. Keep updating
   // `fetcherLagStats` for `MaxLag`, but don't register the generic `ConsumerLag` JMX gauge.
   override protected def registerFetcherConsumerLagMetrics: Boolean = false
