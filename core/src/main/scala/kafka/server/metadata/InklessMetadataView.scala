@@ -191,6 +191,16 @@ class InklessMetadataView(val metadataCache: KRaftMetadataCache, val defaultConf
       .map(_.lastClassicLeaderEpoch)
       .getOrElse(PartitionRegistration.NO_LAST_CLASSIC_LEADER_EPOCH)
 
+  /**
+   * Returns the diskless leader epoch of the seal commit, or
+   * [[PartitionRegistration.NO_DISKLESS_LEADER_EPOCH]] when the partition has none. Unlike
+   * [[getDisklessLeaderEpoch]], it doesn't change when phase 2 starts.
+   */
+  def getInitialDisklessLeaderEpoch(topicPartition: TopicPartition): Int =
+    partitionRegistration(topicPartition)
+      .map(_.initialDisklessLeaderEpoch)
+      .getOrElse(PartitionRegistration.NO_DISKLESS_LEADER_EPOCH)
+
   override def getTopicConfig(topicName: String): LogConfig = topicConfigs.computeIfAbsent(topicName, t => {
     val props = metadataCache.topicConfig(t)
     if (props.isEmpty) new LogConfig(getDefaultConfig)
@@ -203,8 +213,9 @@ class InklessMetadataView(val metadataCache: KRaftMetadataCache, val defaultConf
     topicConfigs.computeIfPresent(topicName, (_, _) => LogConfig.fromProps(getDefaultConfig, topicOverrides))
   }
 
-  // ConfigDef trims before it validates, so an alter can store a value such as " true".
-  // The topic type flags throw on it, and LogConfig reads it as true.
+  // ConfigDef trims before it validates, so a controller that doesn't reject a padded value for
+  // these keys can store one, such as `" true"`. The topic type flags throw on it, and LogConfig
+  // reads it as true.
   private def warnIfNotBoolean(topicName: String, topicOverrides: Properties, key: String): Unit = {
     val value = topicOverrides.getProperty(key)
     if (value != null && !value.equalsIgnoreCase("true") && !value.equalsIgnoreCase("false"))

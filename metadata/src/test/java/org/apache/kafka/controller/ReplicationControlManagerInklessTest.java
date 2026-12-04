@@ -3959,6 +3959,194 @@ public class ReplicationControlManagerInklessTest {
                 ctx.replicationControl.getPartition(topicId, 0).classicToDisklessStartOffset);
         }
 
+        // Topic type flags padded with whitespace
+
+        /**
+         * Rejects disabling diskless the way {@code LogConfig} does. {@code ConfigDef} trims the requested
+         * value before it parses it, and {@code LogConfig} reads the stored value as is.
+         */
+        private static final class DisableDisklessValidator implements ConfigurationValidator {
+            @Override
+            public void validate(ConfigResource resource) { }
+
+            @Override
+            public void validate(ConfigResource resource, Map<String, String> newConfigs, Map<String, String> existingConfigs) {
+                boolean wasDiskless = Boolean.parseBoolean(existingConfigs.getOrDefault(DISKLESS_ENABLE_CONFIG, "false"));
+                boolean isDiskless = Boolean.parseBoolean(newConfigs.getOrDefault(DISKLESS_ENABLE_CONFIG, "false").trim());
+                if (wasDiskless && !isDiskless) {
+                    throw new ConfigException("It is invalid to disable diskless.");
+                }
+            }
+        }
+
+        private record AlterOutcome(ApiError error, List<ApiMessageAndVersion> batch) {
+            long switchPendingMarkers() {
+                return batch.stream()
+                    .filter(m -> m.message() instanceof PartitionChangeRecord)
+                    .map(m -> (PartitionChangeRecord) m.message())
+                    .filter(r -> InitDisklessLogFields.decodeClassicToDisklessStartOffset(r.unknownTaggedFields())
+                        == PartitionRegistration.CLASSIC_TO_DISKLESS_SWITCH_PENDING)
+                    .count();
+            }
+        }
+
+        // Drives and commits the same three steps as QuorumController.incrementalAlterConfigs.
+        private AlterOutcome incrementalAlterAndCommit(ReplicationControlTestContext ctx, String topic, String key, String value) {
+            ConfigResource resource = new ConfigResource(ConfigResource.Type.TOPIC, topic);
+            Map<ConfigResource, Map<String, Entry<AlterConfigOp.OpType, String>>> requested = Map.of(resource,
+                Map.of(key, new AbstractMap.SimpleImmutableEntry<>(AlterConfigOp.OpType.SET, value)));
+            Map<ConfigResource, Map<String, Entry<AlterConfigOp.OpType, String>>> effective =
+                ctx.replicationControl.maybeAddRemoteStorageEnableForSwitch(requested);
+            ControllerResult<Map<ConfigResource, ApiError>> configResult =
+                ctx.configurationControl.incrementalAlterConfigs(effective, false, false,
+                    r -> ctx.replicationControl.validateClassicToDisklessSwitchPrecondition(r, effective));
+            List<ApiMessageAndVersion> batch = new ArrayList<>(configResult.records());
+            batch.addAll(ctx.replicationControl.markClassicToDisklessSwitchStarted(effective, configResult.response()));
+            batch.addAll(ctx.replicationControl.markConsolidationStarted(effective, configResult.response()));
+            ctx.replay(batch);
+            return new AlterOutcome(configResult.response().get(resource), batch);
+        }
+
+        // Drives and commits the same three steps as QuorumController.legacyAlterConfigs.
+        private AlterOutcome legacyAlterAndCommit(ReplicationControlTestContext ctx, String topic, Map<String, String> configs) {
+            ConfigResource resource = new ConfigResource(ConfigResource.Type.TOPIC, topic);
+            Map<ConfigResource, Map<String, String>> requested = Map.of(resource, configs);
+            Map<ConfigResource, Map<String, String>> effective =
+                ctx.replicationControl.maybeAddRemoteStorageEnableForLegacyAlterConfigs(requested);
+            ControllerResult<Map<ConfigResource, ApiError>> configResult =
+                ctx.configurationControl.legacyAlterConfigs(effective, false, false,
+                    r -> ctx.replicationControl.validateClassicToDisklessSwitchPreconditionForLegacy(r, effective));
+            List<ApiMessageAndVersion> batch = new ArrayList<>(configResult.records());
+            batch.addAll(ctx.replicationControl.markClassicToDisklessSwitchStartedForLegacyAlterConfigs(
+                effective, configResult.response()));
+            batch.addAll(ctx.replicationControl.markConsolidationStartedForLegacyAlterConfigs(
+                effective, configResult.response()));
+            ctx.replay(batch);
+            return new AlterOutcome(configResult.response().get(resource), batch);
+        }
+
+        private String storedTopicConfig(ReplicationControlTestContext ctx, String topic, String key) {
+            return ctx.configurationControl.currentTopicConfig(topic).get(key);
+        }
+
+        @Test
+        void testPaddedThenCanonicalDisklessEnableOnBornDisklessTopicStartsNoSwitch() {
+            ReplicationControlTestContext ctx = consolidationSwitchCtxBuilder().build();
+            ctx.registerBrokers(0, 1, 2);
+            ctx.unfenceBrokers(0, 1, 2);
+            Uuid topicId = ctx.createTestTopic("foo", new int[][] {new int[] {0, 1, 2}},
+                Map.of(DISKLESS_ENABLE_CONFIG, "true"), NONE.code()).topicId();
+
+            AlterOutcome padded = incrementalAlterAndCommit(ctx, "foo", DISKLESS_ENABLE_CONFIG, " true");
+            AlterOutcome canonical = incrementalAlterAndCommit(ctx, "foo", DISKLESS_ENABLE_CONFIG, "true");
+
+            assertEquals(0, padded.switchPendingMarkers() + canonical.switchPendingMarkers());
+            assertEquals(PartitionRegistration.NO_CLASSIC_TO_DISKLESS_START_OFFSET,
+                ctx.replicationControl.getPartition(topicId, 0).classicToDisklessStartOffset);
+            assertEquals(Errors.INVALID_CONFIG, padded.error().error());
+            assertEquals(ApiError.NONE, canonical.error());
+            assertEquals("true", storedTopicConfig(ctx, "foo", DISKLESS_ENABLE_CONFIG));
+        }
+
+        @Test
+        void testPaddedThenFalseDisklessEnableKeepsDisklessEnabled() {
+            ReplicationControlTestContext ctx = consolidationSwitchCtxBuilder()
+                .setConfigurationValidator(new DisableDisklessValidator())
+                .build();
+            ctx.registerBrokers(0, 1, 2);
+            ctx.unfenceBrokers(0, 1, 2);
+            ctx.createTestTopic("foo", new int[][] {new int[] {0, 1, 2}},
+                Map.of(DISKLESS_ENABLE_CONFIG, "true"), NONE.code());
+
+            AlterOutcome padded = incrementalAlterAndCommit(ctx, "foo", DISKLESS_ENABLE_CONFIG, " true");
+            AlterOutcome disable = incrementalAlterAndCommit(ctx, "foo", DISKLESS_ENABLE_CONFIG, "false");
+
+            assertEquals("true", storedTopicConfig(ctx, "foo", DISKLESS_ENABLE_CONFIG));
+            assertEquals(Errors.INVALID_CONFIG, padded.error().error());
+            assertEquals(Errors.INVALID_CONFIG, disable.error().error());
+        }
+
+        @Test
+        void testPaddedDisklessEnableOnClassicTopicIsRejectedWhenSwitchIsAllowed() {
+            ReplicationControlTestContext ctx = consolidationSwitchCtxBuilder().build();
+            ctx.registerBrokers(0, 1, 2);
+            ctx.unfenceBrokers(0, 1, 2);
+            Uuid topicId = ctx.createTestTopic("foo", new int[][] {new int[] {0, 1, 2}}).topicId();
+
+            AlterOutcome padded = incrementalAlterAndCommit(ctx, "foo", DISKLESS_ENABLE_CONFIG, " true");
+
+            assertEquals(Errors.INVALID_CONFIG, padded.error().error());
+            assertEquals(List.of(), padded.batch());
+            assertFalse(ctx.configurationControl.currentTopicConfig("foo").containsKey(DISKLESS_ENABLE_CONFIG));
+            assertEquals(PartitionRegistration.NO_CLASSIC_TO_DISKLESS_START_OFFSET,
+                ctx.replicationControl.getPartition(topicId, 0).classicToDisklessStartOffset);
+        }
+
+        @Test
+        void testLegacyPaddedThenCanonicalDisklessEnableOnBornDisklessTopicStartsNoSwitch() {
+            ReplicationControlTestContext ctx = consolidationSwitchCtxBuilder().build();
+            ctx.registerBrokers(0, 1, 2);
+            ctx.unfenceBrokers(0, 1, 2);
+            Uuid topicId = ctx.createTestTopic("foo", new int[][] {new int[] {0, 1, 2}},
+                Map.of(DISKLESS_ENABLE_CONFIG, "true"), NONE.code()).topicId();
+
+            AlterOutcome padded = legacyAlterAndCommit(ctx, "foo",
+                Map.of(DISKLESS_ENABLE_CONFIG, " true", REMOTE_LOG_STORAGE_ENABLE_CONFIG, "true"));
+            AlterOutcome canonical = legacyAlterAndCommit(ctx, "foo",
+                Map.of(DISKLESS_ENABLE_CONFIG, "true", REMOTE_LOG_STORAGE_ENABLE_CONFIG, "true"));
+
+            assertEquals(0, padded.switchPendingMarkers() + canonical.switchPendingMarkers());
+            assertEquals(PartitionRegistration.NO_CLASSIC_TO_DISKLESS_START_OFFSET,
+                ctx.replicationControl.getPartition(topicId, 0).classicToDisklessStartOffset);
+            assertEquals(Errors.INVALID_CONFIG, padded.error().error());
+            assertEquals(ApiError.NONE, canonical.error());
+            assertEquals("true", storedTopicConfig(ctx, "foo", DISKLESS_ENABLE_CONFIG));
+        }
+
+        @Test
+        void testLegacyPaddedThenFalseDisklessEnableKeepsDisklessEnabled() {
+            ReplicationControlTestContext ctx = consolidationSwitchCtxBuilder()
+                .setConfigurationValidator(new DisableDisklessValidator())
+                .build();
+            ctx.registerBrokers(0, 1, 2);
+            ctx.unfenceBrokers(0, 1, 2);
+            ctx.createTestTopic("foo", new int[][] {new int[] {0, 1, 2}},
+                Map.of(DISKLESS_ENABLE_CONFIG, "true"), NONE.code());
+
+            AlterOutcome padded = legacyAlterAndCommit(ctx, "foo",
+                Map.of(DISKLESS_ENABLE_CONFIG, " true", REMOTE_LOG_STORAGE_ENABLE_CONFIG, "true"));
+            AlterOutcome disable = legacyAlterAndCommit(ctx, "foo",
+                Map.of(DISKLESS_ENABLE_CONFIG, "false", REMOTE_LOG_STORAGE_ENABLE_CONFIG, "true"));
+
+            assertEquals("true", storedTopicConfig(ctx, "foo", DISKLESS_ENABLE_CONFIG));
+            assertEquals(Errors.INVALID_CONFIG, padded.error().error());
+            assertEquals(Errors.INVALID_CONFIG, disable.error().error());
+        }
+
+        @Test
+        void testPaddedRemoteStorageEnableOnDisklessTopicIsRejected() {
+            ReplicationControlTestContext ctx = consolidationSwitchCtxBuilder().build();
+            ctx.registerBrokers(0, 1, 2);
+            ctx.unfenceBrokers(0, 1, 2);
+            seedDisklessWithoutRemote(ctx, "foo", new int[][] {new int[] {0, 1, 2}});
+
+            AlterOutcome padded = incrementalAlterAndCommit(ctx, "foo", REMOTE_LOG_STORAGE_ENABLE_CONFIG, " true");
+
+            assertEquals(Errors.INVALID_CONFIG, padded.error().error());
+            assertEquals(List.of(), padded.batch());
+            assertFalse(ctx.configurationControl.currentTopicConfig("foo").containsKey(REMOTE_LOG_STORAGE_ENABLE_CONFIG));
+        }
+
+        @Test
+        void testCreateTopicWithPaddedDisklessEnableIsRejected() {
+            ReplicationControlTestContext ctx = consolidationSwitchCtxBuilder().build();
+            ctx.registerBrokers(0, 1, 2);
+            ctx.unfenceBrokers(0, 1, 2);
+
+            ctx.createTestTopic("foo", new int[][] {new int[] {0, 1, 2}},
+                Map.of(DISKLESS_ENABLE_CONFIG, " true"), Errors.INVALID_CONFIG.code());
+        }
+
         private Map<ConfigResource, Map<String, Entry<AlterConfigOp.OpType, String>>> setRemoteTrue(String topic) {
             return Map.of(new ConfigResource(ConfigResource.Type.TOPIC, topic),
                 Map.of(REMOTE_LOG_STORAGE_ENABLE_CONFIG,
@@ -4326,6 +4514,7 @@ public class ReplicationControlManagerInklessTest {
             assertEquals(42L, updatedPartition.classicToDisklessStartOffset);
             assertTrue(updatedPartition.disklessProducerStates.isEmpty());
             assertEquals(partition.leaderEpoch, updatedPartition.disklessLeaderEpoch);
+            assertEquals(partition.leaderEpoch, updatedPartition.initialDisklessLeaderEpoch);
         }
 
         @Test
@@ -6151,6 +6340,7 @@ public class ReplicationControlManagerInklessTest {
                 .setPartitionId(partitionId);
             sealRecord.unknownTaggedFields().add(InitDisklessLogFields.encodeClassicToDisklessStartOffset(seal));
             sealRecord.unknownTaggedFields().add(InitDisklessLogFields.encodeDisklessLeaderEpoch(partition.leaderEpoch));
+            sealRecord.unknownTaggedFields().add(InitDisklessLogFields.encodeInitialDisklessLeaderEpoch(partition.leaderEpoch));
             ctx.replay(List.of(new ApiMessageAndVersion(sealRecord, (short) 0)));
         }
 
@@ -6234,6 +6424,8 @@ public class ReplicationControlManagerInklessTest {
             assertEquals(before.leader, after.leader);
             assertEquals(before.leaderEpoch + 1, after.leaderEpoch);
             assertEquals(after.leaderEpoch, after.disklessLeaderEpoch);
+            // Phase 2 keeps the diskless leader epoch of the seal commit.
+            assertEquals(before.leaderEpoch, after.initialDisklessLeaderEpoch);
             assertEquals(LAST_CLASSIC_LEADER_EPOCH, after.lastClassicLeaderEpoch);
             assertIsrAndElrDisjoint(after);
         }
@@ -6817,6 +7009,245 @@ public class ReplicationControlManagerInklessTest {
 
         assertThrows(UnknownTopicOrPartitionException.class, () ->
             ctx.replicationControl.alterDisklessSwitch(alterRequest("foo", 5, 0L)));
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    public void testAlterDisklessSwitchElectsAReplicaOutsideTheIsrInPhaseOne(boolean leaderFenced) {
+        ReplicationControlTestContext ctx = disklessSwitchTestContext();
+        Uuid topicId = createSwitchingTestTopicWithLeaderOnlyIsr(ctx);
+        commitSeal(ctx, topicId, 100L, List.of());
+        if (leaderFenced) {
+            ctx.fenceBrokers(0);
+            assertFalse(ctx.replicationControl.getPartition(topicId, 0).hasLeader());
+        }
+        PartitionRegistration before = ctx.replicationControl.getPartition(topicId, 0);
+
+        ControllerResult<AlterDisklessSwitchResponseData> result =
+            ctx.replicationControl.alterDisklessSwitch(electRequest("foo", 0, 2));
+        assertEquals((short) 0, result.response().errorCode());
+        ctx.replay(result.records());
+
+        PartitionRegistration after = ctx.replicationControl.getPartition(topicId, 0);
+        assertEquals(2, after.leader);
+        assertArrayEquals(new int[] {2}, after.isr);
+        assertEquals(LeaderRecoveryState.RECOVERING, after.leaderRecoveryState);
+        assertEquals(before.leaderEpoch + 1, after.leaderEpoch);
+        assertEquals(100L, after.classicToDisklessStartOffset);
+        assertFalse(after.classicPrefixInRemoteStorage);
+    }
+
+    @Test
+    public void testAlterDisklessSwitchElectsAReplicaOutsideTheIsrOnAPendingSwitch() {
+        ReplicationControlTestContext ctx = disklessSwitchTestContext();
+        Uuid topicId = createSwitchingTestTopicWithLeaderOnlyIsr(ctx);
+
+        ctx.replay(ctx.replicationControl.alterDisklessSwitch(electRequest("foo", 0, 1)).records());
+
+        PartitionRegistration after = ctx.replicationControl.getPartition(topicId, 0);
+        assertEquals(1, after.leader);
+        assertArrayEquals(new int[] {1}, after.isr);
+        assertEquals(PartitionRegistration.CLASSIC_TO_DISKLESS_SWITCH_PENDING, after.classicToDisklessStartOffset);
+    }
+
+    @Test
+    public void testAlterDisklessSwitchElectsAnIsrMemberWithoutResettingTheIsr() {
+        ReplicationControlTestContext ctx = disklessSwitchTestContext();
+        Uuid topicId = createSwitchingTestTopic(ctx);
+        commitSeal(ctx, topicId, 100L, List.of());
+        PartitionRegistration before = ctx.replicationControl.getPartition(topicId, 0);
+        assertEquals(0, before.leader);
+        assertArrayEquals(new int[] {0, 1, 2}, before.isr);
+
+        ctx.replay(ctx.replicationControl.alterDisklessSwitch(electRequest("foo", 0, 1)).records());
+
+        PartitionRegistration after = ctx.replicationControl.getPartition(topicId, 0);
+        assertEquals(1, after.leader);
+        assertArrayEquals(new int[] {0, 1, 2}, after.isr);
+        assertEquals(LeaderRecoveryState.RECOVERED, after.leaderRecoveryState);
+    }
+
+    @Test
+    public void testAlterDisklessSwitchRejectsAnElectionInPhaseTwo() {
+        ReplicationControlTestContext ctx = disklessSwitchTestContext();
+        Uuid topicId = createSwitchingTestTopicWithLeaderOnlyIsr(ctx);
+        commitSeal(ctx, topicId, 100L, List.of());
+        PartitionChangeRecord flagRecord = new PartitionChangeRecord().setTopicId(topicId).setPartitionId(0);
+        flagRecord.unknownTaggedFields().add(InitDisklessLogFields.encodeClassicPrefixInRemoteStorage());
+        ctx.replay(List.of(new ApiMessageAndVersion(flagRecord, (short) 0)));
+
+        InvalidRequestException e = assertThrows(InvalidRequestException.class, () ->
+            ctx.replicationControl.alterDisklessSwitch(electRequest("foo", 0, 2)));
+        assertTrue(e.getMessage().contains("isn't in phase 1"), e.getMessage());
+        assertEquals(0, ctx.replicationControl.getPartition(topicId, 0).leader);
+    }
+
+    @Test
+    public void testAlterDisklessSwitchRejectsAnElectionOfABrokerThatIsNotAReplica() {
+        ReplicationControlTestContext ctx = disklessSwitchTestContext();
+        Uuid topicId = createSwitchingTestTopicWithLeaderOnlyIsr(ctx);
+        ctx.registerBrokers(3);
+        ctx.unfenceBrokers(3);
+
+        InvalidRequestException e = assertThrows(InvalidRequestException.class, () ->
+            ctx.replicationControl.alterDisklessSwitch(electRequest("foo", 0, 3)));
+        assertTrue(e.getMessage().contains("isn't a replica"), e.getMessage());
+        assertEquals(0, ctx.replicationControl.getPartition(topicId, 0).leader);
+    }
+
+    @Test
+    public void testAlterDisklessSwitchRejectsAnElectionOfTheCurrentLeader() {
+        ReplicationControlTestContext ctx = disklessSwitchTestContext();
+        createSwitchingTestTopicWithLeaderOnlyIsr(ctx);
+
+        InvalidRequestException e = assertThrows(InvalidRequestException.class, () ->
+            ctx.replicationControl.alterDisklessSwitch(electRequest("foo", 0, 0)));
+        assertTrue(e.getMessage().contains("already leads"), e.getMessage());
+    }
+
+    @Test
+    public void testAlterDisklessSwitchRejectsAnElectionOfAFencedReplica() {
+        ReplicationControlTestContext ctx = disklessSwitchTestContext();
+        Uuid topicId = createSwitchingTestTopicWithLeaderOnlyIsr(ctx);
+        ctx.fenceBrokers(2);
+
+        InvalidRequestException e = assertThrows(InvalidRequestException.class, () ->
+            ctx.replicationControl.alterDisklessSwitch(electRequest("foo", 0, 2)));
+        assertTrue(e.getMessage().contains("isn't active"), e.getMessage());
+        // A rejected election must not demote the current leader.
+        assertEquals(0, ctx.replicationControl.getPartition(topicId, 0).leader);
+    }
+
+    @Test
+    public void testAlterDisklessSwitchRejectsAnElectionOfAReplicaWithAnOfflineLogDirectory() {
+        ReplicationControlTestContext ctx = disklessSwitchTestContext();
+        Uuid topicId = createSwitchingTestTopicWithLeaderOnlyIsr(ctx);
+        List<Uuid> directories = new ArrayList<>(List.of(ctx.replicationControl.getPartition(topicId, 0).directories));
+        directories.set(2, DirectoryId.LOST);
+        ctx.replay(List.of(new ApiMessageAndVersion(new PartitionChangeRecord()
+            .setTopicId(topicId)
+            .setPartitionId(0)
+            .setDirectories(directories), (short) 1)));
+        assertTrue(ctx.clusterControl.isActive(2));
+
+        InvalidRequestException e = assertThrows(InvalidRequestException.class, () ->
+            ctx.replicationControl.alterDisklessSwitch(electRequest("foo", 0, 2)));
+        assertTrue(e.getMessage().contains("the log directory of its replica is offline"), e.getMessage());
+        assertEquals(0, ctx.replicationControl.getPartition(topicId, 0).leader);
+
+        // Broker 1 is also outside the ISR, and the log directory of its replica is online.
+        ctx.replay(ctx.replicationControl.alterDisklessSwitch(electRequest("foo", 0, 1)).records());
+        assertEquals(1, ctx.replicationControl.getPartition(topicId, 0).leader);
+    }
+
+    @Test
+    public void testAlterDisklessSwitchRejectsAnElectionOfAnAddingReplicaOutsideTheIsr() {
+        ReplicationControlTestContext ctx = disklessSwitchTestContext();
+        Uuid topicId = createSwitchingTestTopicWithStagedReassignment(ctx, 0);
+        PartitionRegistration before = ctx.replicationControl.getPartition(topicId, 0);
+
+        InvalidRequestException e = assertThrows(InvalidRequestException.class, () ->
+            ctx.replicationControl.alterDisklessSwitch(electRequest("foo", 0, 3)));
+        assertTrue(e.getMessage().contains("a reassignment is adding it"), e.getMessage());
+        assertEquals(before, ctx.replicationControl.getPartition(topicId, 0));
+    }
+
+    // Replica 0 is the removing replica, and replica 2 stays in the partition. Neither is the adding replica.
+    @ParameterizedTest
+    @ValueSource(ints = {0, 2})
+    public void testAlterDisklessSwitchElectsAReplicaOutsideTheIsrDuringAReassignment(int electedReplica) {
+        ReplicationControlTestContext ctx = disklessSwitchTestContext();
+        Uuid topicId = createSwitchingTestTopicWithStagedReassignment(ctx, 1);
+
+        ctx.replay(ctx.replicationControl.alterDisklessSwitch(electRequest("foo", 0, electedReplica)).records());
+
+        PartitionRegistration after = ctx.replicationControl.getPartition(topicId, 0);
+        assertEquals(electedReplica, after.leader);
+        assertArrayEquals(new int[] {electedReplica}, after.isr);
+        // The election doesn't complete the reassignment, so the removing replica keeps its log.
+        assertArrayEquals(new int[] {3, 1, 2, 0}, after.replicas);
+        assertArrayEquals(new int[] {3}, after.addingReplicas);
+        assertArrayEquals(new int[] {0}, after.removingReplicas);
+    }
+
+    @Test
+    public void testAlterDisklessSwitchRejectsAnElectionThatWouldCompleteAReassignment() {
+        ReplicationControlTestContext ctx = disklessSwitchTestContext();
+        // The adding replica is the whole ISR, so the next partition change completes the reassignment
+        // and drops removing replica 0.
+        Uuid topicId = createSwitchingTestTopicWithStagedReassignment(ctx, 3);
+        PartitionRegistration before = ctx.replicationControl.getPartition(topicId, 0);
+
+        InvalidRequestException e = assertThrows(InvalidRequestException.class, () ->
+            ctx.replicationControl.alterDisklessSwitch(electRequest("foo", 0, 0)));
+        assertTrue(e.getMessage().contains("would complete a reassignment"), e.getMessage());
+        assertEquals(before, ctx.replicationControl.getPartition(topicId, 0));
+    }
+
+    // Partition 0 of the returned topic has a committed seal and the staged reassignment [0, 1, 2] -> [3, 1, 2]:
+    // replicas [3, 1, 2, 0], adding replica 3, removing replica 0. The leader is the only ISR member.
+    private static Uuid createSwitchingTestTopicWithStagedReassignment(ReplicationControlTestContext ctx, int leader) {
+        Uuid topicId = createSwitchingTestTopicWithLeaderOnlyIsr(ctx);
+        commitSeal(ctx, topicId, 100L, List.of());
+        ctx.registerBrokers(3);
+        ctx.unfenceBrokers(3);
+        ctx.replay(List.of(new ApiMessageAndVersion(new PartitionChangeRecord()
+            .setTopicId(topicId)
+            .setPartitionId(0)
+            .setReplicas(List.of(3, 1, 2, 0))
+            .setDirectories(Collections.nCopies(4, DirectoryId.UNASSIGNED))
+            .setIsr(List.of(leader))
+            .setLeader(leader)
+            .setRemovingReplicas(List.of(0))
+            .setAddingReplicas(List.of(3)), (short) 1)));
+        PartitionRegistration partition = ctx.replicationControl.getPartition(topicId, 0);
+        assertEquals(leader, partition.leader);
+        assertArrayEquals(new int[] {leader}, partition.isr);
+        assertFalse(partition.classicPrefixInRemoteStorage);
+        return topicId;
+    }
+
+    @ParameterizedTest
+    @ValueSource(longs = {-2L, 0L, 40L})
+    public void testAlterDisklessSwitchRejectsAnElectionWithASealOffset(long sealOffset) {
+        ReplicationControlTestContext ctx = disklessSwitchTestContext();
+        Uuid topicId = createSwitchingTestTopicWithLeaderOnlyIsr(ctx);
+        commitSeal(ctx, topicId, 100L, List.of());
+
+        assertThrows(InvalidRequestException.class, () ->
+            ctx.replicationControl.alterDisklessSwitch(electRequest("foo", 0, 2).setSealOffset(sealOffset)));
+        PartitionRegistration partition = ctx.replicationControl.getPartition(topicId, 0);
+        assertEquals(0, partition.leader);
+        assertEquals(100L, partition.classicToDisklessStartOffset);
+    }
+
+    @Test
+    public void testAlterDisklessSwitchRejectsANegativeLeaderId() {
+        ReplicationControlTestContext ctx = disklessSwitchTestContext();
+        createSwitchingTestTopicWithLeaderOnlyIsr(ctx);
+
+        assertThrows(InvalidRequestException.class, () ->
+            ctx.replicationControl.alterDisklessSwitch(electRequest("foo", 0, -2)));
+    }
+
+    // Partition 0 of the returned topic has replicas [0, 1, 2], leader 0, ISR [0], and a pending switch.
+    // While the switch is pending, an unfence doesn't add 1 and 2 back to the ISR.
+    private static Uuid createSwitchingTestTopicWithLeaderOnlyIsr(ReplicationControlTestContext ctx) {
+        Uuid topicId = createSwitchingTestTopic(ctx);
+        ctx.fenceBrokers(1, 2);
+        ctx.unfenceBrokers(1, 2);
+        PartitionRegistration partition = ctx.replicationControl.getPartition(topicId, 0);
+        assertEquals(0, partition.leader);
+        assertArrayEquals(new int[] {0}, partition.isr);
+        return topicId;
+    }
+
+    private static AlterDisklessSwitchRequestData electRequest(String topic, int partition, int leaderId) {
+        return new AlterDisklessSwitchRequestData()
+            .setTopicName(topic)
+            .setPartitionIndex(partition)
+            .setSealOffset(PartitionRegistration.NO_CLASSIC_TO_DISKLESS_START_OFFSET)
+            .setLeaderId(leaderId);
     }
 
     private static void commitSeal(ReplicationControlTestContext ctx, Uuid topicId, long seal,

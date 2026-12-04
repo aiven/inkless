@@ -42,9 +42,10 @@ import org.apache.kafka.common.message.ListOffsetsRequestData.{ListOffsetsPartit
 import org.apache.kafka.common.message.ListOffsetsResponseData.{ListOffsetsPartitionResponse, ListOffsetsTopicResponse}
 import org.apache.kafka.common.message.{DeleteRecordsResponseData, FetchResponseData}
 import org.apache.kafka.common.message.OffsetForLeaderEpochRequestData.{OffsetForLeaderPartition, OffsetForLeaderTopic}
+import org.apache.kafka.common.message.OffsetForLeaderEpochResponseData.EpochEndOffset
 import org.apache.kafka.common.metadata.{PartitionChangeRecord, PartitionRecord, RemoveTopicRecord, TopicRecord}
 import org.apache.kafka.common.metrics.Metrics
-import org.apache.kafka.common.protocol.Errors
+import org.apache.kafka.common.protocol.{ApiKeys, Errors}
 import org.apache.kafka.common.record.TimestampType
 import org.apache.kafka.common.record.internal._
 import org.apache.kafka.common.replica.ClientMetadata.DefaultClientMetadata
@@ -81,6 +82,7 @@ import org.mockito.{Answers, ArgumentCaptor, ArgumentMatchers, MockedConstructio
 
 import java.io.{ByteArrayInputStream, File, IOException}
 import java.net.InetAddress
+import java.nio.ByteBuffer
 import java.nio.charset.StandardCharsets
 import java.util
 import java.util.{Collections, Optional, OptionalInt, OptionalLong, Properties}
@@ -668,6 +670,179 @@ class ReplicaManagerInklessTest {
   }
 
   @Test
+  def testDeleteRecordsIsRejectedWhileTheSwitchIsPending(): Unit = {
+    val controlPlane = mock(classOf[ControlPlane])
+    val replicaManager = createReplicaManager(
+      List(disklessTopicPartition.topic()),
+      controlPlane = Some(controlPlane),
+      disklessManagedReplicasEnabled = true,
+    )
+    try {
+      val tp = disklessTopicPartition.topicPartition()
+      val partition = setupHybridLeaderPartition(replicaManager, disklessTopicPartition, localEndOffset = 101L)
+      when(replicaManager.inklessMetadataView().getClassicToDisklessStartOffset(tp))
+        .thenReturn(PartitionRegistration.CLASSIC_TO_DISKLESS_SWITCH_PENDING)
+      when(replicaManager.inklessMetadataView().isClassicPrefixOnlyOnLocalDisks(tp.topic, tp.partition)).thenReturn(true)
+
+      @volatile var responseData: Map[TopicPartition, DeleteRecordsResponseData.DeleteRecordsPartitionResult] = Map.empty
+      replicaManager.deleteRecords(
+        timeout = 0L,
+        offsetPerPartition = Map(tp -> 50L),
+        responseCallback = response => responseData = response,
+      )
+
+      assertEquals(Errors.INVALID_REQUEST.code, responseData(tp).errorCode)
+      assertEquals(DeleteRecordsResponse.INVALID_LOW_WATERMARK, responseData(tp).lowWatermark)
+      assertEquals(0L, partition.localLogOrException.logStartOffset)
+      verify(controlPlane, never()).deleteRecords(anyList())
+    } finally {
+      replicaManager.shutdown(checkpointHW = false)
+    }
+  }
+
+  // Below the seal, at the seal, past the seal, and HIGH_WATERMARK.
+  @ParameterizedTest
+  @ValueSource(longs = Array(50L, 101L, 150L, -1L))
+  def testDeleteRecordsIsRejectedInPhaseOne(offset: Long): Unit = {
+    val controlPlane = mock(classOf[ControlPlane])
+    val replicaManager = createReplicaManager(
+      List(disklessTopicPartition.topic()),
+      controlPlane = Some(controlPlane),
+      disklessManagedReplicasEnabled = true,
+    )
+    try {
+      val tp = disklessTopicPartition.topicPartition()
+      val partition = setupHybridLeaderPartition(replicaManager, disklessTopicPartition, localEndOffset = 101L)
+      when(replicaManager.inklessMetadataView().getClassicToDisklessStartOffset(tp)).thenReturn(101L)
+      when(replicaManager.inklessMetadataView().isClassicPrefixOnlyOnLocalDisks(tp.topic, tp.partition)).thenReturn(true)
+
+      @volatile var responseData: Map[TopicPartition, DeleteRecordsResponseData.DeleteRecordsPartitionResult] = Map.empty
+      replicaManager.deleteRecords(
+        timeout = 0L,
+        offsetPerPartition = Map(tp -> offset),
+        responseCallback = response => responseData = response,
+      )
+
+      assertEquals(Errors.INVALID_REQUEST.code, responseData(tp).errorCode)
+      assertEquals(DeleteRecordsResponse.INVALID_LOW_WATERMARK, responseData(tp).lowWatermark)
+      assertEquals(0L, partition.localLogOrException.logStartOffset)
+      verify(controlPlane, never()).deleteRecords(anyList())
+    } finally {
+      replicaManager.shutdown(checkpointHW = false)
+    }
+  }
+
+  // The record that starts the switch can arrive between the check at the start of deleteRecords and the
+  // classification of the partitions. The two reads then disagree.
+  @Test
+  def testDeleteRecordsIsRejectedWhenTheSwitchStartsAfterTheFirstCheck(): Unit = {
+    val controlPlane = mock(classOf[ControlPlane])
+    val replicaManager = createReplicaManager(
+      List(disklessTopicPartition.topic()),
+      controlPlane = Some(controlPlane),
+      disklessManagedReplicasEnabled = true,
+    )
+    try {
+      val tp = disklessTopicPartition.topicPartition()
+      val partition = setupHybridLeaderPartition(replicaManager, disklessTopicPartition, localEndOffset = 101L)
+      when(replicaManager.inklessMetadataView().isClassicPrefixOnlyOnLocalDisks(tp.topic, tp.partition)).thenReturn(false)
+      when(replicaManager.inklessMetadataView().getClassicToDisklessStartOffset(tp))
+        .thenReturn(PartitionRegistration.CLASSIC_TO_DISKLESS_SWITCH_PENDING)
+
+      @volatile var responseData: Map[TopicPartition, DeleteRecordsResponseData.DeleteRecordsPartitionResult] = Map.empty
+      replicaManager.deleteRecords(
+        timeout = 0L,
+        offsetPerPartition = Map(tp -> 50L),
+        responseCallback = response => responseData = response,
+      )
+
+      assertEquals(Errors.INVALID_REQUEST.code, responseData(tp).errorCode)
+      assertEquals(DeleteRecordsResponse.INVALID_LOW_WATERMARK, responseData(tp).lowWatermark)
+      assertEquals(0L, partition.localLogOrException.logStartOffset)
+      verify(controlPlane, never()).deleteRecords(anyList())
+    } finally {
+      replicaManager.shutdown(checkpointHW = false)
+    }
+  }
+
+  // A partition that the request classified as classic keeps the wait for the followers, even if its topic
+  // looks like a consolidating diskless topic by the time the local delete finishes.
+  @Test
+  def testDeleteRecordsOfAClassicPartitionWaitsForFollowersWhenTheSwitchStartsMeanwhile(): Unit = {
+    val replicaManager = createReplicaManager(
+      List(disklessTopicPartition.topic()),
+      disklessManagedReplicasEnabled = true,
+    )
+    try {
+      // Broker 2 is alive in this image, so the leader waits for its log start offset.
+      replicaManager.metadataCache.asInstanceOf[KRaftMetadataCache].setImage(imageFromTopics(TopicsImage.EMPTY))
+      val tp = classicTopicPartition.topicPartition()
+      val partition = setupHybridLeaderPartition(replicaManager, classicTopicPartition, localEndOffset = 50L)
+      val localId = replicaManager.config.brokerId
+      partition.makeLeader(
+        partitionRegistration(
+          localId,
+          leaderEpoch = 1,
+          isr = Array(localId, 2),
+          partitionEpoch = 1,
+          replicas = Array(localId, 2)),
+        isNew = false,
+        new LazyOffsetCheckpoints(replicaManager.highWatermarkCheckpoints.asJava),
+        None)
+      when(replicaManager.inklessMetadataView().isConsolidatingDisklessTopic(tp.topic)).thenReturn(true)
+
+      @volatile var responseData: Map[TopicPartition, DeleteRecordsResponseData.DeleteRecordsPartitionResult] = Map.empty
+      replicaManager.deleteRecords(
+        timeout = 0L,
+        offsetPerPartition = Map(tp -> 20L),
+        responseCallback = response => responseData = response,
+      )
+
+      // The follower never reports its log start offset, so the request times out. It doesn't succeed at once.
+      waitUntilTrue(() => responseData.nonEmpty, "The delete records response was not completed")
+      assertEquals(Errors.REQUEST_TIMED_OUT.code, responseData(tp).errorCode)
+      assertEquals(20L, partition.localLogOrException.logStartOffset)
+    } finally {
+      replicaManager.shutdown(checkpointHW = false)
+    }
+  }
+
+  @Test
+  def testDeleteRecordsRejectsOnlyThePartitionsBeingSwitched(): Unit = {
+    val controlPlane = mock(classOf[ControlPlane])
+    val replicaManager = createReplicaManager(
+      List(disklessTopicPartition.topic()),
+      controlPlane = Some(controlPlane),
+      disklessManagedReplicasEnabled = true,
+    )
+    try {
+      val tp = disklessTopicPartition.topicPartition()
+      val classicTp = classicTopicPartition.topicPartition()
+      val classicPartition = setupHybridLeaderPartition(replicaManager, classicTopicPartition, localEndOffset = 50L)
+      val switchingPartition = setupHybridLeaderPartition(replicaManager, disklessTopicPartition, localEndOffset = 101L)
+      when(replicaManager.inklessMetadataView().getClassicToDisklessStartOffset(tp)).thenReturn(101L)
+      when(replicaManager.inklessMetadataView().isClassicPrefixOnlyOnLocalDisks(tp.topic, tp.partition)).thenReturn(true)
+
+      @volatile var responseData: Map[TopicPartition, DeleteRecordsResponseData.DeleteRecordsPartitionResult] = Map.empty
+      replicaManager.deleteRecords(
+        timeout = 0L,
+        offsetPerPartition = Map(classicTp -> 20L, tp -> 50L),
+        responseCallback = response => responseData = response,
+      )
+
+      waitUntilTrue(() => responseData.size == 2, "The delete records response was not completed")
+      assertEquals(Errors.NONE.code, responseData(classicTp).errorCode)
+      assertEquals(20L, responseData(classicTp).lowWatermark)
+      assertEquals(20L, classicPartition.localLogOrException.logStartOffset)
+      assertEquals(Errors.INVALID_REQUEST.code, responseData(tp).errorCode)
+      assertEquals(0L, switchingPartition.localLogOrException.logStartOffset)
+      verify(controlPlane, never()).deleteRecords(anyList())
+    } finally {
+      replicaManager.shutdown(checkpointHW = false)
+    }
+  }
+
+  @Test
   def testDeleteRecordsHybridPastStartOffsetDeletesLocalThenDiskless(): Unit = {
     val controlPlane = mock(classOf[ControlPlane])
     when(controlPlane.deleteRecords(anyList())).thenReturn(util.List.of(CpDeleteRecordsResponse.success(150L)))
@@ -838,6 +1013,82 @@ class ReplicaManagerInklessTest {
       verify(controlPlane, timeout(5000)).advanceCrossTierLogStartOffset(anyList())
       // No WAL data below the classic prefix, so the diskless leg must not run.
       verify(controlPlane, never()).deleteRecords(anyList())
+    } finally {
+      replicaManager.shutdown(checkpointHW = false)
+    }
+  }
+
+  @Test
+  def testDeleteRecordsSwitchedConsolidatingPastSealAdvancesLeaderLocalLogStart(): Unit = {
+    val controlPlane = mock(classOf[ControlPlane])
+    when(controlPlane.deleteRecords(anyList())).thenReturn(util.List.of(CpDeleteRecordsResponse.success(150L)))
+    when(controlPlane.advanceCrossTierLogStartOffset(anyList()))
+      .thenReturn(util.List.of(AdvanceCrossTierLogStartOffsetResponse.success(150L)))
+    val replicaManager = createReplicaManager(
+      List(disklessTopicPartition.topic()),
+      controlPlane = Some(controlPlane),
+      topicIdMapping = Map(disklessTopicPartition.topic() -> disklessTopicPartition.topicId()),
+      disklessManagedReplicasEnabled = true,
+      disklessRemoteStorageConsolidationEnabled = true,
+      consolidatingDisklessTopics = Set(disklessTopicPartition.topic()),
+    )
+    try {
+      val partition = setupHybridLeaderPartition(replicaManager, disklessTopicPartition, localEndOffset = 200L)
+      when(replicaManager.inklessMetadataView().getClassicToDisklessStartOffset(disklessTopicPartition.topicPartition()))
+        .thenReturn(100L)
+
+      @volatile var responseData: Map[TopicPartition, DeleteRecordsResponseData.DeleteRecordsPartitionResult] = Map.empty
+      replicaManager.deleteRecords(
+        timeout = 0L,
+        offsetPerPartition = Map(disklessTopicPartition.topicPartition() -> 150L),
+        responseCallback = response => responseData = response,
+      )
+
+      waitUntilTrue(() => responseData.nonEmpty, "Switched consolidating delete records response was not completed")
+      assertEquals(Errors.NONE.code, responseData(disklessTopicPartition.topicPartition()).errorCode)
+      assertEquals(150L, responseData(disklessTopicPartition.topicPartition()).lowWatermark)
+      val log = partition.localLogOrException
+      assertEquals(150L, log.logStartOffset)
+      assertThrows(classOf[OffsetOutOfRangeException],
+        () => log.read(100L, Int.MaxValue, FetchIsolation.HIGH_WATERMARK, true))
+      verify(controlPlane, timeout(5000)).deleteRecords(anyList())
+      verify(controlPlane, timeout(5000)).advanceCrossTierLogStartOffset(anyList())
+    } finally {
+      replicaManager.shutdown(checkpointHW = false)
+    }
+  }
+
+  @Test
+  def testDeleteRecordsSwitchedConsolidatingPastLocalHighWatermarkCutsAtHighWatermark(): Unit = {
+    val controlPlane = mock(classOf[ControlPlane])
+    when(controlPlane.deleteRecords(anyList())).thenReturn(util.List.of(CpDeleteRecordsResponse.success(150L)))
+    when(controlPlane.advanceCrossTierLogStartOffset(anyList()))
+      .thenReturn(util.List.of(AdvanceCrossTierLogStartOffsetResponse.success(150L)))
+    val replicaManager = createReplicaManager(
+      List(disklessTopicPartition.topic()),
+      controlPlane = Some(controlPlane),
+      topicIdMapping = Map(disklessTopicPartition.topic() -> disklessTopicPartition.topicId()),
+      disklessManagedReplicasEnabled = true,
+      disklessRemoteStorageConsolidationEnabled = true,
+      consolidatingDisklessTopics = Set(disklessTopicPartition.topic()),
+    )
+    try {
+      val partition = setupHybridLeaderPartition(replicaManager, disklessTopicPartition, localEndOffset = 120L)
+      when(replicaManager.inklessMetadataView().getClassicToDisklessStartOffset(disklessTopicPartition.topicPartition()))
+        .thenReturn(100L)
+
+      @volatile var responseData: Map[TopicPartition, DeleteRecordsResponseData.DeleteRecordsPartitionResult] = Map.empty
+      replicaManager.deleteRecords(
+        timeout = 0L,
+        offsetPerPartition = Map(disklessTopicPartition.topicPartition() -> 150L),
+        responseCallback = response => responseData = response,
+      )
+
+      waitUntilTrue(() => responseData.nonEmpty, "Lagging switched consolidating delete records response was not completed")
+      assertEquals(Errors.NONE.code, responseData(disklessTopicPartition.topicPartition()).errorCode)
+      assertEquals(150L, responseData(disklessTopicPartition.topicPartition()).lowWatermark)
+      assertEquals(120L, partition.localLogOrException.logStartOffset)
+      verify(controlPlane, timeout(5000)).deleteRecords(anyList())
     } finally {
       replicaManager.shutdown(checkpointHW = false)
     }
@@ -3470,6 +3721,21 @@ class ReplicaManagerInklessTest {
 
   // --- buildConsolidationSupplementFetchInfos unit tests ---
 
+  private def singleRecordAt(offset: Long): MemoryRecords =
+    MemoryRecords.withRecords(
+      2.toByte, offset, Compression.NONE, TimestampType.CREATE_TIME, 123L, 0.toShort, 0, 0, false, new SimpleRecord(0, "local".getBytes())
+    )
+
+  private def logReadResult(
+      records: MemoryRecords,
+      fetchOffset: Long = 50L,
+      preferredReadReplica: OptionalInt = OptionalInt.empty()
+  ): LogReadResult =
+    new LogReadResult(
+      new FetchDataInfo(new LogOffsetMetadata(fetchOffset, 0L, 0), records),
+      Optional.empty(), 0L, 0L, 0L, 0L, 0L, OptionalLong.empty(), preferredReadReplica, Errors.NONE
+    )
+
   /**
    * Supplement requests must follow fetchInfos, not the iteration order of the `supplements` HashMap, because
    * fetchDisklessMessages requires the rotated order (see its javadoc).
@@ -3480,15 +3746,13 @@ class ReplicaManagerInklessTest {
   def testBuildConsolidationSupplementFetchInfosFollowsFetchInfoOrder(): Unit = {
     val topicId = Uuid.randomUuid()
     val partitions = (0 until 8).map(p => new TopicIdPartition(topicId, p, "diskless"))
-    val logEndOffset = 100L
+    // Each local read ends at offset 51, which is the log end offset, so every partition takes a supplement.
+    val logEndOffset = 51L
     val supplements = mutable.HashMap(partitions.map(_ -> logEndOffset): _*)
     val fetchInfos = partitions.map(tp => tp -> new PartitionData(tp.topicId(), 50L, 0L, 1024, Optional.empty()))
     val logReadResultMap = new util.HashMap[TopicIdPartition, LogReadResult]()
     partitions.foreach { tp =>
-      logReadResultMap.put(tp, new LogReadResult(
-        new FetchDataInfo(new LogOffsetMetadata(50L, 0L, 0), MemoryRecords.EMPTY),
-        Optional.empty(), 0L, 0L, 0L, 0L, 0L, OptionalLong.empty(), Errors.NONE
-      ))
+      logReadResultMap.put(tp, logReadResult(singleRecordAt(50L)))
     }
 
     val replicaManager = createReplicaManager(List("diskless"))
@@ -3501,26 +3765,99 @@ class ReplicaManagerInklessTest {
     }
   }
 
+  // An empty local read with no error (for example when an earlier partition used up the request
+  // byte budget) gives the supplement nothing to continue. A supplement at the log end offset would
+  // make the consumer skip [fetchOffset, logEndOffset).
   @Test
-  def testBuildConsolidationSupplementFetchInfosReturnsRequestStartingAtLogEndOffset(): Unit = {
+  def testBuildConsolidationSupplementFetchInfosSkipsEmptyLocalReadBelowLogEndOffset(): Unit = {
+    val tp = disklessTopicPartition
+    val supplements = mutable.HashMap(tp -> 100L)
+    val fetchInfos = Seq(tp -> new PartitionData(tp.topicId(), 50L, 0L, 1024, Optional.empty()))
+    val logReadResultMap = new util.HashMap[TopicIdPartition, LogReadResult]()
+    logReadResultMap.put(tp, logReadResult(MemoryRecords.EMPTY, fetchOffset = 50L))
+
+    val replicaManager = createReplicaManager(List(tp.topic()))
+    try {
+      val result = replicaManager.buildConsolidationSupplementFetchInfos(supplements, fetchInfos, logReadResultMap)
+      assertTrue(result.isEmpty, s"Expected no supplement for an empty local read below the log end offset, got $result")
+    } finally {
+      replicaManager.shutdown(checkpointHW = false)
+    }
+  }
+
+  @Test
+  def testBuildConsolidationSupplementFetchInfosSkipsPartitionWithoutLocalReadResultBelowLogEndOffset(): Unit = {
+    val tp = disklessTopicPartition
+    val supplements = mutable.HashMap(tp -> 100L)
+    val fetchInfos = Seq(tp -> new PartitionData(tp.topicId(), 50L, 0L, 1024, Optional.empty()))
+
+    val replicaManager = createReplicaManager(List(tp.topic()))
+    try {
+      val result = replicaManager.buildConsolidationSupplementFetchInfos(supplements, fetchInfos, new util.HashMap[TopicIdPartition, LogReadResult]())
+      assertTrue(result.isEmpty, s"Expected no supplement without a local read result, got $result")
+    } finally {
+      replicaManager.shutdown(checkpointHW = false)
+    }
+  }
+
+  // Routing admits only fetches below the log end offset, but the builder doesn't rely on that: an
+  // empty read gets no supplement even when it starts at the log end offset.
+  @Test
+  def testBuildConsolidationSupplementFetchInfosSkipsEmptyLocalReadAtLogEndOffset(): Unit = {
     val tp = disklessTopicPartition
     val logEndOffset = 100L
     val supplements = mutable.HashMap(tp -> logEndOffset)
+    val fetchInfos = Seq(tp -> new PartitionData(tp.topicId(), logEndOffset, 0L, 1024, Optional.empty()))
+    val logReadResultMap = new util.HashMap[TopicIdPartition, LogReadResult]()
+    logReadResultMap.put(tp, logReadResult(MemoryRecords.EMPTY, fetchOffset = logEndOffset))
+
+    val replicaManager = createReplicaManager(List(tp.topic()))
+    try {
+      val result = replicaManager.buildConsolidationSupplementFetchInfos(supplements, fetchInfos, logReadResultMap)
+      assertTrue(result.isEmpty, s"Expected no supplement for an empty local read at the log end offset, got $result")
+    } finally {
+      replicaManager.shutdown(checkpointHW = false)
+    }
+  }
+
+  // DelayedFetch re-reads on completion, and the re-read can return a preferred read replica.
+  // The consumer then switches replicas, so a diskless supplement must not be appended.
+  @Test
+  def testBuildConsolidationSupplementFetchInfosSkipsPartitionWithPreferredReadReplica(): Unit = {
+    val tp = disklessTopicPartition
+    val supplements = mutable.HashMap(tp -> 51L)
     val fetchInfos = Seq(tp -> new PartitionData(tp.topicId(), 50L, 0L, 1024, Optional.empty()))
     val logReadResultMap = new util.HashMap[TopicIdPartition, LogReadResult]()
+    logReadResultMap.put(tp, logReadResult(singleRecordAt(50L), preferredReadReplica = OptionalInt.of(2)))
+
+    val replicaManager = createReplicaManager(List(tp.topic()))
+    try {
+      val result = replicaManager.buildConsolidationSupplementFetchInfos(supplements, fetchInfos, logReadResultMap)
+      assertTrue(result.isEmpty, s"Expected no supplement for a preferred read replica, got $result")
+    } finally {
+      replicaManager.shutdown(checkpointHW = false)
+    }
+  }
+
+  // The re-read in DelayedFetch can come back as a remote storage redirect when local retention
+  // moved the log start offset past fetchOffset. The remote read serves that range instead.
+  @Test
+  def testBuildConsolidationSupplementFetchInfosSkipsPartitionWithRemoteStorageFetch(): Unit = {
+    val tp = disklessTopicPartition
+    val supplements = mutable.HashMap(tp -> 100L)
+    val partitionData = new PartitionData(tp.topicId(), 50L, 0L, 1024, Optional.empty())
+    val fetchInfos = Seq(tp -> partitionData)
+    val remoteFetch = new RemoteStorageFetchInfo(1024, false, tp, partitionData, FetchIsolation.HIGH_WATERMARK)
+    val logReadResultMap = new util.HashMap[TopicIdPartition, LogReadResult]()
     logReadResultMap.put(tp, new LogReadResult(
-      new FetchDataInfo(new LogOffsetMetadata(50L, 0L, 0), MemoryRecords.EMPTY),
+      new FetchDataInfo(new LogOffsetMetadata(50L, 0L, 0), MemoryRecords.EMPTY, false, Optional.empty(), Optional.of(remoteFetch)),
       Optional.empty(), 0L, 0L, 0L, 0L, 0L, OptionalLong.empty(), Errors.NONE
     ))
 
     val replicaManager = createReplicaManager(List(tp.topic()))
     try {
       val result = replicaManager.buildConsolidationSupplementFetchInfos(supplements, fetchInfos, logReadResultMap)
-      assertEquals(1, result.size)
-      val (resultTp, partitionData) = result.head
-      assertEquals(tp, resultTp)
-      assertEquals(logEndOffset, partitionData.fetchOffset)
-      assertEquals(1024, partitionData.maxBytes) // no local bytes read, so full budget remains
+      assertTrue(result.isEmpty, s"Expected no supplement for a remote storage redirect, got $result")
     } finally {
       replicaManager.shutdown(checkpointHW = false)
     }
@@ -3554,6 +3891,106 @@ class ReplicaManagerInklessTest {
   }
 
   @Test
+  def testBuildConsolidationSupplementFetchInfosSkipsWhenLocalReadEndsMidBatch(): Unit = {
+    val tp = disklessTopicPartition
+    // The local log grew past the log end offset captured at routing (20), so the last complete
+    // batch ends at 20 and passes the exhaustion guard. The byte budget cut the read inside the
+    // next batch, so the records end with a partial batch.
+    val supplements = mutable.HashMap(tp -> 20L)
+    def batch(baseOffset: Long) = MemoryRecords.withRecords(
+      2.toByte, baseOffset, Compression.NONE, TimestampType.CREATE_TIME, 123L, 0.toShort, 0, 0, false,
+      (0 until 10).map(i => new SimpleRecord(i, ("v" + i).getBytes())): _*)
+    val full = ByteBuffer.allocate(batch(0).sizeInBytes * 3)
+    Seq(0L, 10L, 20L).foreach(o => full.put(batch(o).buffer()))
+    full.flip()
+    val truncated = full.slice()
+    truncated.limit(truncated.limit() - 5)
+    val localRecords = MemoryRecords.readableRecords(truncated)
+    val fetchInfos = Seq(tp -> new PartitionData(tp.topicId(), 0L, 0L, 1024 * 1024, Optional.empty()))
+    val logReadResultMap = new util.HashMap[TopicIdPartition, LogReadResult]()
+    logReadResultMap.put(tp, new LogReadResult(
+      new FetchDataInfo(new LogOffsetMetadata(0L, 0L, 0), localRecords),
+      Optional.empty(), 0L, 0L, 0L, 0L, 0L, OptionalLong.empty(), Errors.NONE
+    ))
+
+    val replicaManager = createReplicaManager(List(tp.topic()))
+    try {
+      val result = replicaManager.buildConsolidationSupplementFetchInfos(supplements, fetchInfos, logReadResultMap)
+      assertTrue(result.isEmpty, s"Expected no supplement after a partial tail batch, got $result")
+    } finally {
+      replicaManager.shutdown(checkpointHW = false)
+    }
+  }
+
+  @Test
+  def testBuildConsolidationSupplementFetchInfosSkipsWhenFileRecordsEndsMidBatch(): Unit = {
+    val tp = disklessTopicPartition
+    val supplements = mutable.HashMap(tp -> 20L)
+    def batch(baseOffset: Long) = MemoryRecords.withRecords(
+      2.toByte, baseOffset, Compression.NONE, TimestampType.CREATE_TIME, 123L, 0.toShort, 0, 0, false,
+      (0 until 10).map(i => new SimpleRecord(i, ("v" + i).getBytes())): _*)
+    val full = ByteBuffer.allocate(batch(0).sizeInBytes * 3)
+    Seq(0L, 10L, 20L).foreach(o => full.put(batch(o).buffer()))
+    full.flip()
+    val fullRecords = MemoryRecords.readableRecords(full)
+    val twoBatchBytes = batch(0).sizeInBytes * 2
+    val fetchInfos = Seq(tp -> new PartitionData(tp.topicId(), 0L, 0L, 1024 * 1024, Optional.empty()))
+
+    val replicaManager = createReplicaManager(List(tp.topic()))
+    var fileRecords: FileRecords = null
+    try {
+      fileRecords = memoryRecordsToFileRecords(fullRecords)
+      // Check both a cut inside the batch body and a cut inside the batch header (fewer than 17 bytes).
+      for (sliceSize <- Seq(fileRecords.sizeInBytes - 5, twoBatchBytes + 8)) {
+        val slice = fileRecords.slice(0, sliceSize)
+        val logReadResultMap = new util.HashMap[TopicIdPartition, LogReadResult]()
+        logReadResultMap.put(tp, new LogReadResult(
+          new FetchDataInfo(new LogOffsetMetadata(0L, 0L, 0), slice),
+          Optional.empty(), 0L, 0L, 0L, 0L, 0L, OptionalLong.empty(), Errors.NONE
+        ))
+        val result = replicaManager.buildConsolidationSupplementFetchInfos(supplements, fetchInfos, logReadResultMap)
+        assertTrue(result.isEmpty, s"Expected no supplement for FileRecords slice of $sliceSize bytes, got $result")
+      }
+    } finally {
+      replicaManager.shutdown(checkpointHW = false)
+      if (fileRecords != null) fileRecords.close()
+    }
+  }
+
+  @Test
+  def testBuildConsolidationSupplementFetchInfosSkipsScanWhenIneligibleAndScansOnceWhenEligible(): Unit = {
+    val tp = disklessTopicPartition
+    val supplements = mutable.HashMap(tp -> 51L)
+    val replicaManager = createReplicaManager(List(tp.topic()))
+    try {
+      // Budget exhausted: remainingBytes == 0 must skip scanning batches.
+      val budgetExhaustedRecords = spy(singleRecordAt(50L))
+      val exhaustedInfos = Seq(tp -> new PartitionData(tp.topicId(), 50L, 0L, budgetExhaustedRecords.sizeInBytes, Optional.empty()))
+      val exhaustedMap = new util.HashMap[TopicIdPartition, LogReadResult]()
+      exhaustedMap.put(tp, logReadResult(budgetExhaustedRecords))
+      assertTrue(replicaManager.buildConsolidationSupplementFetchInfos(supplements, exhaustedInfos, exhaustedMap).isEmpty)
+      verify(budgetExhaustedRecords, never()).batches()
+
+      // Unusable local read: preferred read replica must skip scanning batches.
+      val redirectedRecords = spy(singleRecordAt(50L))
+      val eligibleInfos = Seq(tp -> new PartitionData(tp.topicId(), 50L, 0L, 1024, Optional.empty()))
+      val redirectedMap = new util.HashMap[TopicIdPartition, LogReadResult]()
+      redirectedMap.put(tp, logReadResult(redirectedRecords, preferredReadReplica = OptionalInt.of(2)))
+      assertTrue(replicaManager.buildConsolidationSupplementFetchInfos(supplements, eligibleInfos, redirectedMap).isEmpty)
+      verify(redirectedRecords, never()).batches()
+
+      // Eligible read: must walk batches once.
+      val eligibleRecords = spy(singleRecordAt(50L))
+      val eligibleMap = new util.HashMap[TopicIdPartition, LogReadResult]()
+      eligibleMap.put(tp, logReadResult(eligibleRecords))
+      assertEquals(1, replicaManager.buildConsolidationSupplementFetchInfos(supplements, eligibleInfos, eligibleMap).size)
+      verify(eligibleRecords, times(1)).batches()
+    } finally {
+      replicaManager.shutdown(checkpointHW = false)
+    }
+  }
+
+  @Test
   def testBuildConsolidationSupplementFetchInfosDropsPartitionWhenBudgetExhausted(): Unit = {
     val tp = disklessTopicPartition
     val supplements = mutable.HashMap(tp -> 100L)
@@ -3581,9 +4018,10 @@ class ReplicaManagerInklessTest {
   def testBuildConsolidationSupplementFetchInfosIgnoresPartitionsNotInFetchInfos(): Unit = {
     val tp = disklessTopicPartition
     val otherTp = new TopicIdPartition(Uuid.randomUuid(), 0, "other")
-    val supplements = mutable.HashMap(tp -> 100L, otherTp -> 200L)
+    val supplements = mutable.HashMap(tp -> 51L, otherTp -> 200L)
     val fetchInfos = Seq(tp -> new PartitionData(tp.topicId(), 50L, 0L, 1024, Optional.empty()))
     val logReadResultMap = new util.HashMap[TopicIdPartition, LogReadResult]()
+    logReadResultMap.put(tp, logReadResult(singleRecordAt(50L)))
 
     val replicaManager = createReplicaManager(List(tp.topic()))
     try {
@@ -5186,6 +5624,86 @@ class ReplicaManagerInklessTest {
     }
   }
 
+  // The metadata routing sends clients to any alive ISR member while the switch is pending.
+  @Test
+  def testLastOffsetForLeaderEpochSwitchPendingAnswersOnInSyncFollower(): Unit = {
+    val partitionResult = pendingSwitchFollowerOffsetForLeaderEpoch(inIsr = true, requestedEpoch = 0)
+
+    assertEquals(Errors.NONE.code, partitionResult.errorCode())
+    assertEquals(101L, partitionResult.endOffset())
+    assertEquals(0, partitionResult.leaderEpoch())
+  }
+
+  @Test
+  def testLastOffsetForLeaderEpochSwitchPendingRejectsFollowerOutsideIsr(): Unit = {
+    val partitionResult = pendingSwitchFollowerOffsetForLeaderEpoch(inIsr = false, requestedEpoch = 0)
+
+    assertEquals(Errors.NOT_LEADER_OR_FOLLOWER.code, partitionResult.errorCode())
+  }
+
+  // A consumer reads an undefined end offset as a truncation and resets its position.
+  @Test
+  def testLastOffsetForLeaderEpochSwitchPendingRejectsEpochAboveTheLogOfInSyncFollower(): Unit = {
+    val partitionResult = pendingSwitchFollowerOffsetForLeaderEpoch(inIsr = true, requestedEpoch = 1)
+
+    assertEquals(Errors.NOT_LEADER_OR_FOLLOWER.code, partitionResult.errorCode())
+  }
+
+  /**
+   * Returns the answer of a follower of a pending partition. Its log holds offsets 0 to 100 in leader
+   * epoch 0, and it follows a leader in epoch 1 without a record of that epoch.
+   */
+  private def pendingSwitchFollowerOffsetForLeaderEpoch(inIsr: Boolean, requestedEpoch: Int): EpochEndOffset = {
+    val jobMock = Mockito.mock(classOf[FetchOffsetHandler.Job])
+    val fetchOffsetHandlerCtorInit: MockedConstruction.MockInitializer[FetchOffsetHandler] = {
+      case (handlerMock, _) =>
+        when(handlerMock.createJob()).thenReturn(jobMock)
+    }
+    val fetchOffsetHandlerCtor = mockConstruction(classOf[FetchOffsetHandler], fetchOffsetHandlerCtorInit)
+
+    val replicaManager = try {
+      createReplicaManager(List(disklessTopicPartition.topic()), disklessManagedReplicasEnabled = true)
+    } finally {
+      fetchOffsetHandlerCtor.close()
+    }
+    try {
+      val partition = setupHybridLeaderPartition(replicaManager, disklessTopicPartition, localEndOffset = 101L)
+      val localBrokerId = replicaManager.config.brokerId
+      val remoteLeaderId = localBrokerId + 1
+      partition.makeFollower(
+        partitionRegistration(
+          remoteLeaderId,
+          leaderEpoch = 1,
+          isr = if (inIsr) Array(remoteLeaderId, localBrokerId) else Array(remoteLeaderId),
+          partitionEpoch = 1,
+          replicas = Array(localBrokerId, remoteLeaderId)),
+        isNew = false,
+        new LazyOffsetCheckpoints(replicaManager.highWatermarkCheckpoints.asJava),
+        Some(disklessTopicPartition.topicId()))
+      assertFalse(partition.isLeader)
+      assertEquals(util.List.of(new EpochEntry(0, 0L)), partition.localLogOrException.leaderEpochCache.epochEntries)
+      val metadataView = replicaManager.inklessMetadataView()
+      when(metadataView.getClassicToDisklessStartOffset(disklessTopicPartition.topicPartition()))
+        .thenReturn(PartitionRegistration.CLASSIC_TO_DISKLESS_SWITCH_PENDING)
+      when(metadataView.isReplicaInIsr(disklessTopicPartition.topicPartition(), localBrokerId)).thenReturn(inIsr)
+
+      val result = replicaManager.lastOffsetForLeaderEpoch(Seq(
+        new OffsetForLeaderTopic()
+          .setTopic(disklessTopicPartition.topic())
+          .setPartitions(util.List.of(
+            new OffsetForLeaderPartition()
+              .setPartition(disklessTopicPartition.partition())
+              .setLeaderEpoch(requestedEpoch)
+          ))
+      ))
+
+      verify(jobMock, never()).add(any(), any())
+      result.head.partitions().get(0)
+    } finally {
+      replicaManager.shutdown(checkpointHW = false)
+    }
+  }
+
   @Test
   def testLastOffsetForLeaderEpochHybridAtSwitchBoundaryUsesLocalLog(): Unit = {
     val jobMock = Mockito.mock(classOf[FetchOffsetHandler.Job])
@@ -5287,6 +5805,72 @@ class ReplicaManagerInklessTest {
   }
 
   @Test
+  def testLastOffsetForLeaderEpochHybridAnswersSealForLostClassicEpochOnFollower(): Unit = {
+    val disklessResult = new OffsetResultHolder.FileRecordsOrError(
+      Optional.empty(),
+      Optional.of(new FileRecords.TimestampAndOffset(RecordBatch.NO_TIMESTAMP, 200L, Optional.of[Integer](0))))
+    val jobMock = Mockito.mock(classOf[FetchOffsetHandler.Job])
+    when(jobMock.mustHandle(any())).thenReturn(true)
+    when(jobMock.add(any(), any())).thenReturn(CompletableFuture.completedFuture(disklessResult))
+    doNothing().when(jobMock).start()
+
+    val fetchOffsetHandlerCtorInit: MockedConstruction.MockInitializer[FetchOffsetHandler] = {
+      case (handlerMock, _) =>
+        when(handlerMock.createJob()).thenReturn(jobMock)
+    }
+    val fetchOffsetHandlerCtor = mockConstruction(classOf[FetchOffsetHandler], fetchOffsetHandlerCtorInit)
+
+    val replicaManager = try {
+      createReplicaManager(List(disklessTopicPartition.topic()), disklessManagedReplicasEnabled = true)
+    } finally {
+      fetchOffsetHandlerCtor.close()
+    }
+    try {
+      val partition = setupHybridLeaderPartition(replicaManager, disklessTopicPartition, localEndOffset = 101L)
+      val remoteLeaderId = replicaManager.config.brokerId + 1
+      partition.makeFollower(
+        partitionRegistration(
+          remoteLeaderId,
+          leaderEpoch = 1,
+          isr = Array(remoteLeaderId, replicaManager.config.brokerId),
+          partitionEpoch = 1,
+          replicas = Array(replicaManager.config.brokerId, remoteLeaderId)),
+        isNew = false,
+        new LazyOffsetCheckpoints(replicaManager.highWatermarkCheckpoints.asJava),
+        Some(disklessTopicPartition.topicId()))
+      assertFalse(partition.isLeader)
+      when(replicaManager.inklessMetadataView().getClassicToDisklessStartOffset(disklessTopicPartition.topicPartition()))
+        .thenReturn(101L)
+      when(replicaManager.inklessMetadataView().getDisklessLeaderEpoch(disklessTopicPartition.topicPartition())).thenReturn(4)
+      when(replicaManager.inklessMetadataView().getInitialDisklessLeaderEpoch(disklessTopicPartition.topicPartition())).thenReturn(4)
+      // The partition lost every record of epoch 1 before it sealed. A follower caches the epochs
+      // of the batches it appends, so its cache has no epoch above 1 and no end offset for it.
+      assertEquals(util.List.of(new EpochEntry(0, 0L)), partition.localLogOrException.leaderEpochCache.epochEntries)
+
+      val requestedEpochInfo = Seq(
+        new OffsetForLeaderTopic()
+          .setTopic(disklessTopicPartition.topic())
+          .setPartitions(util.List.of(
+            new OffsetForLeaderPartition()
+              .setPartition(disklessTopicPartition.partition())
+              .setLeaderEpoch(1)
+          ))
+      )
+
+      val result = replicaManager.lastOffsetForLeaderEpoch(requestedEpochInfo)
+
+      val partitionResult = result.head.partitions().get(0)
+      assertEquals(Errors.NONE.code, partitionResult.errorCode())
+      assertEquals(101L, partitionResult.endOffset())
+      assertEquals(1, partitionResult.leaderEpoch())
+      verify(jobMock, never()).add(any(), any())
+      verify(jobMock, never()).start()
+    } finally {
+      replicaManager.shutdown(checkpointHW = false)
+    }
+  }
+
+  @Test
   def testLastOffsetForLeaderEpochHybridAtSwitchBoundaryRejectsLaggingFollowerLocalLog(): Unit = {
     val jobMock = Mockito.mock(classOf[FetchOffsetHandler.Job])
     when(jobMock.mustHandle(any())).thenReturn(true)
@@ -5342,6 +5926,105 @@ class ReplicaManagerInklessTest {
   }
 
   @Test
+  def testLastOffsetForLeaderEpochHybridRejectsClassicEpochOnPhaseTwoLeaderWithEmptyLog(): Unit = {
+    // A replica that a reassignment adds in phase 2 leads with an empty log.
+    assertPhaseTwoLeaderBelowSealRejectsClassicEpochs(localEndOffset = 0L)
+  }
+
+  @Test
+  def testLastOffsetForLeaderEpochHybridRejectsClassicEpochOnPhaseTwoLeaderWithLogBelowSeal(): Unit = {
+    // A replica that lagged in phase 1 leads in phase 2 with a log that ends in the last classic epoch.
+    assertPhaseTwoLeaderBelowSealRejectsClassicEpochs(localEndOffset = 50L)
+  }
+
+  private def assertPhaseTwoLeaderBelowSealRejectsClassicEpochs(localEndOffset: Long): Unit = {
+    val seal = 101L
+    val disklessEndOffset = 200L
+    val disklessResult = new OffsetResultHolder.FileRecordsOrError(
+      Optional.empty(),
+      Optional.of(new FileRecords.TimestampAndOffset(RecordBatch.NO_TIMESTAMP, disklessEndOffset, Optional.of[Integer](0))))
+    val jobMock = Mockito.mock(classOf[FetchOffsetHandler.Job])
+    when(jobMock.mustHandle(any())).thenReturn(true)
+    when(jobMock.add(any(), any())).thenReturn(CompletableFuture.completedFuture(disklessResult))
+    doNothing().when(jobMock).start()
+
+    val fetchOffsetHandlerCtorInit: MockedConstruction.MockInitializer[FetchOffsetHandler] = {
+      case (handlerMock, _) =>
+        when(handlerMock.createJob()).thenReturn(jobMock)
+    }
+    val fetchOffsetHandlerCtor = mockConstruction(classOf[FetchOffsetHandler], fetchOffsetHandlerCtorInit)
+
+    val replicaManager = try {
+      createReplicaManager(List(disklessTopicPartition.topic()), disklessManagedReplicasEnabled = true)
+    } finally {
+      fetchOffsetHandlerCtor.close()
+    }
+    try {
+      val partition = setupHybridLeaderPartition(replicaManager, disklessTopicPartition, localEndOffset)
+      val phaseTwoLeaderEpoch = 6
+      partition.makeLeader(
+        partitionRegistration(
+          replicaManager.config.brokerId,
+          leaderEpoch = phaseTwoLeaderEpoch,
+          isr = Array(replicaManager.config.brokerId),
+          partitionEpoch = 1,
+          replicas = Array(replicaManager.config.brokerId)),
+        isNew = false,
+        new LazyOffsetCheckpoints(replicaManager.highWatermarkCheckpoints.asJava),
+        None)
+      val tp = disklessTopicPartition.topicPartition()
+      when(replicaManager.inklessMetadataView().getClassicToDisklessStartOffset(tp)).thenReturn(seal)
+      when(replicaManager.inklessMetadataView().getDisklessLeaderEpoch(tp)).thenReturn(5)
+      when(replicaManager.inklessMetadataView().getInitialDisklessLeaderEpoch(tp)).thenReturn(4)
+      val log = partition.localLogOrException
+      // makeLeader maps the current leader epoch to the log end offset, which is below the seal.
+      assertEquals(new EpochEntry(phaseTwoLeaderEpoch, localEndOffset), log.leaderEpochCache.epochEntries.asScala.last)
+
+      def lookup(leaderEpoch: Int): EpochEndOffset =
+        replicaManager.lastOffsetForLeaderEpoch(Seq(
+          new OffsetForLeaderTopic()
+            .setTopic(disklessTopicPartition.topic())
+            .setPartitions(util.List.of(
+              new OffsetForLeaderPartition()
+                .setPartition(disklessTopicPartition.partition())
+                .setLeaderEpoch(leaderEpoch)
+            ))
+        )).head.partitions().get(0)
+
+      def assertClassicEpochsRejected(): Unit =
+        for (classicEpoch <- Seq(0, 2, 3)) {
+          val result = lookup(classicEpoch)
+          assertEquals(Errors.NOT_LEADER_OR_FOLLOWER.code, result.errorCode(), s"classic epoch $classicEpoch")
+          assertEquals(OffsetsForLeaderEpochResponse.UNDEFINED_EPOCH_OFFSET, result.endOffset(), s"classic epoch $classicEpoch")
+        }
+
+      assertClassicEpochsRejected()
+      // The first truncation of the consolidation fetcher drops the epoch that makeLeader assigned at the
+      // log end offset. The epoch of the last local record then ends at the log end offset.
+      partition.truncateTo(localEndOffset, isFuture = false)
+      assertClassicEpochsRejected()
+      verify(jobMock, never()).add(any(), any())
+
+      // A diskless epoch doesn't depend on the local classic log.
+      val disklessEpochResult = lookup(4)
+      assertEquals(Errors.NONE.code, disklessEpochResult.errorCode())
+      assertEquals(disklessEndOffset, disklessEpochResult.endOffset())
+
+      // Consolidation rebuilds the log from remote storage: it starts at the seal with the classic epochs.
+      log.truncateFullyAndStartAt(seal, Optional.empty())
+      log.leaderEpochCache.assign(util.List.of(new EpochEntry(0, 0L), new EpochEntry(2, 60L)))
+      val epochZeroResult = lookup(0)
+      assertEquals(Errors.NONE.code, epochZeroResult.errorCode())
+      assertEquals(60L, epochZeroResult.endOffset())
+      val lastClassicEpochResult = lookup(2)
+      assertEquals(Errors.NONE.code, lastClassicEpochResult.errorCode())
+      assertEquals(seal, lastClassicEpochResult.endOffset())
+    } finally {
+      replicaManager.shutdown(checkpointHW = false)
+    }
+  }
+
+  @Test
   def testLastOffsetForLeaderEpochHybridFallsBackToDisklessWhenClassicLogCannotAnswer(): Unit = {
     val disklessResult = new OffsetResultHolder.FileRecordsOrError(
       Optional.empty(),
@@ -5382,6 +6065,172 @@ class ReplicaManagerInklessTest {
       val partitionResult = result.head.partitions().get(0)
       assertEquals(Errors.NONE.code, partitionResult.errorCode())
       assertEquals(200L, partitionResult.endOffset())
+      verify(jobMock).add(ArgumentMatchers.eq(disklessTopicPartition.topicPartition()), any())
+      verify(jobMock).start()
+    } finally {
+      replicaManager.shutdown(checkpointHW = false)
+    }
+  }
+
+  @Test
+  def testLastOffsetForLeaderEpochHybridAnswersSealForClassicEpochThatEndsPastSeal(): Unit = {
+    val disklessResult = new OffsetResultHolder.FileRecordsOrError(
+      Optional.empty(),
+      Optional.of(new FileRecords.TimestampAndOffset(RecordBatch.NO_TIMESTAMP, 200L, Optional.of[Integer](0))))
+    val jobMock = Mockito.mock(classOf[FetchOffsetHandler.Job])
+    when(jobMock.mustHandle(any())).thenReturn(true)
+    when(jobMock.add(any(), any())).thenReturn(CompletableFuture.completedFuture(disklessResult))
+    doNothing().when(jobMock).start()
+
+    val fetchOffsetHandlerCtorInit: MockedConstruction.MockInitializer[FetchOffsetHandler] = {
+      case (handlerMock, _) =>
+        when(handlerMock.createJob()).thenReturn(jobMock)
+    }
+    val fetchOffsetHandlerCtor = mockConstruction(classOf[FetchOffsetHandler], fetchOffsetHandlerCtorInit)
+
+    val replicaManager = try {
+      createReplicaManager(List(disklessTopicPartition.topic()), disklessManagedReplicasEnabled = true)
+    } finally {
+      fetchOffsetHandlerCtor.close()
+    }
+    try {
+      setupHybridLeaderPartition(replicaManager, disklessTopicPartition, localEndOffset = 101L)
+      when(replicaManager.inklessMetadataView().getClassicToDisklessStartOffset(disklessTopicPartition.topicPartition()))
+        .thenReturn(100L)
+      // The local log has a classic record at the seal, so classic epoch 0 ends past the seal there.
+      when(replicaManager.inklessMetadataView().getDisklessLeaderEpoch(disklessTopicPartition.topicPartition())).thenReturn(4)
+      when(replicaManager.inklessMetadataView().getInitialDisklessLeaderEpoch(disklessTopicPartition.topicPartition())).thenReturn(4)
+
+      val requestedEpochInfo = Seq(
+        new OffsetForLeaderTopic()
+          .setTopic(disklessTopicPartition.topic())
+          .setPartitions(util.List.of(
+            new OffsetForLeaderPartition()
+              .setPartition(disklessTopicPartition.partition())
+              .setLeaderEpoch(0)
+          ))
+      )
+
+      val result = replicaManager.lastOffsetForLeaderEpoch(requestedEpochInfo)
+
+      val partitionResult = result.head.partitions().get(0)
+      assertEquals(Errors.NONE.code, partitionResult.errorCode())
+      assertEquals(100L, partitionResult.endOffset())
+      assertEquals(0, partitionResult.leaderEpoch())
+      verify(jobMock, never()).add(any(), any())
+      verify(jobMock, never()).start()
+    } finally {
+      replicaManager.shutdown(checkpointHW = false)
+    }
+  }
+
+  @Test
+  def testLastOffsetForLeaderEpochHybridAsksDisklessForEpochOfSealCommit(): Unit = {
+    val disklessResult = new OffsetResultHolder.FileRecordsOrError(
+      Optional.empty(),
+      Optional.of(new FileRecords.TimestampAndOffset(RecordBatch.NO_TIMESTAMP, 200L, Optional.of[Integer](0))))
+    val jobMock = Mockito.mock(classOf[FetchOffsetHandler.Job])
+    when(jobMock.mustHandle(any())).thenReturn(true)
+    when(jobMock.add(any(), any())).thenReturn(CompletableFuture.completedFuture(disklessResult))
+    doNothing().when(jobMock).start()
+
+    val fetchOffsetHandlerCtorInit: MockedConstruction.MockInitializer[FetchOffsetHandler] = {
+      case (handlerMock, _) =>
+        when(handlerMock.createJob()).thenReturn(jobMock)
+    }
+    val fetchOffsetHandlerCtor = mockConstruction(classOf[FetchOffsetHandler], fetchOffsetHandlerCtorInit)
+
+    val replicaManager = try {
+      createReplicaManager(List(disklessTopicPartition.topic()), disklessManagedReplicasEnabled = true)
+    } finally {
+      fetchOffsetHandlerCtor.close()
+    }
+    try {
+      // The sealed leader aborts an open transaction with a marker in the leader epoch of the seal
+      // commit, which is also the initial diskless leader epoch. The classic log maps that epoch
+      // to the seal.
+      val partition = setupHybridLeaderPartition(replicaManager, disklessTopicPartition, localEndOffset = 101L)
+      val log = partition.localLogOrException
+      log.appendAsLeader(MemoryRecords.withRecords(0L, Compression.NONE, 1, new SimpleRecord("marker".getBytes)), 1)
+      log.updateHighWatermark(102L)
+      assertEquals(OptionalInt.of(1), log.leaderEpochCache.epochForOffset(101L))
+      when(replicaManager.inklessMetadataView().getClassicToDisklessStartOffset(disklessTopicPartition.topicPartition()))
+        .thenReturn(102L)
+      when(replicaManager.inklessMetadataView().getDisklessLeaderEpoch(disklessTopicPartition.topicPartition()))
+        .thenReturn(1)
+      when(replicaManager.inklessMetadataView().getInitialDisklessLeaderEpoch(disklessTopicPartition.topicPartition()))
+        .thenReturn(1)
+
+      def endOffsetFor(leaderEpoch: Int): Long = {
+        val result = replicaManager.lastOffsetForLeaderEpoch(Seq(
+          new OffsetForLeaderTopic()
+            .setTopic(disklessTopicPartition.topic())
+            .setPartitions(util.List.of(
+              new OffsetForLeaderPartition()
+                .setPartition(disklessTopicPartition.partition())
+                .setLeaderEpoch(leaderEpoch)
+            ))
+        ))
+        val partitionResult = result.head.partitions().get(0)
+        assertEquals(Errors.NONE.code, partitionResult.errorCode())
+        partitionResult.endOffset()
+      }
+
+      // Epoch 0 is below the initial diskless leader epoch, so the classic log answers it.
+      assertEquals(101L, endOffsetFor(0))
+      verify(jobMock, never()).add(any(), any())
+      // Epoch 1 is the initial diskless leader epoch. A consumer past the seal has it.
+      assertEquals(200L, endOffsetFor(1))
+      verify(jobMock).add(ArgumentMatchers.eq(disklessTopicPartition.topicPartition()), any())
+    } finally {
+      replicaManager.shutdown(checkpointHW = false)
+    }
+  }
+
+  @Test
+  def testLastOffsetForLeaderEpochHybridFloorsDisklessEndOffsetAtSeal(): Unit = {
+    // A control-plane placeholder row reports end offset 0 for a partition with a committed seal.
+    val disklessResult = new OffsetResultHolder.FileRecordsOrError(
+      Optional.empty(),
+      Optional.of(new FileRecords.TimestampAndOffset(RecordBatch.NO_TIMESTAMP, 0L, Optional.of[Integer](0))))
+    val jobMock = Mockito.mock(classOf[FetchOffsetHandler.Job])
+    when(jobMock.mustHandle(any())).thenReturn(true)
+    when(jobMock.add(any(), any())).thenReturn(CompletableFuture.completedFuture(disklessResult))
+    doNothing().when(jobMock).start()
+
+    val fetchOffsetHandlerCtorInit: MockedConstruction.MockInitializer[FetchOffsetHandler] = {
+      case (handlerMock, _) =>
+        when(handlerMock.createJob()).thenReturn(jobMock)
+    }
+    val fetchOffsetHandlerCtor = mockConstruction(classOf[FetchOffsetHandler], fetchOffsetHandlerCtorInit)
+
+    val replicaManager = try {
+      createReplicaManager(List(disklessTopicPartition.topic()), disklessManagedReplicasEnabled = true)
+    } finally {
+      fetchOffsetHandlerCtor.close()
+    }
+    try {
+      setupHybridLeaderPartition(replicaManager, disklessTopicPartition, localEndOffset = 101L)
+      when(replicaManager.inklessMetadataView().getClassicToDisklessStartOffset(disklessTopicPartition.topicPartition()))
+        .thenReturn(101L)
+      when(replicaManager.inklessMetadataView().getInitialDisklessLeaderEpoch(disklessTopicPartition.topicPartition()))
+        .thenReturn(1)
+
+      val requestedEpochInfo = Seq(
+        new OffsetForLeaderTopic()
+          .setTopic(disklessTopicPartition.topic())
+          .setPartitions(util.List.of(
+            new OffsetForLeaderPartition()
+              .setPartition(disklessTopicPartition.partition())
+              .setLeaderEpoch(1)
+          ))
+      )
+
+      val result = replicaManager.lastOffsetForLeaderEpoch(requestedEpochInfo)
+
+      val partitionResult = result.head.partitions().get(0)
+      assertEquals(Errors.NONE.code, partitionResult.errorCode())
+      assertEquals(101L, partitionResult.endOffset())
       verify(jobMock).add(ArgumentMatchers.eq(disklessTopicPartition.topicPartition()), any())
       verify(jobMock).start()
     } finally {
@@ -5705,6 +6554,73 @@ class ReplicaManagerInklessTest {
 
     verify(jobMock).add(ArgumentMatchers.eq(disklessTopicPartition.topicPartition()), any())
     verify(replicaManager, never()).fetchOffsetForTimestamp(any(), anyLong(), any(), any(), anyBoolean())
+    } finally {
+      replicaManager.shutdown(checkpointHW = false)
+    }
+  }
+
+  // A consumer that takes its position and epoch from ListOffsets validates them with OffsetsForLeaderEpoch at the
+  // next leader epoch change. The control plane answers with the placeholder epoch 0, a classic epoch.
+  @Test
+  def testFetchOffsetLatestOnSwitchedPartitionReturnsAnEpochThatKeepsThePosition(): Unit = {
+    val disklessResult = new OffsetResultHolder.FileRecordsOrError(
+      Optional.empty(),
+      Optional.of(new FileRecords.TimestampAndOffset(RecordBatch.NO_TIMESTAMP, 150L, Optional.of[Integer](0))))
+    val jobMock = Mockito.mock(classOf[FetchOffsetHandler.Job])
+    when(jobMock.mustHandle(any())).thenReturn(true)
+    when(jobMock.add(any(), any())).thenReturn(CompletableFuture.completedFuture(disklessResult))
+    when(jobMock.cancelHandler()).thenReturn(new CompletableFuture[Void]())
+    doNothing().when(jobMock).start()
+
+    val fetchOffsetHandlerCtorInit: MockedConstruction.MockInitializer[FetchOffsetHandler] = {
+      case (handlerMock, _) =>
+        when(handlerMock.createJob()).thenReturn(jobMock)
+    }
+    val fetchOffsetHandlerCtor = mockConstruction(classOf[FetchOffsetHandler], fetchOffsetHandlerCtorInit)
+
+    val replicaManager = try {
+      createReplicaManager(List(disklessTopicPartition.topic()), disklessManagedReplicasEnabled = true)
+    } finally {
+      fetchOffsetHandlerCtor.close()
+    }
+    try {
+      val tp = disklessTopicPartition.topicPartition()
+      // The classic prefix [0, 101) is in leader epoch 0. Phase 2 moved the diskless leader epoch from 1 to 2.
+      setupHybridLeaderPartition(replicaManager, disklessTopicPartition, localEndOffset = 101L)
+      when(replicaManager.inklessMetadataView().getClassicToDisklessStartOffset(tp)).thenReturn(101L)
+      when(replicaManager.inklessMetadataView().getInitialDisklessLeaderEpoch(tp)).thenReturn(1)
+      when(replicaManager.inklessMetadataView().getDisklessLeaderEpoch(tp)).thenReturn(2)
+
+      @volatile var responseTopics: util.Collection[ListOffsetsTopicResponse] = null
+      replicaManager.fetchOffset(
+        Seq(new ListOffsetsTopic()
+          .setName(tp.topic)
+          .setPartitions(util.List.of(new ListOffsetsPartition()
+            .setPartitionIndex(tp.partition)
+            .setTimestamp(ListOffsetsRequest.LATEST_TIMESTAMP)
+            .setCurrentLeaderEpoch(ListOffsetsResponse.UNKNOWN_EPOCH)))),
+        Set.empty, IsolationLevel.READ_UNCOMMITTED, ListOffsetsRequest.CONSUMER_REPLICA_ID, "client", 0,
+        ApiKeys.LIST_OFFSETS.latestVersion,
+        (e, p) => new ListOffsetsPartitionResponse().setPartitionIndex(p.partitionIndex).setErrorCode(e.code),
+        (r: util.Collection[ListOffsetsTopicResponse]) => responseTopics = r)
+
+      assertNotNull(responseTopics)
+      val listOffsets = responseTopics.asScala.head.partitions().get(0)
+      assertEquals(Errors.NONE.code, listOffsets.errorCode())
+      assertEquals(150L, listOffsets.offset())
+      assertEquals(2, listOffsets.leaderEpoch())
+
+      val epochEndOffset = replicaManager.lastOffsetForLeaderEpoch(Seq(
+        new OffsetForLeaderTopic()
+          .setTopic(tp.topic)
+          .setPartitions(util.List.of(
+            new OffsetForLeaderPartition()
+              .setPartition(tp.partition)
+              .setLeaderEpoch(listOffsets.leaderEpoch())))
+      )).head.partitions().get(0)
+      assertEquals(Errors.NONE.code, epochEndOffset.errorCode())
+      assertTrue(epochEndOffset.endOffset() >= listOffsets.offset(),
+        s"end offset ${epochEndOffset.endOffset()} below the position ${listOffsets.offset()} truncates the consumer")
     } finally {
       replicaManager.shutdown(checkpointHW = false)
     }
@@ -8634,6 +9550,68 @@ class ReplicaManagerInklessTest {
       .fetchIndex(lastClassicSegment, RemoteStorageManager.IndexType.PRODUCER_SNAPSHOT)
   }
 
+  // Local retention moved the local log start of a phase 2 leader past the seal. A follower below the seal rebuilds
+  // from the consolidated segment that ends before that offset. The leader answers OffsetsForLeaderEpoch for the
+  // epoch before the diskless leader epoch with the diskless end offset, and no remote segment holds that epoch.
+  @Test
+  def testTierStateMachineRebuildsFromSourceWhoseLocalLogStartsPastTheSeal(): Unit = {
+    val tp = new TopicPartition("switched-consolidating-topic", 0)
+    val sealOffset = 100L
+    val sourceLocalLogStartOffset = 250L
+    val disklessLeaderEpoch = 5
+    val lastClassicLeaderEpoch = 2
+    val epochs = Seq(new EpochEntry(0, 0L), new EpochEntry(lastClassicLeaderEpoch, 80L),
+      new EpochEntry(disklessLeaderEpoch, sealOffset))
+    val tip = new TopicIdPartition(Uuid.randomUuid(), tp)
+    val consolidatedSegment = new RemoteLogSegmentMetadata(new RemoteLogSegmentId(tip, Uuid.randomUuid()), 180L,
+      sourceLocalLogStartOffset - 1, -1L, 0, 0L, 1024, Optional.empty(), RemoteLogSegmentState.COPY_SEGMENT_FINISHED,
+      util.Map.of[Integer, java.lang.Long](disklessLeaderEpoch, 180L))
+    val rsm = mock(classOf[RemoteStorageManager])
+    when(rsm.fetchIndex(consolidatedSegment, RemoteStorageManager.IndexType.LEADER_EPOCH))
+      .thenReturn(new ByteArrayInputStream(
+        (Seq("0", epochs.size.toString) ++ epochs.map(entry => s"${entry.epoch} ${entry.startOffset}"))
+          .mkString("", "\n", "\n").getBytes(StandardCharsets.UTF_8)))
+    when(rsm.fetchIndex(consolidatedSegment, RemoteStorageManager.IndexType.PRODUCER_SNAPSHOT))
+      .thenReturn(new ByteArrayInputStream(Array.emptyByteArray))
+    val rlm = mock(classOf[RemoteLogManager])
+    when(rlm.isPartitionReady(tp)).thenReturn(true)
+    when(rlm.storageManager()).thenReturn(rsm)
+    when(rlm.fetchRemoteLogSegmentMetadata(tp, disklessLeaderEpoch, sourceLocalLogStartOffset - 1))
+      .thenReturn(Optional.of(consolidatedSegment))
+    val epochCache = mock(classOf[LeaderEpochFileCache])
+    val log = mock(classOf[UnifiedLog])
+    when(log.remoteLogEnabled()).thenReturn(true)
+    when(log.leaderEpochCache).thenReturn(epochCache)
+    when(log.producerStateManager).thenReturn(mock(classOf[ProducerStateManager]))
+    when(log.dir).thenReturn(TestUtils.tempDir())
+    val partition = mock(classOf[Partition])
+    val replicaManager = mock(classOf[ReplicaManager])
+    when(replicaManager.brokerTopicStats).thenReturn(new BrokerTopicStats(true))
+    when(replicaManager.localLogOrException(tp)).thenReturn(log)
+    when(replicaManager.remoteLogManager).thenReturn(Some(rlm))
+    when(replicaManager.classicToDisklessStartOffset(tp)).thenReturn(sealOffset)
+    when(replicaManager.lastClassicLeaderEpoch(tp)).thenReturn(lastClassicLeaderEpoch)
+    when(replicaManager.getPartitionOrException(tp)).thenReturn(partition)
+    val source = mock(classOf[LeaderEndPoint])
+    when(source.fetchLatestOffset(tp, disklessLeaderEpoch)).thenReturn(new OffsetAndEpoch(400L, disklessLeaderEpoch))
+    // The answer of `ReplicaManager.lastOffsetForLeaderEpoch` on a phase 2 leader: the requested epoch and the
+    // diskless end offset.
+    when(source.fetchEpochEndOffsets(any())).thenReturn(util.Map.of(tp, new EpochEndOffset()
+      .setPartition(tp.partition)
+      .setErrorCode(Errors.NONE.code)
+      .setLeaderEpoch(disklessLeaderEpoch - 1)
+      .setEndOffset(400L)))
+
+    val fetchState = new TierStateMachine(source, replicaManager, false).start(tp, Optional.empty(),
+      disklessLeaderEpoch, new OffsetAndEpoch(sourceLocalLogStartOffset, disklessLeaderEpoch), 0L)
+
+    assertEquals(sourceLocalLogStartOffset, fetchState.fetchOffset)
+    verify(rlm, never()).fetchRemoteLogSegmentMetadata(tp, disklessLeaderEpoch - 1, sourceLocalLogStartOffset - 1)
+    verify(partition).truncateFullyAndStartAt(sourceLocalLogStartOffset, false, Optional.of[java.lang.Long](0L))
+    verify(log).maybeIncrementLocalLogStartOffset(ArgumentMatchers.eq(sourceLocalLogStartOffset), any())
+    verify(epochCache).assign(util.List.of(epochs.toSeq: _*))
+  }
+
   // The classic fetcher thread deletes the prefix when it evicts a partition. If it took
   // replicaStateChangeLock through markPartitionOffline, it would deadlock with applyDelta, which
   // holds that lock while it shuts down idle fetcher threads.
@@ -10027,6 +11005,113 @@ class ReplicaManagerInklessTest {
     }
   }
 
+  // The epoch of a consumer position past the seal is a diskless leader epoch, and the consumer
+  // truncates to the returned end offset when that offset is below its position. The diskless
+  // leader epoch goes up when phase 2 starts, so the position can have one below the epoch of the
+  // local log.
+  @Test
+  def testLastOffsetForLeaderEpochRoutesByInitialDisklessLeaderEpoch(): Unit = {
+    val topicName = "consolidating-topic"
+    val topicId = Uuid.randomUuid()
+    val tp = new TopicPartition(topicName, 0)
+    val brokerId = 1
+    val leaderId = 2
+    val sealOffset = 10L
+    val leo = 13L
+    val disklessLeaderEpoch = 5
+    val initialDisklessLeaderEpoch = 3
+    val disklessEndOffset = 200L
+
+    val disklessResult = new OffsetResultHolder.FileRecordsOrError(
+      Optional.empty(),
+      Optional.of(new FileRecords.TimestampAndOffset(RecordBatch.NO_TIMESTAMP, disklessEndOffset, Optional.of[Integer](0))))
+    val jobMock = Mockito.mock(classOf[FetchOffsetHandler.Job])
+    when(jobMock.add(any(), any())).thenReturn(CompletableFuture.completedFuture(disklessResult))
+    doNothing().when(jobMock).start()
+    val fetchOffsetHandlerCtorInit: MockedConstruction.MockInitializer[FetchOffsetHandler] = {
+      case (handlerMock, _) =>
+        when(handlerMock.createJob()).thenReturn(jobMock)
+    }
+
+    val consolidationCtor = mockConstruction(classOf[ConsolidationFetcherManager])
+    val fetchOffsetHandlerCtor = mockConstruction(classOf[FetchOffsetHandler], fetchOffsetHandlerCtorInit)
+    try {
+      val replicaManager = try {
+        createReplicaManager(
+          List(topicName),
+          disklessRemoteStorageConsolidationEnabled = true,
+          consolidatingDisklessTopics = Set(topicName),
+        )
+      } finally {
+        fetchOffsetHandlerCtor.close()
+      }
+      try {
+        val log = replicaManager.logManager.getOrCreateLog(tp, isNew = true, topicId = Optional.of(topicId))
+        populateConsolidatedLocalLogAndCheckpointedHwm(
+          replicaManager, tp, log, sealOffset, leo, disklessLeaderEpoch, hw = sealOffset, rollAtSeal = true)
+        when(replicaManager.inklessMetadataView().getClassicToDisklessStartOffset(tp)).thenReturn(sealOffset)
+        when(replicaManager.inklessMetadataView().getDisklessLeaderEpoch(tp)).thenReturn(disklessLeaderEpoch)
+        when(replicaManager.inklessMetadataView().getInitialDisklessLeaderEpoch(tp)).thenReturn(initialDisklessLeaderEpoch)
+        when(replicaManager.inklessMetadataView().getLastClassicLeaderEpoch(tp)).thenReturn(0)
+        when(replicaManager.inklessMetadataView().isClassicPrefixInRemoteStorage(tp)).thenReturn(true)
+
+        val followerDelta = disklessFollowerDelta(
+          topicName,
+          topicId,
+          brokerId,
+          leaderId,
+          classicToDisklessStartOffset = sealOffset,
+          disklessLeaderEpoch = disklessLeaderEpoch,
+          classicPrefixInRemoteStorage = true,
+          leaderEpoch = disklessLeaderEpoch
+        )
+        val followerImage = imageFromTopics(followerDelta.apply())
+        replicaManager.applyDelta(followerDelta, followerImage)
+        val leaderDelta = promoteFollowerToLeaderDelta(followerImage.topics(), topicId, tp.partition(), brokerId)
+        replicaManager.applyDelta(leaderDelta, imageFromTopics(leaderDelta.apply()))
+
+        val partition = replicaManager.getPartition(tp).asInstanceOf[HostedPartition.Online[Partition]].partition
+        assertEquals(util.List.of(new EpochEntry(0, 0L), new EpochEntry(disklessLeaderEpoch, sealOffset)),
+          partition.localLogOrException.leaderEpochCache.epochEntries)
+
+        def endOffsetFor(leaderEpoch: Int): Long = {
+          val result = replicaManager.lastOffsetForLeaderEpoch(Seq(
+            new OffsetForLeaderTopic()
+              .setTopic(topicName)
+              .setPartitions(util.List.of(
+                new OffsetForLeaderPartition()
+                  .setPartition(tp.partition)
+                  .setCurrentLeaderEpoch(partition.getLeaderEpoch)
+                  .setLeaderEpoch(leaderEpoch)
+              ))
+          ))
+          val partitionResult = result.head.partitions().get(0)
+          assertEquals(Errors.NONE.code, partitionResult.errorCode())
+          partitionResult.endOffset()
+        }
+
+        assertEquals(disklessEndOffset, endOffsetFor(initialDisklessLeaderEpoch))
+        assertEquals(disklessEndOffset, endOffsetFor(disklessLeaderEpoch))
+        // Epoch 0 is the classic epoch of the local log. A consumer past the seal with that epoch
+        // read records that the partition lost, and the seal tells the consumer to truncate.
+        assertEquals(sealOffset, endOffsetFor(0))
+        // So does a consumer with a classic epoch that the partition lost with its records.
+        assertEquals(sealOffset, endOffsetFor(initialDisklessLeaderEpoch - 1))
+
+        // A partition that switched before the registration kept the initial epoch has only the
+        // current diskless leader epoch to compare with.
+        when(replicaManager.inklessMetadataView().getInitialDisklessLeaderEpoch(tp))
+          .thenReturn(PartitionRegistration.NO_DISKLESS_LEADER_EPOCH)
+        assertEquals(sealOffset, endOffsetFor(initialDisklessLeaderEpoch))
+        assertEquals(disklessEndOffset, endOffsetFor(disklessLeaderEpoch))
+      } finally {
+        replicaManager.shutdown(checkpointHW = false)
+      }
+    } finally {
+      consolidationCtor.close()
+    }
+  }
+
   @Test
   def testApplyDeltaFencesSwitchedFollowerBelowSealWhenBecomingLeader(): Unit = {
     val topicName = "switched-topic"
@@ -10766,6 +11851,39 @@ class ReplicaManagerInklessTest {
         ArgumentMatchers.eq(new org.apache.kafka.server.common.TopicIdPartition(
           validTopicPartition.topicId(), validTopicPartition.partition())),
         any())
+    } finally {
+      replicaManager.shutdown(checkpointHW = false)
+    }
+  }
+
+  // Local retention deleted every local segment of an idle phase 2 leader, so its local log is an empty active
+  // segment past the seal, and a read at the seal is out of range. The leader validates the fetch of a follower
+  // that rebuilt its log up to that offset at its local log start.
+  @Test
+  def testFollowerFetchPastSealSucceedsWhenLeaderLocalLogStartsPastSeal(): Unit = {
+    val followerId = 2
+    val sealOffset = 5L
+    val localLogStartOffset = 20L
+    val replicaManager = createReplicaManager(
+      List(disklessTopicPartition.topic()),
+      topicIdMapping = Map(disklessTopicPartition.topic() -> disklessTopicPartition.topicId()),
+      disklessManagedReplicasEnabled = true,
+    )
+    try {
+      val partition = setupSwitchedLeaderWithOutOfSyncFollower(
+        replicaManager, disklessTopicPartition, followerId, sealOffset, followerInIsr = true)
+      partition.truncateFullyAndStartAt(localLogStartOffset, isFuture = false, Optional.of[java.lang.Long](0L))
+      partition.localLogOrException.maybeIncrementLocalLogStartOffset(localLogStartOffset,
+        LogStartOffsetIncrementReason.LeaderOffsetIncremented)
+      assertEquals(localLogStartOffset, partition.localLogOrException.localLogStartOffset)
+      assertEquals(localLogStartOffset, partition.localLogOrException.logEndOffset)
+
+      val data = fetchFollowerAtSeal(replicaManager, disklessTopicPartition, followerId, sealOffset,
+        Optional.of(partition.getLeaderEpoch), fetchOffset = Some(localLogStartOffset))
+
+      assertEquals(Errors.NONE, data.error)
+      assertEquals(MemoryRecords.EMPTY, data.records)
+      assertEquals(sealOffset, data.highWatermark)
     } finally {
       replicaManager.shutdown(checkpointHW = false)
     }
@@ -11857,6 +12975,40 @@ class ReplicaManagerInklessTest {
 
   private def prefixErrors(results: Seq[(TopicIdPartition, FetchPartitionData)]): Seq[Errors] = results.map(_._2.error)
 
+  private def disklessFetchResponse(records: Records): FetchPartitionData =
+    new FetchPartitionData(Errors.NONE, 900L, prefixWalStart, records,
+      Optional.empty(), OptionalLong.empty(), Optional.empty(), OptionalInt.empty(), false)
+
+  private def batchLeaderEpochs(records: Records): Seq[Int] =
+    records.batches().asScala.map(_.partitionLeaderEpoch).toSeq
+
+  @Test
+  def testDisklessFetchOfSwitchedPartitionCarriesDisklessLeaderEpoch(): Unit = {
+    def batch(baseOffset: Long): MemoryRecords =
+      TestUtils.records(Seq(new SimpleRecord("value".getBytes)), baseOffset = baseOffset, partitionLeaderEpoch = 0)
+    val responses = Map(
+      prefixTp0 -> disklessFetchResponse(new ConcatenatedRecords(util.List.of(batch(600L), batch(601L)))),
+      prefixTp1 -> disklessFetchResponse(batch(600L)))
+    withPrefixFixture(responses) { replicaManager =>
+      when(replicaManager.inklessMetadataView().getDisklessLeaderEpoch(prefixTp0.topicPartition())).thenReturn(5)
+      when(replicaManager.inklessMetadataView().getDisklessLeaderEpoch(prefixTp1.topicPartition())).thenReturn(5)
+      val results = fetchPrefix(replicaManager, consumerParams, prefixFetch(prefixTp0, 600L), prefixFetch(prefixTp1, 600L)).toMap
+      assertEquals(Seq(5, 5), batchLeaderEpochs(results(prefixTp0).records))
+      assertEquals(Seq(5), batchLeaderEpochs(results(prefixTp1).records))
+    }
+  }
+
+  @Test
+  def testDisklessFetchOfPartitionWithoutDisklessLeaderEpochKeepsBatchEpoch(): Unit = {
+    val records = TestUtils.records(Seq(new SimpleRecord("value".getBytes)), baseOffset = 600L, partitionLeaderEpoch = 0)
+    withPrefixFixture(Map(prefixTp0 -> disklessFetchResponse(records))) { replicaManager =>
+      when(replicaManager.inklessMetadataView().getDisklessLeaderEpoch(prefixTp0.topicPartition()))
+        .thenReturn(PartitionRegistration.NO_DISKLESS_LEADER_EPOCH)
+      val results = fetchPrefix(replicaManager, consumerParams, prefixFetch(prefixTp0, 600L))
+      assertEquals(Seq(0), batchLeaderEpochs(results.head._2.records))
+    }
+  }
+
   @Test
   def testDisklessConsumerFetchInPrefixRangeIsNotAvailable(): Unit = {
     withPrefixFixture(Map(prefixTp0 -> prefixResponse(Errors.OFFSET_OUT_OF_RANGE))) { replicaManager =>
@@ -12238,6 +13390,8 @@ class ReplicaManagerInklessTest {
     when(inklessMetadata.getClassicToDisklessStartOffset(any()))
       .thenReturn(PartitionRegistration.NO_CLASSIC_TO_DISKLESS_START_OFFSET)
     when(inklessMetadata.getDisklessLeaderEpoch(any()))
+      .thenReturn(PartitionRegistration.NO_DISKLESS_LEADER_EPOCH)
+    when(inklessMetadata.getInitialDisklessLeaderEpoch(any()))
       .thenReturn(PartitionRegistration.NO_DISKLESS_LEADER_EPOCH)
     when(inklessMetadata.getLastClassicLeaderEpoch(any()))
       .thenReturn(PartitionRegistration.NO_LAST_CLASSIC_LEADER_EPOCH)

@@ -19,11 +19,13 @@ package io.aiven.inkless.control_plane.postgres;
 
 import org.apache.kafka.common.config.ConfigDef;
 
+import java.util.HashMap;
 import java.util.Map;
 
 public class PostgresControlPlaneConfig extends PostgresConnectionConfig {
 
     public static final String READ_CONFIG_PREFIX = "read.";
+    public static final String READ_PRIMARY_CONFIG_PREFIX = "read.primary.";
     public static final String WRITE_CONFIG_PREFIX = "write.";
 
     public static final String BATCH_COALESCING_ENABLED_CONFIG = "batch.coalescing.enabled";
@@ -39,7 +41,29 @@ public class PostgresControlPlaneConfig extends PostgresConnectionConfig {
         + "so bounding it at the query timeout would kill it part-way through.";
     private static final long MIGRATION_TIMEOUT_MS_DEFAULT = 300_000;
 
+    public static final String STANDBY_FALLBACK_MAX_CONCURRENT_CONFIG = "standby.fallback.max.concurrent";
+    private static final String STANDBY_FALLBACK_MAX_CONCURRENT_DOC = "Maximum number of concurrent primary findBatches "
+        + "calls for standby confirmation and fallback. Caps findBatches fail-fast so confirmation and fallback bursts "
+        + "don't starve listOffsets, getCrossTierLogStart, and getProducerState on the read.primary pool. When set to 0, "
+        + "defaults to 90% of read.primary.max.connections (at least 1), reserving the remaining headroom for non-findBatches reads.";
+    private static final int STANDBY_FALLBACK_MAX_CONCURRENT_DEFAULT = 0;
+
+    public static final String STANDBY_CIRCUIT_BREAKER_FAILURE_THRESHOLD_CONFIG =
+        "standby.circuit.breaker.failure.threshold";
+    private static final String STANDBY_CIRCUIT_BREAKER_FAILURE_THRESHOLD_DOC =
+        "Number of consecutive standby connectivity or timeout failures before the standby circuit breaker opens "
+            + "and routes findBatches calls directly to the primary read pool.";
+    private static final int STANDBY_CIRCUIT_BREAKER_FAILURE_THRESHOLD_DEFAULT = 3;
+
+    public static final String STANDBY_CIRCUIT_BREAKER_PROBE_INTERVAL_MS_CONFIG =
+        "standby.circuit.breaker.probe.interval.ms";
+    private static final String STANDBY_CIRCUIT_BREAKER_PROBE_INTERVAL_MS_DOC =
+        "Delay in milliseconds between background SELECT 1 probes against the standby database while the standby "
+            + "circuit breaker is open.";
+    private static final long STANDBY_CIRCUIT_BREAKER_PROBE_INTERVAL_MS_DEFAULT = 10_000;
+
     private PostgresConnectionConfig readConfig;
+    private PostgresConnectionConfig readPrimaryConfig;
     private PostgresConnectionConfig writeConfig;
 
     public PostgresControlPlaneConfig(final Map<?, ?> originals) {
@@ -65,6 +89,30 @@ public class PostgresControlPlaneConfig extends PostgresConnectionConfig {
                 ConfigDef.Range.atLeast(1_000),
                 ConfigDef.Importance.LOW,
                 MIGRATION_TIMEOUT_MS_DOC
+            )
+            .define(
+                STANDBY_FALLBACK_MAX_CONCURRENT_CONFIG,
+                ConfigDef.Type.INT,
+                STANDBY_FALLBACK_MAX_CONCURRENT_DEFAULT,
+                ConfigDef.Range.atLeast(0),
+                ConfigDef.Importance.MEDIUM,
+                STANDBY_FALLBACK_MAX_CONCURRENT_DOC
+            )
+            .define(
+                STANDBY_CIRCUIT_BREAKER_FAILURE_THRESHOLD_CONFIG,
+                ConfigDef.Type.INT,
+                STANDBY_CIRCUIT_BREAKER_FAILURE_THRESHOLD_DEFAULT,
+                ConfigDef.Range.atLeast(1),
+                ConfigDef.Importance.MEDIUM,
+                STANDBY_CIRCUIT_BREAKER_FAILURE_THRESHOLD_DOC
+            )
+            .define(
+                STANDBY_CIRCUIT_BREAKER_PROBE_INTERVAL_MS_CONFIG,
+                ConfigDef.Type.LONG,
+                STANDBY_CIRCUIT_BREAKER_PROBE_INTERVAL_MS_DEFAULT,
+                ConfigDef.Range.atLeast(1_000),
+                ConfigDef.Importance.MEDIUM,
+                STANDBY_CIRCUIT_BREAKER_PROBE_INTERVAL_MS_DOC
             );
     }
 
@@ -80,8 +128,41 @@ public class PostgresControlPlaneConfig extends PostgresConnectionConfig {
         return timeoutSeconds(migrationTimeoutMs());
     }
 
+    public int standbyFallbackMaxConcurrent() {
+        return getInt(STANDBY_FALLBACK_MAX_CONCURRENT_CONFIG);
+    }
+
+    /**
+     * Returns the default concurrency limit for primary {@code findBatches} confirmation and
+     * fallback calls: 90% of {@code maxConnections} (at least 1), leaving headroom for
+     * {@code listOffsets}, {@code getCrossTierLogStart}, and {@code getProducerState}.
+     */
+    static int defaultStandbyFallbackMaxConcurrent(final int maxConnections) {
+        return Math.max(1, (maxConnections * 9) / 10);
+    }
+
+    public int standbyCircuitBreakerFailureThreshold() {
+        return getInt(STANDBY_CIRCUIT_BREAKER_FAILURE_THRESHOLD_CONFIG);
+    }
+
+    public long standbyCircuitBreakerProbeIntervalMs() {
+        return getLong(STANDBY_CIRCUIT_BREAKER_PROBE_INTERVAL_MS_CONFIG);
+    }
+
     public void initializeReadWriteConfigs() {
-        final Map<String, Object> readConfigs = originalsWithPrefix(READ_CONFIG_PREFIX);
+        final Map<String, Object> readPrimaryConfigs = originalsWithPrefix(READ_PRIMARY_CONFIG_PREFIX);
+        if (!readPrimaryConfigs.isEmpty()) {
+            this.readPrimaryConfig = new PostgresConnectionConfig(connectionConfigDef(), readPrimaryConfigs);
+        }
+
+        // Filter out `read.primary.*` keys from `read.*` so `AbstractConfig` doesn't warn on unknown `primary.*` keys.
+        final String readPrimarySubPrefix = READ_PRIMARY_CONFIG_PREFIX.substring(READ_CONFIG_PREFIX.length());
+        final Map<String, Object> readConfigs = new HashMap<>();
+        for (final Map.Entry<String, Object> entry : originalsWithPrefix(READ_CONFIG_PREFIX).entrySet()) {
+            if (!entry.getKey().startsWith(readPrimarySubPrefix)) {
+                readConfigs.put(entry.getKey(), entry.getValue());
+            }
+        }
         if (!readConfigs.isEmpty()) {
             this.readConfig = new PostgresConnectionConfig(connectionConfigDef(), readConfigs);
         }
@@ -94,6 +175,10 @@ public class PostgresControlPlaneConfig extends PostgresConnectionConfig {
 
     public PostgresConnectionConfig readConfig() {
         return readConfig;
+    }
+
+    public PostgresConnectionConfig readPrimaryConfig() {
+        return readPrimaryConfig;
     }
 
     public PostgresConnectionConfig writeConfig() {
