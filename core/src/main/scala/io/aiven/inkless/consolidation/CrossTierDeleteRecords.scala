@@ -46,8 +46,7 @@ object CrossTierDeleteRecords extends Logging {
               metadataView: InklessMetadataView,
               response: Map[TopicPartition, DeleteRecordsPartitionResult],
               offsetPerPartition: Map[TopicPartition, Long]): Map[TopicPartition, DeleteRecordsPartitionResult] = {
-    // A pending switch routes `HIGH_WATERMARK` deletes only to the local log. Its low watermark can be
-    // `UNKNOWN_OFFSET`. The negative-offset check preserves the result without advancing the offset.
+    // A `HIGH_WATERMARK` delete needs a known low watermark before the broker can advance the offset.
     val requests = new ArrayList[AdvanceCrossTierLogStartOffsetRequest]()
     val partitionsInOrder = mutable.ArrayBuffer.empty[TopicPartition]
     val unresolvedReplacements = mutable.Map.empty[TopicPartition, DeleteRecordsPartitionResult]
