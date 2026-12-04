@@ -196,7 +196,7 @@ public class InklessTopicTypeSwitcherClusterTest {
             .setConfigProp(ServerConfigs.DISKLESS_REMOTE_STORAGE_CONSOLIDATION_ENABLE_CONFIG, "true")
             .setConfigProp(ServerConfigs.DISKLESS_ALLOW_FROM_CLASSIC_ENABLE_CONFIG, "true")
             .setConfigProp(RemoteLogManagerConfig.REMOTE_LOG_STORAGE_SYSTEM_ENABLE_PROP, "true")
-            .setConfigProp(RemoteLogManagerConfig.REMOTE_LOG_MANAGER_TASK_INTERVAL_MS_PROP, "5000")
+            .setConfigProp(RemoteLogManagerConfig.REMOTE_LOG_MANAGER_TASK_INTERVAL_MS_PROP, "1000")
             .setConfigProp(ServerLogConfigs.LOG_CLEANUP_INTERVAL_MS_CONFIG, "500")
             .setConfigProp(RemoteLogManagerConfig.REMOTE_LOG_MANAGER_FOLLOWER_THREAD_POOL_SIZE_PROP, "4")
             .setConfigProp(RemoteLogManagerConfig.REMOTE_LOG_METADATA_MANAGER_CLASS_NAME_PROP, TopicBasedRemoteLogMetadataManager.class.getName())
@@ -814,7 +814,16 @@ public class InklessTopicTypeSwitcherClusterTest {
                 new NewTopic(topic, 1, (short) 3)
                     .configs(Map.of(TopicConfig.DISKLESS_ENABLE_CONFIG, "false"))
             )).all().get(30, TimeUnit.SECONDS);
-            TopicMetadataProbe.awaitVisible(admin, topic);
+            // Wait until every replica creates its online partition and local log before flipping
+            // `diskless.enable=true`. Otherwise the leader can receive topic creation and
+            // `CLASSIC_TO_DISKLESS_SWITCH_PENDING` in one coalesced delta without a local log,
+            // triggering `ReplicaManager`'s missing-log guard and leaving the switch at `-2`.
+            final TopicPartition tp = new TopicPartition(topic, 0);
+            TestUtils.waitForCondition(
+                () -> cluster.brokers().values().stream()
+                    .allMatch(broker -> broker.replicaManager().onlinePartition(tp).isDefined()),
+                30_000,
+                "All brokers must host " + tp + " before starting the switch");
 
             alterTopicConfigWithIncrementalAlterConfigs(
                 admin, topic, Map.of(TopicConfig.DISKLESS_ENABLE_CONFIG, "true"));

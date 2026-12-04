@@ -40,10 +40,11 @@ from kafkatest.utils import is_int_with_prefix
 
 
 def _enable_tiered_storage_classpath(kafka):
-    """Add the ``:storage`` test jar (containing ``LocalTieredStorage``)
-    to the broker classpath. ``kafka-run-class.sh`` neither scans
-    ``storage/build/libs/`` nor keeps ``*-test.jar`` files by default, so
-    we set ``INCLUDE_TEST_JARS=true`` and prepend the jar explicitly.
+    """Add the ``:storage`` test and test-fixtures jars to the broker
+    classpath. ``LocalTieredStorage`` lives in the test-fixtures jar.
+    ``kafka-run-class.sh`` neither scans ``storage/build/libs/`` nor keeps
+    ``*-test.jar`` files by default. The helper sets
+    ``INCLUDE_TEST_JARS=true`` and prepends the jars explicitly.
 
     Patched on the instance rather than via a ``KafkaService`` subclass
     because ducktape's ``render()`` resolves Jinja2 templates relative to
@@ -53,7 +54,7 @@ def _enable_tiered_storage_classpath(kafka):
 
     def _patched_start_cmd(node):
         kafka_home = kafka.path.home(node)
-        storage_test_libs = os.path.join(kafka_home, "storage", "build", "libs", "*-test.jar")
+        storage_test_libs = os.path.join(kafka_home, "storage", "build", "libs", "*-test*.jar")
         prefix = (
             "export INCLUDE_TEST_JARS=true; "
             "export CLASSPATH=\"$(echo %s 2>/dev/null | tr ' ' ':')${CLASSPATH:+:$CLASSPATH}\"; "
@@ -1225,6 +1226,22 @@ class InklessClassicToDisklessSwitchTest(Test):
             if node in partition_0_replicas:
                 self._wait_for_broker_in_isr(node, num_partitions=1)
 
+    def _topic_query_node(self):
+        """Returns the node to run ``kafka-topics`` from, or None if no node fits.
+
+        With an isolated controller quorum, the node is a controller host. The
+        network partitions in these tests list only brokers, so a controller
+        host reaches every broker. A broker can't serve as the query node while
+        a partition cuts off one of its peers: ``kafka-topics --describe``
+        sends ``ListPartitionReassignments`` to a random unfenced broker. If
+        that broker is unreachable, the command waits out the client timeout
+        although every partition has a leader.
+        """
+        controllers = getattr(self.kafka, "isolated_controller_quorum", None)
+        if controllers:
+            return controllers.nodes[0]
+        return next((n for n in self.kafka.nodes if self.kafka.pids(n)), None)
+
     def _wait_for_all_partitions_have_leaders(self, topic=None, num_partitions=None, timeout_sec=120):
         if topic is None:
             topic = self.topic
@@ -1233,14 +1250,10 @@ class InklessClassicToDisklessSwitchTest(Test):
 
         def all_partitions_have_leaders():
             try:
-                query_node = None
-                for candidate in self.kafka.nodes:
-                    if self.kafka.pids(candidate):
-                        query_node = candidate
-                        break
+                query_node = self._topic_query_node()
                 if query_node is None:
                     return False
-                # Query once through any live broker; per-partition calls are very slow under
+                # Query once; per-partition calls are very slow under
                 # the network-degradation faults used by these tests.
                 describe_output = self.kafka.describe_topic(topic, node=query_node)
                 for p in range(num_partitions):
@@ -1269,11 +1282,7 @@ class InklessClassicToDisklessSwitchTest(Test):
 
         def broker_in_isr():
             try:
-                query_node = None
-                for candidate in self.kafka.nodes:
-                    if self.kafka.pids(candidate):
-                        query_node = candidate
-                        break
+                query_node = self._topic_query_node()
                 if query_node is None:
                     return False
                 for p in range(num_partitions):
@@ -1307,11 +1316,7 @@ class InklessClassicToDisklessSwitchTest(Test):
 
         def all_isr_full():
             try:
-                query_node = None
-                for candidate in self.kafka.nodes:
-                    if self.kafka.pids(candidate):
-                        query_node = candidate
-                        break
+                query_node = self._topic_query_node()
                 if query_node is None:
                     return False
 

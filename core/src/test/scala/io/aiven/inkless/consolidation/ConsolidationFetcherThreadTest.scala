@@ -28,6 +28,7 @@ import org.apache.kafka.common.compress.Compression
 import org.apache.kafka.common.config.TopicConfig
 import org.apache.kafka.common.errors.RecordBatchTooLargeException
 import org.apache.kafka.common.message.FetchResponseData
+import org.apache.kafka.common.message.ListOffsetsRequestData.ListOffsetsPartition
 import org.apache.kafka.common.protocol.Errors
 import org.apache.kafka.common.requests.{FetchRequest, ListOffsetsRequest}
 import org.apache.kafka.common.record.TimestampType
@@ -765,6 +766,106 @@ class ConsolidationFetcherThreadTest {
       fetchResultHighWatermark = 5L,
       primaryLatestOffset = 15L
     )
+  }
+
+  @Test
+  def testLaggingLeaderResetsToCrossTierEarliestAfterDeleteRecordsPastSeal(): Unit = {
+    // DeleteRecords(150) on a leader whose local high watermark is 120 leaves the local log at
+    // [120, 120), past the seal at 100. The WAL start and the cross-tier earliest are at 150.
+    val seal = 100L
+    val localEnd = 120L
+    val earliest = 150L
+    val disklessHighWatermark = 200L
+    val topicId = Uuid.randomUuid()
+
+    val logConfig = mock(classOf[LogConfig])
+    when(logConfig.segmentSize()).thenReturn(Int.MaxValue)
+    when(logConfig.maxMessageSize()).thenReturn(1024 * 1024)
+    val log = mock(classOf[UnifiedLog])
+    when(log.config()).thenReturn(logConfig)
+    when(log.latestEpoch).thenReturn(Optional.empty[Integer]())
+    when(log.logStartOffset).thenReturn(localEnd)
+    when(log.logEndOffset).thenReturn(localEnd)
+    when(log.remoteLogEnabled()).thenReturn(true)
+    val partition = mock(classOf[Partition])
+    when(partition.localLogOrException).thenReturn(log)
+
+    // Deep stubs cover `replicaAlterLogDirsManager`, which is `private[server]`, so this package can't stub it.
+    val replicaManager = mock(classOf[ReplicaManager], RETURNS_DEEP_STUBS)
+    when(replicaManager.localLogOrException(topicPartition)).thenReturn(log)
+    when(replicaManager.localLog(topicPartition)).thenReturn(Some(log))
+    when(replicaManager.getPartitionOrException(topicPartition)).thenReturn(partition)
+    when(replicaManager.getPartitionOrError(topicPartition)).thenReturn(Right(partition))
+    when(replicaManager.brokerTopicStats).thenReturn(new BrokerTopicStats)
+    when(replicaManager.classicToDisklessStartOffset(topicPartition)).thenReturn(seal)
+    when(replicaManager.disklessLeaderEpoch(topicPartition)).thenReturn(PartitionRegistration.NO_DISKLESS_LEADER_EPOCH)
+    when(replicaManager.crossTierEarliestOffset(topicPartition)).thenReturn(OptionalLong.of(earliest))
+    when(replicaManager.consolidationRemotePrefixGeneration(topicPartition)).thenReturn(0L)
+    val purgatory = mock(classOf[DelayedOperationPurgatory[DelayedConsolidationFetch]])
+    when(purgatory.tryCompleteElseWatch(any(), any())).thenAnswer { invocation =>
+      invocation.getArgument(0, classOf[DelayedConsolidationFetch]).forceComplete()
+    }
+    when(replicaManager.delayedConsolidationFetchPurgatory).thenReturn(purgatory)
+
+    val fetchHandler = mock(classOf[FetchHandler])
+    val outOfRange = new FetchPartitionData(
+      Errors.OFFSET_OUT_OF_RANGE,
+      disklessHighWatermark,
+      earliest,
+      MemoryRecords.EMPTY,
+      Optional.empty(),
+      OptionalLong.empty(),
+      Optional.empty(),
+      OptionalInt.empty(),
+      false
+    )
+    when(fetchHandler.handle(any(), any())).thenReturn(CompletableFuture.completedFuture(
+      Map(new TopicIdPartition(topicId, topicPartition) -> outOfRange).asJava))
+
+    val fetchOffsetHandler = mock(classOf[FetchOffsetHandler])
+    val job = mock(classOf[FetchOffsetHandler.Job])
+    when(fetchOffsetHandler.createJob()).thenReturn(job)
+    when(job.mustHandle(topicPartition.topic())).thenReturn(true)
+    doNothing().when(job).start()
+    when(job.add(any[TopicPartition], any[ListOffsetsPartition])).thenAnswer { invocation =>
+      val offset =
+        if (invocation.getArgument[ListOffsetsPartition](1).timestamp == ListOffsetsRequest.EARLIEST_TIMESTAMP) earliest
+        else disklessHighWatermark
+      CompletableFuture.completedFuture(new FileRecordsOrError(
+        Optional.empty(), Optional.of(new TimestampAndOffset(-1L, offset, Optional.empty[Integer]()))))
+    }
+
+    val brokerEndPoint = new BrokerEndPoint(0, "localhost", 9092)
+    val props = TestUtils.createBrokerConfig(nodeId = 1)
+    props.put("replica.fetch.backoff.ms", "1")
+    val config = KafkaConfig.fromProps(props)
+    val endpoint = new DisklessLeaderEndPoint(
+      brokerEndPoint,
+      fetchHandler,
+      fetchOffsetHandler,
+      replicaManager,
+      config,
+      QuotaFactory.UNBOUNDED_QUOTA,
+      () => MetadataVersion.LATEST_PRODUCTION,
+      () => 1L
+    )
+    val thread = new ConsolidationFetcherThread(
+      "consolidation-fetcher-delete-records-test",
+      endpoint,
+      config,
+      failedPartitions,
+      replicaManager,
+      QuotaFactory.UNBOUNDED_QUOTA,
+      "[ConsolidationFetcherDeleteRecordsTest] ",
+      None
+    )
+    thread.addPartitions(Map(
+      topicPartition -> InitialFetchState(Some(topicId), brokerEndPoint, currentLeaderEpoch = 0, initOffset = localEnd)
+    ))
+
+    thread.doWork()
+
+    verify(partition).truncateFullyAndStartAt(earliest, isFuture = false)
   }
 
   @Test

@@ -1812,7 +1812,7 @@ class ReplicaManager(val config: KafkaConfig,
             val needsDisklessDelete = requestedOffset == DeleteRecordsRequest.HIGH_WATERMARK ||
               requestedOffset > classicToDisklessStartOffset
             val localOffset = if (needsDisklessDelete && requestedOffset != DeleteRecordsRequest.HIGH_WATERMARK) {
-              classicToDisklessStartOffset
+              switchedLocalDeleteOffset(topicPartition, requestedOffset, classicToDisklessStartOffset)
             } else {
               requestedOffset
             }
@@ -1990,9 +1990,28 @@ class ReplicaManager(val config: KafkaConfig,
   }
 
   /**
+   * Returns the offset that the local leg of a switched partition deletes up to when `requestedOffset`
+   * lies past the seal.
+   *
+   * A consolidating leader's local log holds `[seal, highWatermark)`, and consumer fetches are gated
+   * only by the local log start, so cutting at the seal would keep serving deleted records. The local
+   * log start can't pass the high watermark, so the result is capped there.
+   */
+  private def switchedLocalDeleteOffset(topicPartition: TopicPartition,
+                                        requestedOffset: Long,
+                                        classicToDisklessStartOffset: Long): Long = {
+    val localHighWatermark = getPartitionOrError(topicPartition).toOption
+      .flatMap(_.log)
+      .map(_.highWatermark)
+      .getOrElse(classicToDisklessStartOffset)
+    Math.max(classicToDisklessStartOffset, Math.min(requestedOffset, localHighWatermark))
+  }
+
+  /**
    * For every successfully-deleted consolidating diskless partition in `response`, advance the
    * control-plane cross-tier earliest (`remote_log_start_offset`) to the requested delete offset and
-   * return a replacement result whose low watermark is the stored value. `EARLIEST` is
+   * return a replacement result whose low watermark is the stored value. A delete below the current
+   * `EARLIEST` leaves it unchanged. `EARLIEST` is
    * `COALESCE(remote_log_start_offset, log_start_offset)`, so reporting the just-advanced (non-null)
    * `remote_log_start_offset` keeps the DeleteRecords low watermark and a subsequent
    * `ListOffsets(EARLIEST)` in agreement on every broker.
@@ -2736,6 +2755,21 @@ class ReplicaManager(val config: KafkaConfig,
     data.values.filter(_.error == Errors.NONE).map(_.records.sizeInBytes.toLong).sum
 
   /**
+   * Walks `records` once and returns the last complete batch, plus whether the complete batches
+   * account for all of its bytes. The batch iterator drops a partial tail, so a mismatch means the
+   * read ended inside a batch.
+   */
+  private def scanLocalRead(records: Records): (Option[RecordBatch], Boolean) = {
+    var last: RecordBatch = null
+    var completeBytes = 0L
+    records.batches().forEach { b =>
+      last = b
+      completeBytes += b.sizeInBytes()
+    }
+    (Option(last), completeBytes == records.sizeInBytes)
+  }
+
+  /**
    * Builds the diskless supplement fetch requests for consolidating partitions. For each tracked
    * partition, computes the remaining byte budget (original maxBytes minus what the local read
    * already returned) and emits a PartitionData starting where the local read stops. Partitions
@@ -2768,7 +2802,15 @@ class ReplicaManager(val config: KafkaConfig,
         // log still holds data at the fetch offset. Supplementing it would skip [fetchOffset, logEndOffset).
         // Otherwise start where the local read stops. Diskless has the full range so it can serve from
         // any offset. This avoids a gap when the local read stopped at a segment boundary.
-        val lastLocalBatch = readResult.map(_.info.records.lastBatch()).filter(_.isPresent).map(_.get())
+        // Scan the local read only when the cheap checks leave a supplement possible: the read must be
+        // usable, non-empty, and leave byte budget. For a file-backed read, each scan costs a channel
+        // read per batch.
+        val scan =
+          if (!localReadUnusable && alreadyRead > 0 && remainingBytes > 0) readResult.map(r => scanLocalRead(r.info.records))
+          else None
+        // A byte-limited local read can end inside a batch. The batch iterator drops that tail, so the
+        // start offset points at the partial batch's base offset while the merge still keeps its bytes.
+        // A partial batch is only safe as the last bytes of a response, so skip the supplement.
         // Only supplement once the local log is exhausted: the local read must have reached the
         // local log end offset, which for a frozen consolidating log equals the classic->diskless
         // seal. If it stopped at an earlier segment boundary (supplementStartOffset < logEndOffset),
@@ -2776,9 +2818,9 @@ class ReplicaManager(val config: KafkaConfig,
         // it would for any classic multi-segment lag. Supplementing from below the seal would stitch
         // the local prefix directly onto the diskless range (which starts at the seal) and silently
         // drop the committed range [supplementStartOffset, seal).
-        lastLocalBatch.map(_.nextOffset()) match {
-          case Some(supplementStartOffset) if !localReadUnusable && remainingBytes > 0 && supplementStartOffset >= logEndOffset =>
-            Some(tp -> new PartitionData(tp.topicId(), supplementStartOffset, pd.logStartOffset, remainingBytes, pd.currentLeaderEpoch, pd.lastFetchedEpoch))
+        scan match {
+          case Some((Some(lastBatch), true)) if lastBatch.nextOffset() >= logEndOffset =>
+            Some(tp -> new PartitionData(tp.topicId(), lastBatch.nextOffset(), pd.logStartOffset, remainingBytes, pd.currentLeaderEpoch, pd.lastFetchedEpoch))
           case _ => None
         }
       }

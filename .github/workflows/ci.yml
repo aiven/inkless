@@ -21,7 +21,8 @@ on:
       - 'trunk'
       - '4.0'
       - 'main'
-      - 'inkless-*'
+      # Match release branches (inkless-X.Y) only; release-prep and sync branches get CI from their PRs.
+      - 'inkless-[0-9]+.[0-9]+'
 
   schedule:
     - cron: '0 0 * * 6,0'    # Run on Saturday and Sunday at midnight UTC
@@ -36,8 +37,9 @@ on:
       - '4.4'
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
-  cancel-in-progress: ${{ startsWith(github.ref, 'refs/pull/') }}
+  # Keyed on the event so a push does not cancel a scheduled or manual run on the same ref.
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}-${{ github.event_name }}
+  cancel-in-progress: true
 
 jobs:
   build:
