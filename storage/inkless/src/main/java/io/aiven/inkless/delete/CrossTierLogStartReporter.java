@@ -70,6 +70,7 @@ public class CrossTierLogStartReporter implements Runnable, Closeable {
     private final ControlPlane controlPlane;
     private final CrossTierLogStartCache crossTierLogStartCache;
     private final CrossTierLogStartReporterMetrics metrics;
+    private volatile boolean periodicFlushStopped = false;
 
     // Pending updates not yet flushed to the control plane (per partition, highest reported offset).
     private final ConcurrentHashMap<TopicIdPartition, Long> pending = new ConcurrentHashMap<>();
@@ -117,6 +118,9 @@ public class CrossTierLogStartReporter implements Runnable, Closeable {
             return;
         }
         pending.merge(tidp, remoteLogStartOffset, Math::max);
+        if (periodicFlushStopped) {
+            flushQuietly();
+        }
     }
 
     @Override
@@ -187,6 +191,7 @@ public class CrossTierLogStartReporter implements Runnable, Closeable {
                     LOGGER.debug("Cross-tier log start offset report for {} returned unknown topic or partition", tidp);
                 }
                 default -> {
+                    pending.merge(tidp, requests.get(i).remoteLogStartOffset(), Math::max);
                     metrics.recordReportError();
                     LOGGER.error("Cross-tier log start offset report for {} returned error: {}", tidp, response.errors());
                 }
@@ -201,7 +206,16 @@ public class CrossTierLogStartReporter implements Runnable, Closeable {
 
     @Override
     public void close() {
-        // Scheduling and lifecycle are owned externally; only the JMX metrics are owned here.
+        periodicFlushStopped = true;
+        flushQuietly();
         metrics.close();
+    }
+
+    private void flushQuietly() {
+        try {
+            flush();
+        } catch (final Exception e) {
+            LOGGER.error("Error reporting cross-tier log start offsets", e);
+        }
     }
 }
