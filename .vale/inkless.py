@@ -29,6 +29,9 @@ AI_AGENT_EMAILS: Final = (
 BLAME_HEADER: Final = re.compile(r"^([0-9a-f]{40}) \d+ (\d+)")
 EXCLUDE_GENERATED: Final = ":(exclude,attr:linguist-generated=true)"
 SQL_AS_EXT: Final = ".lua"
+# [text](url), [text][label], and [text]: the forms that wrap text in a Markdown link.
+MARKDOWN_LINK: Final = re.compile(r"\[([^\]]*)\](?:\([^)]*\)|\[[^\]]*\])?")
+LINK_DEFINITION: Final = re.compile(r"^\s*\[[^\]]+\]:\s+\S+\s*$")
 
 
 class Alert(TypedDict, total=False):
@@ -122,13 +125,28 @@ def added_lines(base: str, path: str) -> set[int] | None:
         "--",
         path,
     )
+    removed: set[str] = set()
+    candidates: dict[int, str] = {}
+    lineno = 0
     for line in diff.splitlines():
-        if not line.startswith("@@"):
-            continue
-        added = line.split()[2]  # "+start[,count]"
-        start, _, count = added.lstrip("+").partition(",")
-        lines.update(range(int(start), int(start) + int(count or 1)))
+        if line.startswith("@@"):
+            added = line.split()[2]  # "+start[,count]"
+            lineno = int(added.lstrip("+").partition(",")[0])
+        elif line.startswith("-") and not line.startswith("---"):
+            removed.add(strip_links(line[1:]))
+        elif line.startswith("+") and not line.startswith("+++"):
+            if not LINK_DEFINITION.match(line[1:]):
+                candidates[lineno] = line[1:]
+            lineno += 1
+    # Vale skips a line that only gained link markup: its prose already existed.
+    for lineno, text in candidates.items():
+        if not path.endswith(".md") or strip_links(text) not in removed:
+            lines.add(lineno)
     return lines
+
+
+def strip_links(line: str) -> str:
+    return MARKDOWN_LINK.sub(r"\1", line)
 
 
 def commits_matching(base: str, *filters: str) -> set[str]:
