@@ -36,6 +36,7 @@ import org.apache.kafka.common.record.internal.FileRecords.TimestampAndOffset
 import org.apache.kafka.common.record.internal.{BaseRecords, MemoryRecords, SimpleRecord}
 import org.apache.kafka.metadata.PartitionRegistration
 import org.apache.kafka.server.LeaderEndPoint
+import org.apache.kafka.server.config.ReplicationConfigs
 import org.apache.kafka.server.common.{MetadataVersion, OffsetAndEpoch}
 import org.apache.kafka.server.network.BrokerEndPoint
 import org.apache.kafka.server.metrics.KafkaYammerMetrics
@@ -1232,6 +1233,25 @@ class ConsolidationFetcherThreadTest {
     assertEquals(0L, findGaugeValue("ConsolidationRemotePrefixUnknown", topicPartition))
     metrics.setRemotePrefixUnknown(topicPartition, unknown = true, first)
     assertEquals(0L, findGaugeValue("ConsolidationRemotePrefixUnknown", topicPartition))
+  }
+
+  @Test
+  def testNeverFetchesFromLastTieredOffsetEvenWhenEnabled(): Unit = {
+    val props = TestUtils.createBrokerConfig(nodeId = 1)
+    props.put(ReplicationConfigs.FOLLOWER_FETCH_LAST_TIERED_OFFSET_ENABLE_CONFIG, "true")
+    val config = KafkaConfig.fromProps(props)
+    val leader = mock(classOf[LeaderEndPoint])
+    when(leader.brokerEndPoint()).thenReturn(new BrokerEndPoint(0, "localhost", 9092))
+    val log = mock(classOf[UnifiedLog])
+    when(log.config).thenReturn(LogConfig.fromProps(config.extractLogConfigMap, new Properties()))
+    when(log.remoteLogEnabled()).thenReturn(true)
+    val replicaManager = mockReplicaManager(mock(classOf[Partition]))
+    when(replicaManager.localLog(topicPartition)).thenReturn(Some(log))
+
+    val thread = new ConsolidationFetcherThread("consolidation-fetcher-test", leader, config, failedPartitions,
+      replicaManager, QuotaFactory.UNBOUNDED_QUOTA, "[ConsolidationFetcherTest] ")
+
+    assertFalse(thread.shouldFetchFromLastTieredOffset(topicPartition, leaderEndOffset = 100L, replicaEndOffset = 0L))
   }
 
   private def findGaugeOrNull(name: String, tp: TopicPartition): com.yammer.metrics.core.Gauge[_] = {
