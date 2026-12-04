@@ -345,9 +345,11 @@ jobs:
           if-no-files-found: ignore
 
   # Single check for branch rules: it reports one fixed name, whatever the test matrix is.
+  # Exclude canceled runs so superseded PR runs conclude as `cancelled` instead of `failure`;
+  # `cancelled` still blocks branch rules, and non-canceled runs always execute this job.
   result:
     name: Inkless CI result
-    if: always()
+    if: ${{ always() && !cancelled() }}
     needs: [ validate, jooq-check, inkless-version-tag, test ]
     runs-on: ubuntu-latest
     steps:
