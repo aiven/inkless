@@ -12,7 +12,7 @@ This document uses these requirement levels:
 
 ## Repository structure
 
-`inkless` is a fork of Apache Kafka that adds Diskless Topics (KIP-1150). Most
+`inkless` is a fork of Apache Kafka that adds Diskless Topics ([KIP-1150]). Most
 of the tree is upstream Kafka. [`INKLESS_OWNERSHIP`](INKLESS_OWNERSHIP) records
 which paths Inkless owns and which upstream files carry Inkless edits. If the
 task is Inkless-related, work in the `OWNED` paths first (`@aiven/inkless`).
@@ -278,3 +278,5 @@ Vale checks the Style section mechanically on added prose in Markdown files and
 code comments on inkless-owned paths. Before you commit or report a task as
 complete, you SHOULD run `make vale` and fix what it reports. The `inkless-vale`
 skill under `.claude/skills/` packages this workflow for agents.
+
+[KIP-1150]: https://cwiki.apache.org/confluence/display/KAFKA/KIP-1150%3A+Diskless+Topics

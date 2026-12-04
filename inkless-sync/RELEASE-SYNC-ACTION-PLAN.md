@@ -114,7 +114,7 @@ __version__ = '4.0.1+inkless'
 ```
 
 #### tests/kafkatest/version.py
-Must match `gradle.properties` exactly (verified by the `:verifyVersionConsistency`
+Must match [`gradle.properties`] exactly (verified by the `:verifyVersionConsistency`
 Gradle task); don't add an extra `-SNAPSHOT` suffix on top of `-inkless`.
 ```python
 DEV_VERSION = KafkaVersion("4.0.1-inkless")
@@ -137,12 +137,12 @@ DEFAULT_FIX_VERSION = "4.0.1-inkless"
 
 ### POM files (use the `-inkless` version)
 
-These files must match `gradle.properties` exactly; the `:verifyVersionConsistency`
+These files must match [`gradle.properties`] exactly; the `:verifyVersionConsistency`
 Gradle task enforces this:
 
-- `streams/quickstart/pom.xml`
-- `streams/quickstart/java/pom.xml`
-- `streams/quickstart/java/src/main/resources/archetype-resources/pom.xml`
+- [`streams/quickstart/pom.xml`]
+- [`streams/quickstart/java/pom.xml`]
+- [`streams/quickstart/java/src/main/resources/archetype-resources/pom.xml`]
 
 ```xml
 <version>4.0.1-inkless</version>
@@ -233,14 +233,14 @@ Usually import reorganization:
 
 Before pushing:
 
-- [ ] `gradle.properties` has correct version (`X.Y.Z-inkless`)
+- [ ] [`gradle.properties`] has correct version (`X.Y.Z-inkless`)
 - [ ] `make build` passes
 - [ ] `make test` passes
 - [ ] Inkless module builds: `./gradlew :storage:inkless:build`
 - [ ] Key inkless files exist and unchanged:
   - [ ] `storage/inkless/src/main/java/io/aiven/inkless/InklessWriter.java`
-  - [ ] `docs/inkless/README.md`
-  - [ ] `.github/workflows/inkless.yml`
+  - [ ] [`docs/inkless/README.md`]
+  - [ ] [`.github/workflows/inkless.yml`]
 
 ## After Merge
 
@@ -294,3 +294,10 @@ git log --oneline -5
 1. Check test configuration files
 2. Look for renamed test utilities
 3. Verify inkless test fixtures are present
+
+[`gradle.properties`]: ../gradle.properties
+[`streams/quickstart/pom.xml`]: ../streams/quickstart/pom.xml
+[`streams/quickstart/java/pom.xml`]: ../streams/quickstart/java/pom.xml
+[`streams/quickstart/java/src/main/resources/archetype-resources/pom.xml`]: ../streams/quickstart/java/src/main/resources/archetype-resources/pom.xml
+[`docs/inkless/README.md`]: ../docs/inkless/README.md
+[`.github/workflows/inkless.yml`]: ../.github/workflows/inkless.yml
