@@ -96,11 +96,9 @@ public class CrossTierLogStartReporter implements Runnable, Closeable {
      * last reported offset. Safe to call from the {@code RemoteLogManager} callback thread.
      */
     public void enqueue(final TopicPartition topicPartition, final long remoteLogStartOffset) {
-        // 0 is meaningful and MUST be reported: it is the cross-tier earliest of a freshly-tiered
-        // born-consolidated topic whose WAL prune frontier (log_start_offset) has since advanced above 0.
-        // The EARLIEST read path returns COALESCE(remote_log_start_offset, log_start_offset) (see V17), so
-        // if 0 were never written, EARLIEST would incorrectly report the pruned log_start_offset instead of
-        // the true earliest still readable from remote. Do NOT change this to `<= 0`.
+        // A negative value means the earliest is unknown. 0 is a valid cross-tier earliest, so it passes through.
+        // The control plane never stores a first value below the log start, so a report of 0 can't move EARLIEST
+        // below it.
         if (remoteLogStartOffset < 0) {
             return;
         }

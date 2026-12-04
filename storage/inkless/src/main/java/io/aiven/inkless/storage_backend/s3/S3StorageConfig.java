@@ -25,6 +25,7 @@ import java.lang.reflect.InvocationTargetException;
 import java.lang.reflect.Method;
 import java.net.URI;
 import java.time.Duration;
+import java.util.Locale;
 import java.util.Map;
 
 import io.aiven.inkless.common.config.validators.NonEmptyPassword;
@@ -35,6 +36,7 @@ import software.amazon.awssdk.auth.credentials.AwsCredentials;
 import software.amazon.awssdk.auth.credentials.AwsCredentialsProvider;
 import software.amazon.awssdk.auth.credentials.AwsSessionCredentials;
 import software.amazon.awssdk.auth.credentials.StaticCredentialsProvider;
+import software.amazon.awssdk.core.retry.RetryMode;
 import software.amazon.awssdk.regions.Region;
 import software.amazon.awssdk.utils.builder.Buildable;
 
@@ -62,6 +64,13 @@ public class S3StorageConfig extends AbstractConfig {
     private static final String S3_API_CALL_ATTEMPT_TIMEOUT_DOC = "AWS S3 API call attempt "
         + "(single retry) timeout in milliseconds";
     private static final long S3_API_CALL_ATTEMPT_TIMEOUT_DEFAULT = 1_000;
+    public static final String S3_RETRY_MODE_CONFIG = "s3.retry.mode";
+    private static final String S3_RETRY_MODE_DOC = "AWS SDK retry mode for S3 requests. "
+        + "'standard' uses exponential backoff with a retry quota and no client-side rate limiter. "
+        + "'adaptive_v2' adds a client-side token bucket that delays calls after throttling.";
+    private static final String S3_RETRY_MODE_STANDARD = "standard";
+    private static final String S3_RETRY_MODE_ADAPTIVE_V2 = "adaptive_v2";
+    private static final String S3_RETRY_MODE_DEFAULT = S3_RETRY_MODE_STANDARD;
     public static final String AWS_CREDENTIALS_PROVIDER_CLASS_CONFIG = "aws.credentials.provider.class";
     private static final String AWS_CREDENTIALS_PROVIDER_CLASS_DOC = "AWS credentials provider. "
         + "If not set, AWS SDK uses the default "
@@ -144,6 +153,13 @@ public class S3StorageConfig extends AbstractConfig {
                 atLeast(1),
                 ConfigDef.Importance.LOW,
                 S3_API_CALL_ATTEMPT_TIMEOUT_DOC)
+            .define(
+                S3_RETRY_MODE_CONFIG,
+                ConfigDef.Type.STRING,
+                S3_RETRY_MODE_DEFAULT,
+                ConfigDef.CaseInsensitiveValidString.in(S3_RETRY_MODE_STANDARD, S3_RETRY_MODE_ADAPTIVE_V2),
+                ConfigDef.Importance.LOW,
+                S3_RETRY_MODE_DOC)
             .define(
                 AWS_CREDENTIALS_PROVIDER_CLASS_CONFIG,
                 ConfigDef.Type.CLASS,
@@ -249,6 +265,10 @@ public class S3StorageConfig extends AbstractConfig {
 
     Duration apiCallAttemptTimeout() {
         return getDuration(S3_API_CALL_ATTEMPT_TIMEOUT_CONFIG);
+    }
+
+    RetryMode retryMode() {
+        return RetryMode.valueOf(getString(S3_RETRY_MODE_CONFIG).toUpperCase(Locale.ROOT));
     }
 
     AwsCredentialsProvider credentialsProvider() {

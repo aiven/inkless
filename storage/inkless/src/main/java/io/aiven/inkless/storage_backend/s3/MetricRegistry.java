@@ -104,7 +104,7 @@ public class MetricRegistry {
     static final String CONFIGURED_TIMEOUT_ERRORS = "configured-timeout-errors";
     static final String CONFIGURED_TIMEOUT_ERRORS_RATE = CONFIGURED_TIMEOUT_ERRORS + "-rate";
     static final String CONFIGURED_TIMEOUT_ERRORS_TOTAL = CONFIGURED_TIMEOUT_ERRORS + "-total";
-    static final String CONFIGURED_TIMEOUT_ERRORS_DOC = "configured timeout errors";
+    static final String CONFIGURED_TIMEOUT_ERRORS_DOC = "configured attempt and call timeout errors";
     static final String IO_ERRORS = "io-errors";
     static final String IO_ERRORS_RATE = IO_ERRORS + "-rate";
     static final String IO_ERRORS_TOTAL = IO_ERRORS + "-total";

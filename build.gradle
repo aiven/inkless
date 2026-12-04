@@ -349,6 +349,7 @@ if (repo != null) {
         'config/inkless/**',
         'checkstyle/import-control-storage-inkless.xml',
         '.github/workflows/inkless*',
+        '.github/dependabot.yml',
         '.github/scripts/test-inkless-tag.sh',
         'docker/extra',
         'docs/inkless/**',
@@ -570,6 +571,13 @@ subprojects {
   // The suites are for running sets of tests in IDEs.
   // Gradle will run each test class, so we exclude the suites to avoid redundantly running the tests twice.
   def testsToExclude = ['**/*Suite.class']
+  // Inkless: allow CI shards to exclude specific test classes from a catch-all --tests filter.
+  if (project.hasProperty('excludeTests')) {
+    testsToExclude += project.property('excludeTests').toString()
+      .split(',')
+      .collect { it.trim() }
+      .findAll { !it.isEmpty() }
+  }
 
 
   // This task will copy JUnit XML files out of the sub-project's build directory and into

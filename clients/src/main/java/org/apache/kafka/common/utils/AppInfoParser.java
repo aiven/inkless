@@ -78,13 +78,22 @@ public class AppInfoParser {
 
     // INKLESS: true when an inkless tag was baked in (release build), false otherwise.
     private static boolean hasInklessTag() {
-        return !INKLESS_TAG.isEmpty() && !DEFAULT_VALUE.equals(INKLESS_TAG);
+        return hasInklessTag(INKLESS_TAG);
+    }
+
+    private static boolean hasInklessTag(String inklessTag) {
+        return !inklessTag.isEmpty() && !DEFAULT_VALUE.equals(inklessTag);
     }
 
     // INKLESS: " (Inkless:<tag>)" suffix for --version output, or "" when the inkless
     // tag was not baked in (keeps upstream output/tests intact off a release build).
     public static String getInklessTagSuffix() {
-        return hasInklessTag() ? " (Inkless:" + INKLESS_TAG + ")" : "";
+        return inklessTagSuffix(INKLESS_TAG);
+    }
+
+    // Visible for testing
+    static String inklessTagSuffix(String inklessTag) {
+        return hasInklessTag(inklessTag) ? " (Inkless:" + inklessTag + ")" : "";
     }
 
     public static synchronized void registerAppInfo(String prefix, String id, Metrics metrics, long nowMs) {

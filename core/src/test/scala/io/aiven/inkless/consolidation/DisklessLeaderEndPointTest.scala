@@ -147,7 +147,8 @@ class DisklessLeaderEndPointTest {
     disklessStart: Long,
     highWatermark: Long,
     remoteLogEnabled: Boolean,
-    replicaManager: ReplicaManager = replicaManagerMock()
+    replicaManager: ReplicaManager = replicaManagerMock(),
+    disklessError: Errors = Errors.NONE
   ): DisklessLeaderEndPoint = {
     val fetchHandler = mock(classOf[FetchHandler])
     val fetchOffsetHandler = mock(classOf[FetchOffsetHandler])
@@ -161,7 +162,7 @@ class DisklessLeaderEndPointTest {
       .thenReturn(Optional.of(java.lang.Boolean.TRUE))
 
     val fetchData = new FetchPartitionData(
-      Errors.NONE,
+      disklessError,
       highWatermark,
       disklessStart,
       MemoryRecords.EMPTY,
@@ -1305,6 +1306,31 @@ class DisklessLeaderEndPointTest {
     assertEquals(Errors.OFFSET_OUT_OF_RANGE.code, pd.errorCode)
     assertEquals(0, FetchResponse.recordsSize(pd))
     assertEquals(0L, pd.logStartOffset)
+    verify(replicaManager, never()).hasReadableRemoteLogCoverage(any(), anyLong())
+    verify(replicaManager, never()).recordConsolidationTierRebuildRequest(any())
+    verify(replicaManager).markConsolidationRemotePrefixUnknown(eqTo(topicPartition), eqTo(false), eqTo(0L))
+  }
+
+  @Test
+  def testFetchResetsAboveSealWhenDeleteRecordsPassedLaggingLeader(): Unit = {
+    // DeleteRecords(150) on a leader whose local high watermark is 120 cuts the local log at 120, past
+    // the seal at 100. The WAL start and the cross-tier earliest move to 150.
+    val replicaManager = replicaManagerMock()
+    val endPoint = consolidatedPrefixEndPoint(
+      localLogStartOffset = 120L,
+      disklessStart = 150L,
+      highWatermark = 200L,
+      remoteLogEnabled = true,
+      replicaManager = replicaManager,
+      disklessError = Errors.OFFSET_OUT_OF_RANGE
+    )
+    when(replicaManager.classicToDisklessStartOffset(topicPartition)).thenReturn(100L)
+    when(replicaManager.crossTierEarliestOffset(topicPartition)).thenReturn(OptionalLong.of(150L))
+    val pd = endPoint.fetch(fetchBuilderForOffset(requestedOffset = 120L)).get(topicPartition)
+
+    assertEquals(Errors.OFFSET_OUT_OF_RANGE.code, pd.errorCode)
+    assertEquals(0, FetchResponse.recordsSize(pd))
+    assertEquals(120L, pd.logStartOffset)
     verify(replicaManager, never()).hasReadableRemoteLogCoverage(any(), anyLong())
     verify(replicaManager, never()).recordConsolidationTierRebuildRequest(any())
     verify(replicaManager).markConsolidationRemotePrefixUnknown(eqTo(topicPartition), eqTo(false), eqTo(0L))

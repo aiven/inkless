@@ -262,10 +262,7 @@ public class InklessUntieredDisklessMigrationTest {
                 // The controller creates a new diskless topic with remote storage on and rejects an explicit false.
                 admin.createTopics(List.of(new NewTopic("born-consolidating", 1, REPLICATION_FACTOR)
                     .configs(Map.of(DISKLESS_ENABLE_CONFIG, "true")))).all().get(30, TimeUnit.SECONDS);
-                final var bornConfigs = admin.describeConfigs(List.of(
-                    new ConfigResource(ConfigResource.Type.TOPIC, "born-consolidating")))
-                    .all().get(30, TimeUnit.SECONDS).values().iterator().next();
-                assertEquals("true", bornConfigs.get(REMOTE_LOG_STORAGE_ENABLE_CONFIG).value());
+                TopicMetadataProbe.awaitValue(admin, "born-consolidating", REMOTE_LOG_STORAGE_ENABLE_CONFIG, "true");
                 assertRemoteStorageRequired(() ->
                     admin.createTopics(List.of(new NewTopic("born-untiered", 1, REPLICATION_FACTOR)
                         .configs(Map.of(DISKLESS_ENABLE_CONFIG, "true", REMOTE_LOG_STORAGE_ENABLE_CONFIG, "false"))))
@@ -716,7 +713,7 @@ public class InklessUntieredDisklessMigrationTest {
             .setConfigProp(RemoteLogManagerConfig.LOG_LOCAL_RETENTION_MS_PROP, String.valueOf(LOCAL_RETENTION_MS))
             .setConfigProp(RemoteLogManagerConfig.LOG_LOCAL_RETENTION_BYTES_PROP, String.valueOf(LOCAL_RETENTION_BYTES))
             .setConfigProp(RemoteLogManagerConfig.REMOTE_LOG_STORAGE_SYSTEM_ENABLE_PROP, String.valueOf(consolidation))
-            .setConfigProp(RemoteLogManagerConfig.REMOTE_LOG_MANAGER_TASK_INTERVAL_MS_PROP, "5000")
+            .setConfigProp(RemoteLogManagerConfig.REMOTE_LOG_MANAGER_TASK_INTERVAL_MS_PROP, "1000")
             .setConfigProp(RemoteLogManagerConfig.REMOTE_LOG_MANAGER_THREAD_POOL_SIZE_PROP, "4")
             .setConfigProp(RemoteLogManagerConfig.REMOTE_LOG_METADATA_MANAGER_CLASS_NAME_PROP, TopicBasedRemoteLogMetadataManager.class.getName())
             .setConfigProp(RemoteLogManagerConfig.REMOTE_LOG_METADATA_MANAGER_LISTENER_NAME_PROP, "EXTERNAL")

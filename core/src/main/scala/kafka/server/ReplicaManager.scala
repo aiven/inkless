@@ -150,6 +150,27 @@ object HostedPartition {
 object ReplicaManager {
   private val log = LoggerFactory.getLogger(classOf[ReplicaManager])
 
+  /**
+   * Splits the partitions of a `DeleteRecords` request by the state of their classic-to-diskless switch.
+   * Returns the `INVALID_REQUEST` results of the partitions whose switch is pending or in phase 1, and the
+   * offsets of the other partitions.
+   */
+  private[server] def rejectDeleteRecordsDuringSwitch(
+    offsetPerPartition: Map[TopicPartition, Long],
+    inklessMetadataView: InklessMetadataView
+  ): (Map[TopicPartition, DeleteRecordsPartitionResult], Map[TopicPartition, Long]) = {
+    val (switching, accepted) = offsetPerPartition.partition { case (topicPartition, _) =>
+      inklessMetadataView.isClassicPrefixOnlyOnLocalDisks(topicPartition.topic, topicPartition.partition)
+    }
+    val rejected = switching.map { case (topicPartition, _) =>
+      topicPartition -> new DeleteRecordsPartitionResult()
+        .setPartitionIndex(topicPartition.partition)
+        .setLowWatermark(DeleteRecordsResponse.INVALID_LOW_WATERMARK)
+        .setErrorCode(Errors.INVALID_REQUEST.code)
+    }
+    (rejected, accepted)
+  }
+
   val HighWatermarkFilename = "replication-offset-checkpoint"
 
   // A faster retry doesn't help: the remote log manager refreshes a follower's view of remote storage
@@ -537,6 +558,7 @@ class ReplicaManager(val config: KafkaConfig,
   private val consolidationDeferredListOffsetsRate: Meter =
     metricsGroup.newMeter(ConsolidationDeferredListOffsetsRateMetricName, "requests", TimeUnit.SECONDS)
   private val lastPrefixDeferralLogMs = new AtomicLong(0L)
+  private val lastEpochLookupDeferralLogMs = new AtomicLong(0L)
   metricsGroup.newGauge(PartitionsWithLateTransactionsCountMetricName, () => lateTransactionsCount)
   metricsGroup.newGauge(ProducerIdCountMetricName, () => producerIdCount)
 
@@ -1735,7 +1757,27 @@ class ReplicaManager(val config: KafkaConfig,
                     responseCallback: Map[TopicPartition, DeleteRecordsPartitionResult] => Unit,
                     allowInternalTopicDeletion: Boolean = false): Unit = {
 
-    val disklessStartOffsetPerPartition = offsetPerPartition.keys.flatMap { topicPartition =>
+    // While the classic-to-diskless switch of a partition is pending or in phase 1, only DeleteRecords can
+    // move its log start offset: remote retention waits for the control plane to store the remote log start,
+    // which doesn't happen while the leader still uploads the classic prefix. The followers stop fetching at
+    // the seal, so they would never learn a new log start offset, and the metadata routing sends consumers to
+    // them. So the broker rejects the request.
+    val (rejectedDuringSwitch, remainingOffsets) =
+      ReplicaManager.rejectDeleteRecordsDuringSwitch(offsetPerPartition, _inklessMetadataView)
+    if (rejectedDuringSwitch.nonEmpty) {
+      info(s"Rejecting DeleteRecords for ${rejectedDuringSwitch.keys.mkString(", ")}: the classic-to-diskless switch " +
+        "of these partitions is pending or in phase 1")
+      if (remainingOffsets.isEmpty) {
+        responseCallback(rejectedDuringSwitch)
+        return
+      }
+    }
+    // Adds the rejected partitions to the response once the other partitions finish.
+    val effectiveCallback: Map[TopicPartition, DeleteRecordsPartitionResult] => Unit =
+      if (rejectedDuringSwitch.isEmpty) responseCallback
+      else response => responseCallback(response ++ rejectedDuringSwitch)
+
+    val disklessStartOffsetPerPartition = remainingOffsets.keys.flatMap { topicPartition =>
       if (_inklessMetadataView.isDisklessTopic(topicPartition.topic)) {
         Some(topicPartition -> _inklessMetadataView.getClassicToDisklessStartOffset(topicPartition))
       } else {
@@ -1744,7 +1786,8 @@ class ReplicaManager(val config: KafkaConfig,
     }.toMap
     val disklessDeleteRecordsRequested = disklessStartOffsetPerPartition.nonEmpty
 
-    val failedDisklessDeleteRecords = if (disklessDeleteRecordsRequested && inklessDeleteRecordsInterceptor.isEmpty) {
+    val failedDisklessDeleteRecords = mutable.Map.empty[TopicPartition, DeleteRecordsPartitionResult]
+    failedDisklessDeleteRecords ++= (if (disklessDeleteRecordsRequested && inklessDeleteRecordsInterceptor.isEmpty) {
       error(s"Cannot delete records from diskless partitions ${disklessStartOffsetPerPartition.keys.mkString(", ")}: DeleteRecordsInterceptor is not enabled")
       disklessStartOffsetPerPartition.keys.map { topicPartition =>
         topicPartition -> new DeleteRecordsPartitionResult()
@@ -1754,14 +1797,14 @@ class ReplicaManager(val config: KafkaConfig,
       }.toMap
     } else {
       Map.empty[TopicPartition, DeleteRecordsPartitionResult]
-    }
+    })
 
     val localOffsetPerPartition = mutable.Map.empty[TopicPartition, Long]
     val disklessOffsetPerPartition = mutable.Map.empty[TopicPartition, Long]
     val hybridDisklessPartitions = mutable.Set.empty[TopicPartition]
 
     if (disklessDeleteRecordsRequested) {
-      offsetPerPartition.filterNot { case (topicPartition, _) =>
+      remainingOffsets.filterNot { case (topicPartition, _) =>
         failedDisklessDeleteRecords.contains(topicPartition)
       }.foreach { case (topicPartition, requestedOffset) =>
         disklessStartOffsetPerPartition.get(topicPartition) match {
@@ -1770,7 +1813,7 @@ class ReplicaManager(val config: KafkaConfig,
             val needsDisklessDelete = requestedOffset == DeleteRecordsRequest.HIGH_WATERMARK ||
               requestedOffset > classicToDisklessStartOffset
             val localOffset = if (needsDisklessDelete && requestedOffset != DeleteRecordsRequest.HIGH_WATERMARK) {
-              classicToDisklessStartOffset
+              switchedLocalDeleteOffset(topicPartition, requestedOffset, classicToDisklessStartOffset)
             } else {
               requestedOffset
             }
@@ -1780,8 +1823,12 @@ class ReplicaManager(val config: KafkaConfig,
               hybridDisklessPartitions += topicPartition
             }
           case Some(PartitionRegistration.CLASSIC_TO_DISKLESS_SWITCH_PENDING) =>
-            // partition not switched yet to diskless: data is only available in local log
-            localOffsetPerPartition += topicPartition -> requestedOffset
+            // The record that starts the switch arrived after the check at the start of this method.
+            info(s"Rejecting DeleteRecords for $topicPartition: the classic-to-diskless switch of this partition is pending")
+            failedDisklessDeleteRecords += topicPartition -> new DeleteRecordsPartitionResult()
+              .setPartitionIndex(topicPartition.partition)
+              .setLowWatermark(DeleteRecordsResponse.INVALID_LOW_WATERMARK)
+              .setErrorCode(Errors.INVALID_REQUEST.code)
           case Some(PartitionRegistration.NO_CLASSIC_TO_DISKLESS_START_OFFSET)
             if config.disklessRemoteStorageConsolidationEnabled &&
               _inklessMetadataView.isConsolidatingDisklessTopic(topicPartition.topic) =>
@@ -1823,22 +1870,23 @@ class ReplicaManager(val config: KafkaConfig,
       }
     } else {
       // No diskless partitions are present, so keep the existing local delete path.
-      localOffsetPerPartition ++= offsetPerPartition
+      localOffsetPerPartition ++= remainingOffsets
     }
 
     // Convert to immutable before passing to the async closure to prevent accidental mutation.
     val immutableDisklessOffsets = disklessOffsetPerPartition.toMap
     val immutableHybridPartitions = hybridDisklessPartitions.toSet
+    val immutableFailedDisklessDeleteRecords = failedDisklessDeleteRecords.toMap
 
     // Report the cross-tier earliest of successfully-deleted consolidating diskless partitions to the
     // control plane and use it as their low watermark, so any broker (leader or the follower the
     // metadata transformer routes clients to) returns the same value as ListOffsets(EARLIEST).
     def finalizeCrossTierAndRespond(response: Map[TopicPartition, DeleteRecordsPartitionResult]): Unit = {
-      val advanced = advanceCrossTierEarliestForDeleteRecords(response, offsetPerPartition)
+      val advanced = advanceCrossTierEarliestForDeleteRecords(response, remainingOffsets)
       if (advanced.isEmpty) {
-        responseCallback(response)
+        effectiveCallback(response)
       } else {
-        responseCallback(response.map { case (topicPartition, result) =>
+        effectiveCallback(response.map { case (topicPartition, result) =>
           topicPartition -> advanced.getOrElse(topicPartition, result)
         })
       }
@@ -1851,11 +1899,11 @@ class ReplicaManager(val config: KafkaConfig,
           localResponse.get(topicPartition).exists(_.errorCode != Errors.NONE.code)
       }
       if (disklessOffsetsAfterLocalDelete.isEmpty) {
-        finalizeCrossTierAndRespond(localResponse ++ failedDisklessDeleteRecords)
+        finalizeCrossTierAndRespond(localResponse ++ immutableFailedDisklessDeleteRecords)
       } else {
         inklessDeleteRecordsInterceptor.get.intercept(
           disklessOffsetsAfterLocalDelete.view.mapValues(java.lang.Long.valueOf).toMap.asJava,
-          r => finalizeCrossTierAndRespond(localResponse ++ failedDisklessDeleteRecords ++ r.asScala))
+          r => finalizeCrossTierAndRespond(localResponse ++ immutableFailedDisklessDeleteRecords ++ r.asScala))
       }
     }
 
@@ -1875,8 +1923,11 @@ class ReplicaManager(val config: KafkaConfig,
     // finalizeCrossTierAndRespond; only classic partitions keep the ISR-gated delayed operation. The
     // local leg above still ran to drive the leader's RemoteLogManager physical deletion of remote
     // segments.
+    // A partition that this request classified as classic keeps the wait, even if the record that starts its
+    // switch arrived since: its followers still fetch, and they must learn the new log start offset.
     val (crossTierResults, classicResults) = localDeleteRecordsResults.partition { case (topicPartition, _) =>
-      _inklessMetadataView.isConsolidatingDisklessTopic(topicPartition.topic)
+      disklessStartOffsetPerPartition.contains(topicPartition) &&
+        _inklessMetadataView.isConsolidatingDisklessTopic(topicPartition.topic)
     }
 
     val crossTierResponseStatus = crossTierResults.map { case (topicPartition, result) =>
@@ -1939,9 +1990,28 @@ class ReplicaManager(val config: KafkaConfig,
   }
 
   /**
+   * Returns the offset that the local leg of a switched partition deletes up to when `requestedOffset`
+   * lies past the seal.
+   *
+   * A consolidating leader's local log holds `[seal, highWatermark)`, and consumer fetches are gated
+   * only by the local log start, so cutting at the seal would keep serving deleted records. The local
+   * log start can't pass the high watermark, so the result is capped there.
+   */
+  private def switchedLocalDeleteOffset(topicPartition: TopicPartition,
+                                        requestedOffset: Long,
+                                        classicToDisklessStartOffset: Long): Long = {
+    val localHighWatermark = getPartitionOrError(topicPartition).toOption
+      .flatMap(_.log)
+      .map(_.highWatermark)
+      .getOrElse(classicToDisklessStartOffset)
+    Math.max(classicToDisklessStartOffset, Math.min(requestedOffset, localHighWatermark))
+  }
+
+  /**
    * For every successfully-deleted consolidating diskless partition in `response`, advance the
    * control-plane cross-tier earliest (`remote_log_start_offset`) to the requested delete offset and
-   * return a replacement result whose low watermark is the stored value. `EARLIEST` is
+   * return a replacement result whose low watermark is the stored value. A delete below the current
+   * `EARLIEST` leaves it unchanged. `EARLIEST` is
    * `COALESCE(remote_log_start_offset, log_start_offset)`, so reporting the just-advanced (non-null)
    * `remote_log_start_offset` keeps the DeleteRecords low watermark and a subsequent
    * `ListOffsets(EARLIEST)` in agreement on every broker.
@@ -2561,8 +2631,10 @@ class ReplicaManager(val config: KafkaConfig,
                   data.preferredReadReplica,
                   data.isReassignmentFetch
                 )
-              } else
+              } else {
+                stampDisklessLeaderEpoch(tp.topicPartition, data.records)
                 tp -> data
+              }
           }
         }
       case None =>
@@ -2570,6 +2642,26 @@ class ReplicaManager(val config: KafkaConfig,
           error(s"Received diskless fetch request for topics ${fetchInfos.map(_._1.topic()).distinct.mkString(", ")} but diskless fetch handler is not available. " +
             s"Replying an empty response.")
         CompletableFuture.completedFuture(Seq.empty)
+    }
+  }
+
+  /**
+   * Sets the diskless leader epoch on the batches that a switched partition serves from diskless
+   * storage. Diskless produce writes every batch with leader epoch 0, which is also a classic leader
+   * epoch, so a position with that epoch can't be validated: `OffsetsForLeaderEpoch` can't tell a
+   * classic position from a diskless one. The consolidated local log carries the same epoch.
+   * Each fetch reads the batches into its own buffer, so the change stays in this response.
+   */
+  private def stampDisklessLeaderEpoch(topicPartition: TopicPartition, records: Records): Unit = {
+    val disklessLeaderEpoch = _inklessMetadataView.getDisklessLeaderEpoch(topicPartition)
+    if (disklessLeaderEpoch != PartitionRegistration.NO_DISKLESS_LEADER_EPOCH) {
+      records match {
+        case concatenated: ConcatenatedRecords =>
+          concatenated.batches().forEach(_.setPartitionLeaderEpoch(disklessLeaderEpoch))
+        case memory: MemoryRecords =>
+          memory.batches().forEach(_.setPartitionLeaderEpoch(disklessLeaderEpoch))
+        case _ =>
+      }
     }
   }
 
@@ -2613,6 +2705,15 @@ class ReplicaManager(val config: KafkaConfig,
         s"${Errors.OFFSET_NOT_AVAILABLE} until this replica can read the prefix; fetch offset $fetchOffset")
   }
 
+  /** Logs at most one line per [[ReplicaManager.PrefixDeferralLogGapMs]] for a classic epoch lookup that this replica defers. */
+  private def recordClassicEpochLookupDeferral(tp: TopicPartition, requestedEpoch: Int, seal: Long): Unit = {
+    val now = time.milliseconds
+    val lastMs = lastEpochLookupDeferralLogMs.get
+    if ((lastMs == 0L || now - lastMs >= PrefixDeferralLogGapMs) && lastEpochLookupDeferralLogMs.compareAndSet(lastMs, now))
+      info(s"Answering OffsetsForLeaderEpoch of $tp for classic epoch $requestedEpoch with ${Errors.NOT_LEADER_OR_FOLLOWER} " +
+        s"until this replica holds the classic prefix up to the seal $seal")
+  }
+
   /**
    * Create new FetchParams by scaling the maxBytes by a percentage.
    */
@@ -2622,14 +2723,6 @@ class ReplicaManager(val config: KafkaConfig,
       originalParams.isolation, originalParams.clientMetadata, originalParams.shareFetchRequest)
   }
 
-  /**
-   * Build the diskless supplement fetch requests for consolidating partitions whose local log
-   * read did not satisfy minBytes. For each tracked partition, computes the remaining byte budget
-   * (original maxBytes minus what the local read already returned) and emits a PartitionData
-   * starting where the local read left off. Partitions whose remaining budget is zero, or whose
-   * local read has not yet reached the local log end offset (the classic->diskless seal), are
-   * dropped — see the exhaustion guard below.
-   */
   private[server] def recordConsolidationSupplementIssued(): Unit = consolidationSupplementRate.mark()
   private[server] def recordConsolidationSupplementBytes(bytes: Long): Unit = consolidationSupplementBytesPerSec.mark(bytes)
   private[server] def recordConsolidationLocalBytes(bytes: Long): Unit = consolidationLocalBytesPerSec.mark(bytes)
@@ -2637,6 +2730,31 @@ class ReplicaManager(val config: KafkaConfig,
   private[server] def successfulSupplementBytes(data: Map[TopicIdPartition, FetchPartitionData]): Long =
     data.values.filter(_.error == Errors.NONE).map(_.records.sizeInBytes.toLong).sum
 
+  /**
+   * Walks `records` once and returns the last complete batch, plus whether the complete batches
+   * account for all of its bytes. The batch iterator drops a partial tail, so a mismatch means the
+   * read ended inside a batch.
+   */
+  private def scanLocalRead(records: Records): (Option[RecordBatch], Boolean) = {
+    var last: RecordBatch = null
+    var completeBytes = 0L
+    records.batches().forEach { b =>
+      last = b
+      completeBytes += b.sizeInBytes()
+    }
+    (Option(last), completeBytes == records.sizeInBytes)
+  }
+
+  /**
+   * Builds the diskless supplement fetch requests for consolidating partitions. For each tracked
+   * partition, computes the remaining byte budget (original maxBytes minus what the local read
+   * already returned) and emits a PartitionData starting where the local read stops. Partitions
+   * whose local read returned no complete batch, whose remaining budget is zero, whose local read
+   * hasn't reached the local log end offset (the classic->diskless seal), or whose local read was
+   * redirected elsewhere are dropped. The inline fetch path calls it only when the local reads
+   * fall short of minBytes. DelayedFetch.onComplete calls it on every completion without checking
+   * minBytes again.
+   */
   private[server] def buildConsolidationSupplementFetchInfos(
       supplements: Map[TopicIdPartition, Long],
       fetchInfos: Seq[(TopicIdPartition, PartitionData)],
@@ -2648,17 +2766,27 @@ class ReplicaManager(val config: KafkaConfig,
     fetchInfos.flatMap { case (tp, pd) =>
       supplements.get(tp).flatMap { logEndOffset =>
         val readResult = Option(logReadResultMap.get(tp))
-        val hasError = readResult.exists(_.error != Errors.NONE)
+        // A preferred read replica or a remote storage redirect means the local read did not serve this
+        // partition. The consumer switches replicas or waits for the remote read, so appending diskless
+        // records would put them after data it hasn't received.
+        val localReadUnusable = readResult.exists(r => r.error != Errors.NONE ||
+          r.preferredReadReplica.isPresent || r.info.delayedRemoteStorageFetch.isPresent)
         val alreadyRead = readResult.map(_.info.records.sizeInBytes).getOrElse(0)
         val remainingBytes = Math.max(pd.maxBytes - alreadyRead, 0)
-        // Start the supplement where the local read left off, not at logEndOffset.
-        // Diskless has the full range so it can serve from any offset. This avoids a gap
-        // when the local read stopped at a segment boundary before reaching logEndOffset.
-        val supplementStartOffset = readResult
-          .map(_.info.records.lastBatch())
-          .filter(_.isPresent)
-          .map(_.get().nextOffset())
-          .getOrElse(logEndOffset)
+        // The supplement continues the local read, so a read without a complete batch gets none. An
+        // empty read can come from an earlier partition using up the request byte budget, while the
+        // log still holds data at the fetch offset. Supplementing it would skip [fetchOffset, logEndOffset).
+        // Otherwise start where the local read stops. Diskless has the full range so it can serve from
+        // any offset. This avoids a gap when the local read stopped at a segment boundary.
+        // Scan the local read only when the cheap checks leave a supplement possible: the read must be
+        // usable, non-empty, and leave byte budget. For a file-backed read, each scan costs a channel
+        // read per batch.
+        val scan =
+          if (!localReadUnusable && alreadyRead > 0 && remainingBytes > 0) readResult.map(r => scanLocalRead(r.info.records))
+          else None
+        // A byte-limited local read can end inside a batch. The batch iterator drops that tail, so the
+        // start offset points at the partial batch's base offset while the merge still keeps its bytes.
+        // A partial batch is only safe as the last bytes of a response, so skip the supplement.
         // Only supplement once the local log is exhausted: the local read must have reached the
         // local log end offset, which for a frozen consolidating log equals the classic->diskless
         // seal. If it stopped at an earlier segment boundary (supplementStartOffset < logEndOffset),
@@ -2666,10 +2794,11 @@ class ReplicaManager(val config: KafkaConfig,
         // it would for any classic multi-segment lag. Supplementing from below the seal would stitch
         // the local prefix directly onto the diskless range (which starts at the seal) and silently
         // drop the committed range [supplementStartOffset, seal).
-        if (!hasError && remainingBytes > 0 && supplementStartOffset >= logEndOffset)
-          Some(tp -> new PartitionData(tp.topicId(), supplementStartOffset, pd.logStartOffset, remainingBytes, pd.currentLeaderEpoch, pd.lastFetchedEpoch))
-        else
-          None
+        scan match {
+          case Some((Some(lastBatch), true)) if lastBatch.nextOffset() >= logEndOffset =>
+            Some(tp -> new PartitionData(tp.topicId(), lastBatch.nextOffset(), pd.logStartOffset, remainingBytes, pd.currentLeaderEpoch, pd.lastFetchedEpoch))
+          case _ => None
+        }
       }
     }
   }
@@ -2833,10 +2962,9 @@ class ReplicaManager(val config: KafkaConfig,
                   disklessSwitchedPrefixMissingFetchRate.mark()
                 // Only a consumer read that starts inside the local log, at or above the seal, and
                 // reaches its end can take a supplement. Outside that window the anchor asks object
-                // storage for classic offsets, or an empty read passes the exhaustion guard in
-                // buildConsolidationSupplementFetchInfos. Below the seal, readFromLog refuses the
-                // local prefix, so an empty read there would anchor the supplement past records the
-                // consumer hasn't seen. A pending classic-to-diskless switch has no committed seal.
+                // storage for classic offsets. Below the seal, readFromLog doesn't serve the local
+                // prefix, so a supplement there would follow records the consumer never received.
+                // A pending classic-to-diskless switch has no committed seal.
                 if (inklessSharedState.isDefined &&
                   params.isFromConsumer &&
                   classicToDisklessStartOffset != PartitionRegistration.CLASSIC_TO_DISKLESS_SWITCH_PENDING &&
@@ -2890,9 +3018,16 @@ class ReplicaManager(val config: KafkaConfig,
                 case Right(partition) =>
                   try {
                     // Use the classic follower-read validation without returning any records.
+                    // In phase 2, local retention can move the local log start of the leader past the seal.
+                    // A leader that holds no local record from there on, such as an idle one, can't read at
+                    // the seal. A follower that rebuilt its log up to that offset would get
+                    // OFFSET_OUT_OF_RANGE on every fetch and never hand off to consolidation.
+                    val validationOffset = partition.log
+                      .map(log => math.max(classicToDisklessStartOffset, log.localLogStartOffset))
+                      .getOrElse(classicToDisklessStartOffset)
                     val fetchAtSeal = new PartitionData(
                       fetchPartitionData.topicId,
-                      classicToDisklessStartOffset,
+                      validationOffset,
                       fetchPartitionData.logStartOffset,
                       0,
                       fetchPartitionData.currentLeaderEpoch,
@@ -4397,7 +4532,40 @@ class ReplicaManager(val config: KafkaConfig,
       }
     }
 
-    def disklessOffsetForLeaderEpoch(topicPartition: TopicPartition, offsetForLeaderPartition: OffsetForLeaderPartition): () => EpochEndOffset = {
+    // While the classic-to-diskless switch is pending, the metadata routing sends clients to any alive ISR
+    // member. An in-sync follower answers too: its log holds every record below the leader's high
+    // watermark, and a consumer validates a position at or below that offset.
+    // A follower caches only the epochs of the batches it appends. It has no end offset for a later epoch,
+    // such as the leader epoch of the switch, and a consumer reads an undefined end offset as a truncation.
+    // The follower returns the retriable error for that epoch, as a replica outside the ISR does.
+    def pendingSwitchOffsetForLeaderEpoch(
+      topicPartition: TopicPartition,
+      offsetForLeaderPartition: OffsetForLeaderPartition
+    ): EpochEndOffset = {
+      val isInSyncFollower = _inklessMetadataView.isReplicaInIsr(topicPartition, config.brokerId) &&
+        !onlinePartition(topicPartition).exists(_.isLeader)
+      // A request from a replica fetcher gets the same relaxed check, as it does once the seal is committed.
+      // It can't reach the log of a follower: a fetcher sends its request with its leader epoch to the
+      // leader of that epoch, and `Partition` rejects a leader epoch that differs from its own.
+      val localResult = localOffsetForLeaderEpoch(
+        topicPartition,
+        offsetForLeaderPartition,
+        fetchOnlyFromLeader = !isInSyncFollower)
+      if (isInSyncFollower && localResult.errorCode == Errors.NONE.code &&
+          localResult.endOffset == OffsetsForLeaderEpochResponse.UNDEFINED_EPOCH_OFFSET) {
+        new EpochEndOffset()
+          .setPartition(topicPartition.partition)
+          .setErrorCode(Errors.NOT_LEADER_OR_FOLLOWER.code)
+      } else {
+        localResult
+      }
+    }
+
+    def disklessOffsetForLeaderEpoch(
+      topicPartition: TopicPartition,
+      offsetForLeaderPartition: OffsetForLeaderPartition,
+      minEndOffset: Long = OffsetsForLeaderEpochResponse.UNDEFINED_EPOCH_OFFSET
+    ): () => EpochEndOffset = {
       if (offsetForLeaderPartition.leaderEpoch == OffsetsForLeaderEpochResponse.UNDEFINED_EPOCH) {
         () => new EpochEndOffset()
           .setPartition(topicPartition.partition)
@@ -4424,7 +4592,7 @@ class ReplicaManager(val config: KafkaConfig,
                   epochEndOffset.exception().orElse(null))
               }
               val endOffset = epochEndOffset.timestampAndOffset()
-                .map[Long](_.offset)
+                .map[Long](timestampAndOffset => math.max(timestampAndOffset.offset, minEndOffset))
                 .orElse(OffsetsForLeaderEpochResponse.UNDEFINED_EPOCH_OFFSET)
               new EpochEndOffset()
                 .setPartition(topicPartition.partition)
@@ -4454,14 +4622,15 @@ class ReplicaManager(val config: KafkaConfig,
           _inklessMetadataView.getClassicToDisklessStartOffset(topicPartition) match {
             case PartitionRegistration.CLASSIC_TO_DISKLESS_SWITCH_PENDING =>
               // Switch is still in progress: only the classic log has authoritative epoch data.
-              () => localOffsetForLeaderEpoch(topicPartition, offsetForLeaderPartition)
+              () => pendingSwitchOffsetForLeaderEpoch(topicPartition, offsetForLeaderPartition)
 
             case PartitionRegistration.NO_CLASSIC_TO_DISKLESS_START_OFFSET =>
               disklessOffsetForLeaderEpoch(topicPartition, offsetForLeaderPartition)
 
             case classicToDisklessStartOffset if classicToDisklessStartOffset >= 0L =>
               // The classic prefix is sealed at the switch offset, so any replica with the
-              // complete local classic log can answer epoch lookups for that prefix.
+              // complete local classic log can answer epoch lookups for that prefix. No other
+              // replica answers them, the leader included.
               val hasCompleteLocalClassicPrefix = getPartition(topicPartition) match {
                 case HostedPartition.Online(partition) =>
                   partition.log.exists(_.highWatermark >= classicToDisklessStartOffset)
@@ -4472,13 +4641,52 @@ class ReplicaManager(val config: KafkaConfig,
                 offsetForLeaderPartition,
                 fetchOnlyFromLeader = !hasCompleteLocalClassicPrefix)
               val localError = Errors.forCode(localResult.errorCode)
+              // Every classic epoch is below the diskless leader epoch of the seal commit, and every
+              // diskless batch that a consumer fetches has that epoch or a later one. A partition
+              // that switched before the registration kept that epoch has only the current one.
+              val firstDisklessLeaderEpoch = _inklessMetadataView.getInitialDisklessLeaderEpoch(topicPartition) match {
+                case PartitionRegistration.NO_DISKLESS_LEADER_EPOCH => _inklessMetadataView.getDisklessLeaderEpoch(topicPartition)
+                case epoch => epoch
+              }
+              val requestedEpoch = offsetForLeaderPartition.leaderEpoch
+              val hasFirstDisklessLeaderEpoch = firstDisklessLeaderEpoch != PartitionRegistration.NO_DISKLESS_LEADER_EPOCH
+              val isDisklessEpoch = hasFirstDisklessLeaderEpoch && requestedEpoch >= firstDisklessLeaderEpoch
+              val isClassicEpoch = hasFirstDisklessLeaderEpoch && requestedEpoch < firstDisklessLeaderEpoch &&
+                requestedEpoch != OffsetsForLeaderEpochResponse.UNDEFINED_EPOCH
               if (localError != Errors.NONE) {
                 () => localResult
-              } else if (localResult.endOffset != OffsetsForLeaderEpochResponse.UNDEFINED_EPOCH_OFFSET && localResult.endOffset <= classicToDisklessStartOffset) {
+              } else if (isClassicEpoch && !hasCompleteLocalClassicPrefix) {
+                // In phase 2 a leader can start with a log that ends below the seal, such as an empty
+                // log on a reassigned replica, and consolidation rebuilds it from remote storage. Until
+                // then its leader epoch cache doesn't cover the classic prefix, and `makeLeader` maps
+                // the current leader epoch to its log end offset. A classic epoch would get an end
+                // offset below the seal, and a consumer at or below the seal would truncate. The
+                // consumer retries this error, as it does on a follower below the seal.
+                recordClassicEpochLookupDeferral(topicPartition, requestedEpoch, classicToDisklessStartOffset)
+                () => new EpochEndOffset()
+                  .setPartition(topicPartition.partition)
+                  .setErrorCode(Errors.NOT_LEADER_OR_FOLLOWER.code)
+              } else if (!isDisklessEpoch &&
+                  localResult.endOffset != OffsetsForLeaderEpochResponse.UNDEFINED_EPOCH_OFFSET &&
+                  localResult.endOffset <= classicToDisklessStartOffset) {
                 // The requested epoch ends at or before the switch point, so the classic log answers it completely.
                 () => localResult
+              } else if (isClassicEpoch) {
+                // A classic epoch ends at the seal at the latest. The local log has no end offset
+                // for it if no cached epoch is greater, as on a follower that appended no batch
+                // after the partition lost the records of that epoch. A classic tail past the seal
+                // puts the end offset past the seal. The diskless end offset would tell a consumer
+                // that read lost records to keep its position.
+                () => new EpochEndOffset()
+                  .setPartition(topicPartition.partition)
+                  .setErrorCode(Errors.NONE.code)
+                  .setLeaderEpoch(requestedEpoch)
+                  .setEndOffset(classicToDisklessStartOffset)
               } else {
-                disklessOffsetForLeaderEpoch(topicPartition, offsetForLeaderPartition)
+                // The classic log maps a diskless epoch to the seal, and a consumer past the seal
+                // would truncate to that offset. A control-plane placeholder row reports an end
+                // offset below the committed seal, so the seal is the floor.
+                disklessOffsetForLeaderEpoch(topicPartition, offsetForLeaderPartition, classicToDisklessStartOffset)
               }
 
             case invalidClassicToDisklessStartOffset =>

@@ -6,16 +6,20 @@ on:
   push:
     branches:
       - 'main'
-      - 'inkless-4.*'
+      # Match release branches (inkless-X.Y) only; release-prep and sync branches get CI from their PRs.
+      - 'inkless-[0-9]+.[0-9]+'
   pull_request:
-    types: [ opened, synchronize, ready_for_review, reopened ]
+    # Draft PRs already run the full workflow, so ready_for_review would re-run the same SHA.
+    types: [ opened, synchronize, reopened ]
+
+concurrency:
+  group: inkless-ci-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ startsWith(github.ref, 'refs/pull/') }}
 
 jobs:
   validate:
     runs-on: ubuntu-latest
     name: Compile and Check Java
-    outputs:
-      is-draft: ${{ steps.check-draft-pr.outputs.is-draft }}
     steps:
       - name: Env
         # Inkless: diverges from upstream. The push event of an upstream sync merge commit lists
@@ -26,12 +30,6 @@ jobs:
         run: printenv
         env:
           GITHUB_CONTEXT: ${{ toJson(github) }}
-      - name: Check for Draft PR
-        id: check-draft-pr
-        if: |
-          github.event_name == 'pull_request' && 
-          github.event.pull_request.draft
-        run: echo "is-draft=true" >> "$GITHUB_OUTPUT"
       - name: Checkout code
         uses: actions/checkout@v5
         with:
@@ -39,48 +37,25 @@ jobs:
       - name: Setup Python
         uses: ./.github/actions/setup-python
 
-      # Generate JOOQ classes with JDK 23 to include @SuppressWarnings("this-escape") annotations
-      - name: Setup JDK 23 for JOOQ generation
-        uses: actions/setup-java@v4
-        with:
-          distribution: temurin
-          java-version: 23
-
-      - name: Generate JOOQ classes
-        run: ./gradlew :storage:inkless:generateJooqClasses
-
-      - name: Verify JOOQ classes are up-to-date
-        run: |
-          if [[ -n $(git status -s -- storage/inkless/src/main/jooq) ]]; then
-            echo "JOOQ classes are not up-to-date with Flyway migrations:"
-            git status -s -- storage/inkless/src/main/jooq
-            git diff --stat -- storage/inkless/src/main/jooq
-            echo ""
-            echo "Please run 'make jooq' with JDK 23 and commit the changes"
-            exit 1
-          else
-            echo "JOOQ classes are up-to-date."
-          fi
-        shell: bash
-
-      # Switch to JDK 17 for compilation and validation
       - name: Setup Gradle
         uses: ./.github/actions/setup-gradle
         with:
           java-version: 17
-          gradle-cache-read-only: ${{ inputs.gradle-cache-read-only }}
-          gradle-cache-write-only: ${{ inputs.gradle-cache-write-only }}
+          # Only main writes Gradle caches; PRs read from main to stay within GitHub's 10 GB cache cap.
+          gradle-cache-read-only: ${{ github.ref != 'refs/heads/main' }}
+          gradle-cache-write-only: false
 
       - name: Compile and validate
-        env:
-          SCAN_ARG: ${{ inputs.is-public-fork && '--no-scan' || '--scan' }}
         # Gradle flags
         # --build-cache:  Let Gradle restore the build cache
         # --info:         For now, we'll generate lots of logs while setting up the GH Actions
-        # --scan:         Publish the build scan. This will only work on PRs from apache/kafka and trunk
-        # --no-scan:      For public fork PRs, we won't attempt to publish the scan
+        # --no-scan:      Validate does not upload a Develocity build scan
+        # -PcommitId, -PinklessTag: Keep the Git SHA out of version files and JARs so build-cache keys stay stable across commits
         run: |
-          ./gradlew --build-cache --info $SCAN_ARG check -x test -x generateJooqClasses
+          ./gradlew --build-cache --info --no-scan \
+            -PcommitId=xxxxxxxxxxxxxxxx \
+            -PinklessTag=unknown \
+            check -x test -x generateJooqClasses
 
       - name: Gen docs
         run: make docs
@@ -118,6 +93,37 @@ jobs:
       #   env:
       #     GITHUB_WORKSPACE: ${{ github.workspace }}
 
+  jooq-check:
+    runs-on: ubuntu-latest
+    name: Verify JOOQ classes
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      # Generate JOOQ classes with JDK 23 to include @SuppressWarnings("this-escape") annotations.
+      # Runs in its own job so validate starts with an empty ~/.gradle and restores caches cleanly.
+      - name: Setup Gradle
+        uses: ./.github/actions/setup-gradle
+        with:
+          java-version: 23
+          gradle-cache-read-only: true
+      - name: Generate JOOQ classes
+        run: ./gradlew --build-cache --no-scan :storage:inkless:generateJooqClasses
+      - name: Verify JOOQ classes are up-to-date
+        run: |
+          if [[ -n $(git status -s -- storage/inkless/src/main/jooq) ]]; then
+            echo "JOOQ classes are not up-to-date with Flyway migrations:"
+            git status -s -- storage/inkless/src/main/jooq
+            git diff --stat -- storage/inkless/src/main/jooq
+            echo ""
+            echo "Please run 'make jooq' with JDK 23 and commit the changes"
+            exit 1
+          else
+            echo "JOOQ classes are up-to-date."
+          fi
+        shell: bash
+
   inkless-version-tag:
     runs-on: ubuntu-latest
     name: Inkless version tag resolution
@@ -137,13 +143,17 @@ jobs:
         run: ./.github/scripts/test-inkless-tag.sh
 
   test:
-    needs: validate
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
       matrix:
         java: [ 17, 23 ]  # If we change these, make sure to adjust ci-complete.yml
-    name: JUnit tests Java ${{ matrix.java }}
+        shard:
+          - storage-inkless
+          - core-switch
+          - core-consolidation
+          - core-other-and-kafka
+    name: JUnit tests Java ${{ matrix.java }} (${{ matrix.shard }})
     steps:
       - name: Checkout code
         uses: actions/checkout@v5
@@ -155,8 +165,11 @@ jobs:
         uses: ./.github/actions/setup-gradle
         with:
           java-version: ${{ matrix.java }}
-          gradle-cache-read-only: ${{ inputs.gradle-cache-read-only }}
-          gradle-cache-write-only: ${{ inputs.gradle-cache-write-only }}
+          # Only main's core-other-and-kafka shard writes test caches (it covers all six tested
+          # modules); other shards and PRs stay read-only so cache-cleanup does not upload a
+          # separate ~500 MB gradle-dependencies archive per shard into the 10 GB repo cap.
+          gradle-cache-read-only: ${{ github.ref != 'refs/heads/main' || matrix.shard != 'core-other-and-kafka' }}
+          gradle-cache-write-only: false
           develocity-access-key: ${{ secrets.GE_ACCESS_TOKEN }}
       - name: Test
         # Gradle flags
@@ -167,15 +180,17 @@ jobs:
         # JOOQ classes are pre-committed with JDK 23, so no regeneration needed
         id: junit-test
         env:
-          TIMEOUT_MINUTES: 40
+          SHARD: ${{ matrix.shard }}
+          TIMEOUT_MINUTES: 30
           GRADLE_ARGS: >-
             --build-cache --no-scan
             -x generateJooqClasses
-            -PtestLoggingEvents=started,passed,skipped,failed 
-            -PmaxParallelForks=2 
-            -PmaxQuarantineTestRetries=3 -PmaxQuarantineTestRetryFailures=0 
-            -Pkafka.test.xml.output.dir=${{ matrix.java }}
+            -PtestLoggingEvents=started,passed,skipped,failed
+            -PmaxParallelForks=3
+            -PmaxQuarantineTestRetries=3 -PmaxQuarantineTestRetryFailures=0
+            -Pkafka.test.xml.output.dir=${{ matrix.java }}-${{ matrix.shard }}
             -PcommitId=xxxxxxxxxxxxxxxx
+            -PinklessTag=unknown
           # Inkless-owned tests run without retries so we catch our own flakiness.
           INKLESS_RETRY_ARGS: -PmaxTestRetries=0
           # Kafka-owned tests are retried to tolerate known upstream flakiness.
@@ -184,41 +199,68 @@ jobs:
         run: |
           set +e
           ./.github/scripts/thread-dump.sh &
-          # Wrap the whole chain in a single timeout so a hang in any suite is
+          # Wrap the shard in a single timeout so a hang in any suite is
           # killed and yields exit 124, which triggers the thread-dump upload.
-          timeout ${TIMEOUT_MINUTES}m bash -c '
-          # Inkless-owned tests (no retries)
-          ./gradlew ${GRADLE_ARGS} ${INKLESS_RETRY_ARGS} :storage:inkless:test :storage:inkless:integrationTest && \
-          ./gradlew ${GRADLE_ARGS} ${INKLESS_RETRY_ARGS} :core:test \
-            --tests "*Inkless*" --tests "*Diskless*" \
-            --tests "io.aiven.inkless.*" && \
-          ./gradlew ${GRADLE_ARGS} ${KAFKA_RETRY_ARGS} :metadata:test \
-            --tests "org.apache.kafka.controller.*" \
-            --tests "org.apache.kafka.metadata.PartitionRegistrationTest" \
-            --tests "org.apache.kafka.image.TopicsImageTest" && \
-          ./gradlew ${GRADLE_ARGS} ${KAFKA_RETRY_ARGS} :core:test \
-            --tests "kafka.log.LogConfigTest" \
-            --tests "kafka.server.KafkaConfigTest" \
-            --tests "kafka.server.ReplicaManagerTest" \
-            --tests "kafka.server.KafkaApisTest" \
-            --tests "kafka.cluster.PartitionTest" \
-            --tests "kafka.server.AbstractFetcherThreadTest" \
-            --tests "kafka.server.DynamicBrokerConfigTest" \
-            --tests "kafka.server.DynamicConfigChangeTest" \
-            --tests "kafka.server.ReplicaFetcherThreadTest" \
-            --tests "kafka.server.metadata.BrokerMetadataPublisherTest" \
-            --tests "kafka.server.ControllerApisTest" \
-            --tests "kafka.server.ControllerConfigurationValidatorTest" \
-            --tests "kafka.server.DelayedFetchTest" \
-            --tests "kafka.server.RequestQuotaTest" && \
-          ./gradlew ${GRADLE_ARGS} ${KAFKA_RETRY_ARGS} :clients:test \
-            --tests "org.apache.kafka.common.requests.RequestResponseTest" \
-            --tests "org.apache.kafka.common.utils.FlattenedIteratorTest" && \
-          ./gradlew ${GRADLE_ARGS} ${KAFKA_RETRY_ARGS} :storage:test \
-            --tests "org.apache.kafka.storage.log.metrics.BrokerTopicMetricsTest" \
-            --tests "org.apache.kafka.storage.log.metrics.BrokerTopicStatsTest" && \
-          ./gradlew ${GRADLE_ARGS} ${KAFKA_RETRY_ARGS} :server:test \
-            --tests "org.apache.kafka.network.RequestConvertToJsonTest"
+          timeout ${TIMEOUT_MINUTES}m bash -e -c '
+          case "$SHARD" in
+            storage-inkless)
+              # :storage:inkless:test runs all junit-jupiter and jqwik tests (including @Tag("integration")),
+              # excluding only @Tag("benchmark").
+              ./gradlew ${GRADLE_ARGS} ${INKLESS_RETRY_ARGS} :storage:inkless:test
+              ;;
+            core-switch)
+              ./gradlew ${GRADLE_ARGS} ${INKLESS_RETRY_ARGS} :core:test \
+                --tests "kafka.server.InklessTopicTypeSwitcherClusterTest" \
+                --tests "kafka.server.ClassicToDisklessSwitchLastKnownLeaderClusterTest"
+              ;;
+            core-consolidation)
+              ./gradlew ${GRADLE_ARGS} ${INKLESS_RETRY_ARGS} :core:test \
+                --tests "kafka.server.InklessConsolidatedDisklessTopicsTest" \
+                --tests "kafka.server.InklessUntieredDisklessMigrationTest"
+              ;;
+            core-other-and-kafka)
+              # Catch-all for remaining Inkless/Diskless tests in :core so new test classes
+              # always run without requiring a workflow edit.
+              ./gradlew ${GRADLE_ARGS} ${INKLESS_RETRY_ARGS} :core:test \
+                --tests "*Inkless*" --tests "*Diskless*" \
+                --tests "io.aiven.inkless.*" \
+                -PexcludeTests="**/InklessTopicTypeSwitcherClusterTest*.class,**/ClassicToDisklessSwitchLastKnownLeaderClusterTest*.class,**/InklessConsolidatedDisklessTopicsTest*.class,**/InklessUntieredDisklessMigrationTest*.class"
+              # Bound workers and forks so five subproject test tasks stay within 16 GB RAM.
+              ./gradlew ${GRADLE_ARGS} ${KAFKA_RETRY_ARGS} \
+                -PmaxParallelForks=2 --max-workers=2 \
+                :metadata:test \
+                  --tests "org.apache.kafka.controller.*" \
+                  --tests "org.apache.kafka.metadata.PartitionRegistrationTest" \
+                  --tests "org.apache.kafka.image.TopicsImageTest" \
+                :core:test \
+                  --tests "kafka.log.LogConfigTest" \
+                  --tests "kafka.server.KafkaConfigTest" \
+                  --tests "kafka.server.ReplicaManagerTest" \
+                  --tests "kafka.server.KafkaApisTest" \
+                  --tests "kafka.cluster.PartitionTest" \
+                  --tests "kafka.server.AbstractFetcherThreadTest" \
+                  --tests "kafka.server.DynamicBrokerConfigTest" \
+                  --tests "kafka.server.DynamicConfigChangeTest" \
+                  --tests "kafka.server.ReplicaFetcherThreadTest" \
+                  --tests "kafka.server.metadata.BrokerMetadataPublisherTest" \
+                  --tests "kafka.server.ControllerApisTest" \
+                  --tests "kafka.server.ControllerConfigurationValidatorTest" \
+                  --tests "kafka.server.DelayedFetchTest" \
+                  --tests "kafka.server.RequestQuotaTest" \
+                :clients:test \
+                  --tests "org.apache.kafka.common.requests.RequestResponseTest" \
+                  --tests "org.apache.kafka.common.utils.FlattenedIteratorTest" \
+                :storage:test \
+                  --tests "org.apache.kafka.storage.log.metrics.BrokerTopicMetricsTest" \
+                  --tests "org.apache.kafka.storage.log.metrics.BrokerTopicStatsTest" \
+                :server:test \
+                  --tests "org.apache.kafka.network.RequestConvertToJsonTest"
+              ;;
+            *)
+              echo "Unknown shard: $SHARD"
+              exit 1
+              ;;
+          esac
           '
           exitcode="$?"
           if [ "$exitcode" -eq 124 ]; then
@@ -234,7 +276,7 @@ jobs:
         uses: actions/upload-artifact@v4
         id: junit-upload-artifact
         with:
-          name: junit-reports-${{ matrix.java }}
+          name: junit-reports-${{ matrix.java }}-${{ matrix.shard }}
           path: |
             **/build/reports/tests/*
           compression-level: 9
@@ -242,7 +284,7 @@ jobs:
       - name: Archive JUnit XML
         uses: actions/upload-artifact@v4
         with:
-          name: junit-xml-${{ matrix.java }}
+          name: junit-xml-${{ matrix.java }}-${{ matrix.shard }}
           path: |
             build/junit-xml/**/*.xml
           compression-level: 9
@@ -252,7 +294,7 @@ jobs:
         if: always() && ( steps.junit-test.outputs.exitcode == '124' )
         uses: actions/upload-artifact@v4
         with:
-          name: junit-thread-dumps-${{ matrix.java }}
+          name: junit-thread-dumps-${{ matrix.java }}-${{ matrix.shard }}
           path: |
             thread-dumps/*
           compression-level: 9
@@ -297,8 +339,25 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: build-scan-test-${{ matrix.java }}
+          name: build-scan-test-${{ matrix.java }}-${{ matrix.shard }}
           path: ~/.gradle/build-scan-data
           compression-level: 9
           if-no-files-found: ignore
 
+  # Single check for branch rules: it reports one fixed name, whatever the test matrix is.
+  result:
+    name: Inkless CI result
+    if: always()
+    needs: [ validate, jooq-check, inkless-version-tag, test ]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check the results of the required jobs
+        env:
+          NEEDS: ${{ toJson(needs) }}
+        run: |
+          echo "$NEEDS" | jq -r 'to_entries[] | "\(.key): \(.value.result)"'
+          failed=$(echo "$NEEDS" | jq -r 'to_entries[] | select(.value.result != "success") | .key' | paste -sd ' ' -)
+          if [[ -n "$failed" ]]; then
+            echo "::error::Required jobs did not succeed: $failed"
+            exit 1
+          fi
