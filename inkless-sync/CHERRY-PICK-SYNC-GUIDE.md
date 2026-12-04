@@ -44,6 +44,12 @@ Run the consistency check to see which commits are missing:
 
 This uses `--first-parent` on main to identify commits landed directly via PR (squash-merged), excluding upstream content brought in via merge commits. Commits are matched to the release branch by PR number (`(#NNN)` pattern).
 
+The check misses Inkless fixes that reach `main` on a sync branch, inside an upstream sync merge. To find them, list the commits of each sync merge in the range that aren't in `apache/kafka`, and skip the `sync(...)` commits that adapt `main` to upstream. The 0.53 round found `ca375e2131` in the sync merge #897 this way:
+
+```bash
+git log --oneline --no-merges <merge>^1..<merge>^2 --not apache/trunk | grep -v ' sync('
+```
+
 To also see old commits that were intentionally skipped:
 
 ```bash
@@ -309,13 +315,16 @@ Fix compilation errors, then either amend the cherry-pick or create a separate `
 
 ### Known adaptations by branch
 
-Main is at the Kafka 4.3 branch point. Each release branch differs from main in a few places that recur on every round. The full conflict history is in `inkless-sync/sessions/`.
+Main is at the Kafka 4.4 branch point. Each release branch differs from main in a few places that recur on every round. The full conflict history is in `inkless-sync/sessions/`.
 
 - **All branches**: build and test 4.1 with JDK 17. Gradle 8.14 does not run on Java 25. Do not commit the jOOQ sources that the 4.1 build rewrites.
-- **4.3**: `QuorumController#createTopics` takes a `boolean forwarded` argument, and `MetadataDelta` has only `MetadataDelta.Builder`. Tests written on main use the old forms.
+- **4.4**: the branch starts from main at the 4.4 branch point and adds the upstream 4.4.0 merge. Picks from main apply without adaptation.
+- **4.3**: `kafka.server.ReplicaManager` is too big for SpotBugs, so `gradle/spotbugs-exclude.xml` excludes it as on 4.1.
 - **4.2 and 4.1**: the reconfigurable broker config sets live in the Scala `DynamicBrokerConfig`. A change to the Java `DynamicBrokerConfig` on main needs a port. `BrokerReconfigurable#reconfigurableConfigs` returns a Scala `Set`.
 - **4.2 and 4.1**: the metadata cache is the Scala `KRaftMetadataCache`. A change to the Java `KRaftMetadataCache` on main needs a port.
 - **4.2 and 4.1**: `PartitionChangeBuilder` takes the ELR flag through `setEligibleLeaderReplicasEnabled`. `RecordBatch` is in `org.apache.kafka.common.record`.
+- **4.2 and 4.1**: `QuorumController#createTopics` and the `ConfigurationControlManager` alter methods don't take a `boolean forwarded` argument. Controller tests written on main pass `forwarded`, so drop that argument when picking to 4.2 and 4.1.
+- **4.2 and 4.1**: a reassignment completes only when every target replica is in the ISR, because KAFKA-19975 isn't on these branches. A controller test from main that completes a reassignment through the adding replicas alone needs all target replicas in the ISR.
 - **4.1**: app-info metrics have no client-id tag. `OffsetSpec.earliestPendingUpload` does not exist. Controller tests use `LocalLogManagerTestEnv`. `RequestConvertToJson` uses the old `switch` style.
 - **Test conflicts**: a conflict hunk in a large test file can pull in an unrelated main-only test. Keep only the tests the commit adds.
 
@@ -351,7 +360,7 @@ I need to cherry-pick inkless commits from main to a release branch.
 ## Steps
 
 1. Run `./inkless-sync/branch-consistency.sh inkless-4.1 --missing` to find missing commits
-2. Create session file from inkless-sync/CHERRY-PICK-SESSION-TEMPLATE.md
+2. Create session file from inkless-sync/CHERRY-PICK-SESSION-TEMPLATE.md. In its commit table, record the hash of each commit on main, not the hash of its cherry-pick on the release branch
 3. Present each commit for approval before cherry-picking
 4. Resolve conflicts following inkless-sync/CHERRY-PICK-SYNC-GUIDE.md
 5. Compile after each cherry-pick: `./gradlew :storage:inkless:compileJava :core:compileScala`

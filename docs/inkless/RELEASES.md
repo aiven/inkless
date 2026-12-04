@@ -97,6 +97,7 @@ current Inkless version and add the tag to the published release. See
 
 | Kafka version | Branch        |
 |---------------|---------------|
+| 4.4           | `inkless-4.4` |
 | 4.3           | `inkless-4.3` |
 | 4.2           | `inkless-4.2` |
 | 4.1           | `inkless-4.1` |
