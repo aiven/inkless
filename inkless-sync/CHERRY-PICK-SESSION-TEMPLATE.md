@@ -13,6 +13,8 @@
 
 List commits in main branch order (oldest first). Exclude commits not applicable to the release branch (e.g., version bumps).
 
+In the `Hash` column, record the hash of the commit on `main`, as `branch-consistency.sh --missing` prints it. Don't record the hash of the cherry-pick on the release branch: `git cherry-pick` creates a new hash, and a rebase of the release-prep branch changes it again.
+
 | # | Hash | PR | Subject | Status |
 |---|------|-----|---------|--------|
 | 1 | | # | | Pending |
