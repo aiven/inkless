@@ -42,6 +42,7 @@ import org.mockito.Spy;
 import org.mockito.junit.jupiter.MockitoExtension;
 import org.mockito.junit.jupiter.MockitoSettings;
 import org.mockito.quality.Strictness;
+import org.slf4j.Logger;
 
 import java.io.IOException;
 import java.nio.ByteBuffer;
@@ -73,6 +74,7 @@ import io.aiven.inkless.control_plane.ControlPlaneUnavailableException;
 import io.aiven.inkless.control_plane.FindBatchRequest;
 import io.aiven.inkless.control_plane.FindBatchResponse;
 import io.aiven.inkless.generated.FileExtent;
+import io.aiven.inkless.storage_backend.common.KeyNotFoundException;
 import io.aiven.inkless.storage_backend.common.ObjectFetcher;
 import io.aiven.inkless.storage_backend.common.StorageBackend;
 import io.aiven.inkless.storage_backend.common.StorageBackendException;
@@ -85,6 +87,8 @@ import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyInt;
 import static org.mockito.ArgumentMatchers.anyList;
 import static org.mockito.ArgumentMatchers.anyLong;
+import static org.mockito.ArgumentMatchers.anyString;
+import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.atLeastOnce;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
@@ -150,7 +154,8 @@ public class ReaderTest {
             final List<FetchPlanner.FetchRequestWithFuture> requestsWithFutures
         ) {
             return Reader.allOfFileExtents(
-                requestsWithFutures, time, fetchMetrics, new Reader.InFlightObjectBytes(fetchMetrics));
+                requestsWithFutures, time, fetchMetrics, new Reader.InFlightObjectBytes(fetchMetrics),
+                new Reader.FailedReadLog(time, mock(Logger.class)));
         }
 
         /**
@@ -817,11 +822,11 @@ public class ReaderTest {
 
         /**
          * Tests that FileFetchException is properly handled with partial failure support.
-         * With partial failure handling, exceptions are caught and converted to empty FileExtents,
+         * With partial failure handling, exceptions are caught and converted to Failure results,
          * resulting in KAFKA_STORAGE_ERROR responses that allow consumers to retry.
          * <p>
-         * Exception flow: StorageBackendException -> FileFetchException -> caught by allOfFileExtents
-         * -> empty FileExtent -> KAFKA_STORAGE_ERROR
+         * Exception flow: StorageBackendException -> FileFetchException -> allOfFileExtents counts and logs it
+         * -> Failure -> KAFKA_STORAGE_ERROR
          */
         @Test
         public void testFileFetchException() throws Exception {
@@ -845,13 +850,11 @@ public class ReaderTest {
                 assertThat(data.error).isEqualTo(Errors.KAFKA_STORAGE_ERROR);
                 assertThat(data.records.records()).isEmpty();
 
-                // Verify metrics are properly recorded
-                // Note: fileFetchFailed() is not called with partial failure handling.
-                // Individual failures are handled gracefully and don't trigger failure metrics.
-                // This is intentional - only complete fetch failures trigger fetchFailed().
+                // The request as a whole succeeds, so FileFetchErrorRate counts the failed extent and
+                // FetchErrorRate stays flat.
+                verify(fetchMetrics).fileFetchFailed();
                 verify(fetchMetrics, never()).fetchFailed();
                 verify(fetchMetrics, never()).findBatchesFailed();
-                verify(fetchMetrics, never()).fileFetchFailed();
                 verify(fetchMetrics).fetchCompleted(any());
             }
         }
@@ -931,6 +934,67 @@ public class ReaderTest {
                 verify(fetchMetrics, never()).fileFetchFailed();
                 verify(fetchMetrics).fetchCompleted(any());
             }
+        }
+    }
+
+    @Nested
+    class FailedReadLogTests {
+        private final Logger logger = mock(Logger.class);
+        private final Reader.FailedReadLog log = new Reader.FailedReadLog(time, logger);
+        private final FetchPlanner.ObjectFetchRequest laggingRequest = new FetchPlanner.ObjectFetchRequest(
+            PlainObjectKey.create("", "lost-object"), new ByteRange(100, 50), 0L, true);
+        // The chain a deleted S3 object produces on the fetch path.
+        private final RuntimeException noSuchKey = new RuntimeException("The specified key does not exist.");
+        private final Throwable notFound = new CompletionException(new FileFetchException(
+            new KeyNotFoundException(mock(StorageBackend.class), PlainObjectKey.create("", "lost-object"), noSuchKey)));
+
+        @Test
+        public void testWarnsWithTheObjectRangePathAndRootCause() {
+            log.log(laggingRequest, true, notFound);
+
+            assertThat(warnings(1).get(0))
+                .contains("lost-object", "offset=100", "size=50", "path=lagging", "cache=bypassed",
+                    noSuchKey.toString(), "KAFKA_STORAGE_ERROR")
+                .doesNotContain("weren't logged");
+        }
+
+        @Test
+        public void testWarnsOncePerIntervalAndCountsWhatItSkipped() {
+            for (int i = 0; i < 3; i++) {
+                log.log(laggingRequest, true, notFound);
+            }
+            assertThat(warnings(1)).hasSize(1);
+
+            time.sleep(Reader.FailedReadLog.WARN_INTERVAL_MS);
+            log.log(laggingRequest, true, new RejectedExecutionException("queue full"));
+
+            assertThat(warnings(2).get(1)).contains("queue full", "2 more failed reads weren't logged");
+        }
+
+        @Test
+        public void testLogsTheStackTraceOnlyAtDebug() {
+            log.log(laggingRequest, true, notFound);
+            verify(logger, never()).debug(anyString(), any(Throwable.class));
+
+            when(logger.isDebugEnabled()).thenReturn(true);
+            log.log(laggingRequest, true, notFound);
+            verify(logger).debug(anyString(), eq(notFound));
+        }
+
+        @Test
+        public void testStopsOnACyclicCauseChain() {
+            final RuntimeException first = new RuntimeException("first");
+            first.initCause(new RuntimeException("second", first));
+
+            log.log(laggingRequest, false, first);
+
+            assertThat(warnings(1).get(0)).contains("path=lagging", "cache=used");
+        }
+
+        private List<String> warnings(final int expected) {
+            final ArgumentCaptor<String> messages = ArgumentCaptor.forClass(String.class);
+            verify(logger, times(expected)).warn(messages.capture());
+            return messages.getAllValues();
         }
     }
 
