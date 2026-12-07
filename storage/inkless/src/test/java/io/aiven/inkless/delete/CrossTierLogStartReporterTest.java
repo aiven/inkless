@@ -20,6 +20,7 @@ package io.aiven.inkless.delete;
 import org.apache.kafka.common.TopicIdPartition;
 import org.apache.kafka.common.TopicPartition;
 import org.apache.kafka.common.Uuid;
+import org.apache.kafka.common.errors.RetriableException;
 
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -42,7 +43,9 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyLong;
+import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
@@ -177,6 +180,80 @@ class CrossTierLogStartReporterTest {
         reporter.run();
 
         assertThat(reporter.pendingView()).containsExactly(java.util.Map.entry(TIDP0, 50L));
+    }
+
+    @Test
+    void reportReturnsAfterTheControlPlaneStoresTheValue() {
+        asConsolidatingDiskless();
+        when(controlPlane.advanceCrossTierLogStartOffset(any()))
+            .thenReturn(List.of(AdvanceCrossTierLogStartOffsetResponse.success(50)));
+
+        reporter.report(TP0, 50);
+
+        verify(controlPlane).advanceCrossTierLogStartOffset(
+            List.of(new AdvanceCrossTierLogStartOffsetRequest(TOPIC_ID, 0, 50)));
+        verify(cache).put(TIDP0, 50L);
+        assertThat(reporter.pendingView()).isEmpty();
+    }
+
+    @Test
+    void reportSkipsWhatEnqueueSkips() {
+        when(metadataView.isConsolidatingDisklessTopic(TOPIC)).thenReturn(false);
+
+        reporter.report(TP0, 50);
+        reporter.report(TP0, -1);
+
+        verifyNoInteractions(controlPlane);
+    }
+
+    @Test
+    void reportSkipsNonAdvancingValue() {
+        asConsolidatingDiskless();
+        when(controlPlane.advanceCrossTierLogStartOffset(any()))
+            .thenReturn(List.of(AdvanceCrossTierLogStartOffsetResponse.success(50)));
+
+        reporter.report(TP0, 50);
+        reporter.report(TP0, 40);
+
+        verify(controlPlane, times(1)).advanceCrossTierLogStartOffset(any());
+    }
+
+    @Test
+    void reportThrowsRetriableAndKeepsTheValueUnreportedOnControlPlaneFailure() {
+        asConsolidatingDiskless();
+        when(controlPlane.advanceCrossTierLogStartOffset(any()))
+            .thenThrow(new ControlPlaneUnavailableException("down"));
+
+        assertThrows(RetriableException.class, () -> reporter.report(TP0, 50));
+
+        verify(cache, never()).put(any(), anyLong());
+        // The caller retries, so the value must not count as reported.
+        doReturn(List.of(AdvanceCrossTierLogStartOffsetResponse.success(50)))
+            .when(controlPlane).advanceCrossTierLogStartOffset(any());
+        reporter.report(TP0, 50);
+        verify(cache).put(TIDP0, 50L);
+    }
+
+    @Test
+    void reportThrowsOnErrorResponse() {
+        asConsolidatingDiskless();
+        when(controlPlane.advanceCrossTierLogStartOffset(any()))
+            .thenReturn(List.of(new AdvanceCrossTierLogStartOffsetResponse(
+                org.apache.kafka.common.protocol.Errors.UNKNOWN_SERVER_ERROR, AdvanceCrossTierLogStartOffsetResponse.NO_OFFSET)));
+
+        assertThrows(RetriableException.class, () -> reporter.report(TP0, 50));
+
+        verify(cache, never()).put(any(), anyLong());
+    }
+
+    @Test
+    void reportThrowsOnUnknownTopicOrPartition() {
+        asConsolidatingDiskless();
+        when(controlPlane.advanceCrossTierLogStartOffset(any()))
+            .thenReturn(List.of(new AdvanceCrossTierLogStartOffsetResponse(
+                org.apache.kafka.common.protocol.Errors.UNKNOWN_TOPIC_OR_PARTITION, AdvanceCrossTierLogStartOffsetResponse.NO_OFFSET)));
+
+        assertThrows(RetriableException.class, () -> reporter.report(TP0, 50));
     }
 
     @Test

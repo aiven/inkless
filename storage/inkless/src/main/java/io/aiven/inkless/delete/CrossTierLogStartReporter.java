@@ -20,6 +20,8 @@ package io.aiven.inkless.delete;
 import org.apache.kafka.common.TopicIdPartition;
 import org.apache.kafka.common.TopicPartition;
 import org.apache.kafka.common.Uuid;
+import org.apache.kafka.common.errors.RetriableException;
+import org.apache.kafka.common.protocol.Errors;
 
 import com.github.benmanes.caffeine.cache.Cache;
 import com.github.benmanes.caffeine.cache.Caffeine;
@@ -52,9 +54,13 @@ import io.aiven.inkless.control_plane.MetadataView;
  * would return a stale offset. This reporter persists the leader's observation in the control plane
  * so that any broker can serve the correct value (see {@code advanceCrossTierLogStartOffset}).
  *
- * <p>Updates are buffered and flushed periodically (via {@link #run()}), coalescing all pending
- * partitions into a single control-plane call. Only strictly-advancing values are reported, since
- * remote retention is monotonic and the control plane stores the value forward-only.
+ * <p>The {@code RemoteLogManager} callback reports synchronously through {@link #report}, before
+ * the {@code RemoteLogManager} deletes the expired remote segments. The reporter skips values that
+ * don't strictly advance, since remote retention is monotonic and the control plane stores the
+ * value forward-only.
+ *
+ * <p>Production code doesn't call the buffered {@link #enqueue} path, which {@link #run()} flushes
+ * periodically and {@link #close()} flushes on shutdown.
  */
 public class CrossTierLogStartReporter implements Runnable, Closeable {
     private static final Logger LOGGER = LoggerFactory.getLogger(CrossTierLogStartReporter.class);
@@ -94,32 +100,107 @@ public class CrossTierLogStartReporter implements Runnable, Closeable {
      * Buffers a cross-tier log start offset observed on this broker (the partition's classic leader).
      *
      * <p>No-op unless the topic is a consolidating diskless topic and the value strictly advances the
-     * last reported offset. Safe to call from the {@code RemoteLogManager} callback thread.
+     * last reported offset. The next {@link #run()} or {@link #close()} flushes the buffered value. A
+     * caller that deletes data based on the value must use {@link #report} instead.
      */
     public void enqueue(final TopicPartition topicPartition, final long remoteLogStartOffset) {
-        // A negative value means the earliest is unknown. 0 is a valid cross-tier earliest, so it passes through.
-        // The control plane never stores a first value below the log start, so a report of 0 can't move EARLIEST
-        // below it.
-        if (remoteLogStartOffset < 0) {
-            return;
-        }
-        final String topic = topicPartition.topic();
-        if (!metadataView.isConsolidatingDisklessTopic(topic)) {
-            return;
-        }
-        final Uuid topicId = metadataView.getTopicId(topic);
-        if (topicId == null || topicId.equals(Uuid.ZERO_UUID)) {
-            return;
-        }
-        final TopicIdPartition tidp = new TopicIdPartition(topicId, topicPartition.partition(), topic);
-
-        final Long last = lastReported.getIfPresent(tidp);
-        if (last != null && remoteLogStartOffset <= last) {
+        final TopicIdPartition tidp = reportable(topicPartition, remoteLogStartOffset);
+        if (tidp == null) {
             return;
         }
         pending.merge(tidp, remoteLogStartOffset, Math::max);
         if (periodicFlushStopped) {
             flushQuietly();
+        }
+    }
+
+    /**
+     * Reports a cross-tier log start offset to the control plane and returns after the control
+     * plane stores it.
+     *
+     * <p>Call this before an irreversible step, such as deleting remote segments, so that a crash or
+     * a control-plane outage can't lose the report. Skips the values that {@link #enqueue} skips.
+     *
+     * @throws CrossTierLogStartReportException if the control plane call fails or rejects the report.
+     *         The caller must not take the irreversible step and can retry later.
+     */
+    public void report(final TopicPartition topicPartition, final long remoteLogStartOffset) {
+        final TopicIdPartition tidp = reportable(topicPartition, remoteLogStartOffset);
+        if (tidp == null) {
+            return;
+        }
+        final AdvanceCrossTierLogStartOffsetResponse response;
+        try {
+            response = controlPlane.advanceCrossTierLogStartOffset(
+                List.of(new AdvanceCrossTierLogStartOffsetRequest(tidp.topicId(), tidp.partition(), remoteLogStartOffset))
+            ).get(0);
+        } catch (final Exception e) {
+            metrics.recordReportError();
+            // The caller already sees an unavailable control plane as a retriable exception, so only other failures warn.
+            if (!(e instanceof ControlPlaneUnavailableException)) {
+                LOGGER.warn("Failed to report cross-tier log start offset {} for {}", remoteLogStartOffset, tidp, e);
+            }
+            throw new CrossTierLogStartReportException(
+                "Failed to report cross-tier log start offset " + remoteLogStartOffset + " for " + tidp, e);
+        }
+        if (response.errors() != Errors.NONE) {
+            if (response.errors() == Errors.UNKNOWN_TOPIC_OR_PARTITION) {
+                lastReported.invalidate(tidp);
+                LOGGER.debug("Cross-tier log start offset report for {} returned unknown topic or partition", tidp);
+            } else {
+                LOGGER.warn("Cross-tier log start offset report for {} returned error: {}", tidp, response.errors());
+            }
+            metrics.recordReportError();
+            throw new CrossTierLogStartReportException(
+                "Cross-tier log start offset report for " + tidp + " returned error: " + response.errors(), null);
+        }
+        recordAccepted(tidp, response.remoteLogStartOffset());
+    }
+
+    /**
+     * Returns the partition to report for, or null to skip the report. The method skips an unknown
+     * value, a topic that isn't consolidating, an unresolved topic id, and a value that doesn't
+     * advance the last reported offset.
+     */
+    private TopicIdPartition reportable(final TopicPartition topicPartition, final long remoteLogStartOffset) {
+        // A negative value means the earliest is unknown. 0 is a valid cross-tier earliest, so it passes through.
+        // The control plane never stores a first value below the log start, so a report of 0 can't move EARLIEST
+        // below it.
+        if (remoteLogStartOffset < 0) {
+            return null;
+        }
+        final String topic = topicPartition.topic();
+        if (!metadataView.isConsolidatingDisklessTopic(topic)) {
+            return null;
+        }
+        final Uuid topicId = metadataView.getTopicId(topic);
+        if (topicId == null || topicId.equals(Uuid.ZERO_UUID)) {
+            return null;
+        }
+        final TopicIdPartition tidp = new TopicIdPartition(topicId, topicPartition.partition(), topic);
+        final Long last = lastReported.getIfPresent(tidp);
+        if (last != null && remoteLogStartOffset <= last) {
+            return null;
+        }
+        return tidp;
+    }
+
+    private void recordAccepted(final TopicIdPartition tidp, final long stored) {
+        lastReported.asMap().merge(tidp, stored, Math::max);
+        // Write-through: keep the leader's local read path from re-querying the control plane.
+        crossTierLogStartCache.put(tidp, stored);
+        metrics.recordPartitionReported();
+        LOGGER.trace("Reported cross-tier log start offset for {}: stored={}", tidp, stored);
+    }
+
+    /**
+     * Signals that the control plane didn't store a synchronous report. It extends
+     * {@link RetriableException} so the {@code RemoteLogManager} task logs it at debug and retries on
+     * its next run.
+     */
+    public static class CrossTierLogStartReportException extends RetriableException {
+        public CrossTierLogStartReportException(final String message, final Throwable cause) {
+            super(message, cause);
         }
     }
 
@@ -177,14 +258,7 @@ public class CrossTierLogStartReporter implements Runnable, Closeable {
             final TopicIdPartition tidp = partitions.get(i);
             final AdvanceCrossTierLogStartOffsetResponse response = responses.get(i);
             switch (response.errors()) {
-                case NONE -> {
-                    final long stored = response.remoteLogStartOffset();
-                    lastReported.asMap().merge(tidp, stored, Math::max);
-                    // Write-through: keep the leader's local read path from re-querying the control plane.
-                    crossTierLogStartCache.put(tidp, stored);
-                    metrics.recordPartitionReported();
-                    LOGGER.trace("Reported cross-tier log start offset for {}: stored={}", tidp, stored);
-                }
+                case NONE -> recordAccepted(tidp, response.remoteLogStartOffset());
                 case UNKNOWN_TOPIC_OR_PARTITION -> {
                     // Topic/partition gone (e.g. deleted); stop tracking it.
                     lastReported.invalidate(tidp);

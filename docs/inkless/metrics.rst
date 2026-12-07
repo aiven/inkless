@@ -320,13 +320,13 @@ CrossTierLogStartReporter metrics
 io.aiven.inkless.delete:type=CrossTierLogStartReporter
 ------------------------------------------------------
 
-===================  ================================================================================================
-Attribute name       Description                                                                                     
-===================  ================================================================================================
-PartitionsReported   Total number of partition cross-tier log start offsets accepted by the control plane            
-PendingPartitions    Current number of partitions with a buffered cross-tier log start offset awaiting the next flush
-ReportErrors         Total number of errors while reporting cross-tier log start offsets to the control plane        
-===================  ================================================================================================
+===================  ===================================================================================================================================================================================
+Attribute name       Description                                                                                                                                                                        
+===================  ===================================================================================================================================================================================
+PartitionsReported   Total number of partition cross-tier log start offsets accepted by the control plane                                                                                               
+PendingPartitions    Current number of partitions with a cross-tier log start offset buffered through enqueue and awaiting the next flush; synchronous reports don't buffer, so it stays 0 in production
+ReportErrors         Total number of errors while reporting cross-tier log start offsets to the control plane                                                                                           
+===================  ===================================================================================================================================================================================
 
 
 ClientAzAwareness metrics

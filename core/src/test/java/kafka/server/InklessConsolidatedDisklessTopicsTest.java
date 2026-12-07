@@ -1054,9 +1054,9 @@ public class InklessConsolidatedDisklessTopicsTest {
      * {@code auto.offset.reset=earliest}) and asserts every partition matches {@code expectedEarliest}.
      *
      * <p>The cross-tier earliest offset is published asynchronously: once the WAL is tiered and
-     * pruned, the leader's {@code RemoteLogManager} callback enqueues the remote log start offset and
-     * {@code CrossTierLogStartReporter} flushes it to the control plane on its next interval. Wait for
-     * that publication to converge before the hard assertion so the check does not race it.
+     * pruned, the leader's {@code RemoteLogManager} reports the remote log start offset to the control
+     * plane on its next task run, through {@code CrossTierLogStartReporter.report}. Wait for that
+     * publication to converge before the hard assertion so the check doesn't race it.
      */
     private void assertBrokerEarliestOffsetsEqual(Map<String, Object> commonConfigs,
                                                   long expectedEarliest,
