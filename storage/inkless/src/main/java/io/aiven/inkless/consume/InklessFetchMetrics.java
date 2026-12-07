@@ -70,7 +70,9 @@ public class InklessFetchMetrics {
     private static final String FIND_BATCHES_ERROR_RATE = "FindBatchesErrorRate";
     private static final String FIND_BATCHES_ERROR_RATE_DOC = "Rate of errors when finding batches in the control plane per second";
     private static final String FILE_FETCH_ERROR_RATE = "FileFetchErrorRate";
-    private static final String FILE_FETCH_ERROR_RATE_DOC = "Rate of errors when fetching files from storage per second";
+    private static final String FILE_FETCH_ERROR_RATE_DOC = "Rate of failed object reads per second: each object range a fetch request couldn't read, "
+        + "from storage, a shared cache load, or an executor that rejected the read, plus each fetch request that failed as a whole on a file fetch. "
+        + "A hedged read counts once; fetch requests sharing one cache load each count it. Partitions served from a failed range return KAFKA_STORAGE_ERROR.";
     private static final String CACHE_FETCH_ERROR_RATE = "CacheFetchErrorRate";
     private static final String CACHE_FETCH_ERROR_RATE_DOC = "Rate of errors when fetching from the cache per second";
     private static final String FETCH_PARTITIONS_PER_FETCH_COUNT = "FetchPartitionsPerFetchCount";
