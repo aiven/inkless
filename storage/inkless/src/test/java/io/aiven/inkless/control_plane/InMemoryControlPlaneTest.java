@@ -17,7 +17,24 @@
  */
 package io.aiven.inkless.control_plane;
 
+import org.apache.kafka.common.TopicIdPartition;
+import org.apache.kafka.common.Uuid;
+import org.apache.kafka.common.protocol.Errors;
+
+import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.TestInfo;
+import org.slf4j.Logger;
+
+import java.util.List;
+
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.mockito.ArgumentMatchers.anyString;
+import static org.mockito.ArgumentMatchers.contains;
+import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.times;
+import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.verifyNoMoreInteractions;
 
 
 class InMemoryControlPlaneTest extends AbstractControlPlaneTest {
@@ -29,5 +46,28 @@ class InMemoryControlPlaneTest extends AbstractControlPlaneTest {
     @Override
     protected void tearDownControlPlane() {
         // no-op
+    }
+
+    @Test
+    void warnsOnlyOnceForARetriedUnknownPartition() {
+        final Logger logger = mock(Logger.class);
+        final ControlPlane restartedControlPlane = new InMemoryControlPlane(time, logger);
+        final TopicIdPartition lost = new TopicIdPartition(Uuid.randomUuid(), 0, "lost-after-restart");
+        final TopicIdPartition otherLost = new TopicIdPartition(Uuid.randomUuid(), 0, "also-lost");
+
+        for (int i = 0; i < 3; i++) {
+            assertThat(restartedControlPlane.findBatches(List.of(new FindBatchRequest(lost, 0, Integer.MAX_VALUE)),
+                Integer.MAX_VALUE, 0))
+                .extracting(FindBatchResponse::errors)
+                .containsExactly(Errors.UNKNOWN_TOPIC_OR_PARTITION);
+        }
+        // The other request paths share the same record, so they don't warn again for this partition.
+        restartedControlPlane.listOffsets(List.of(new ListOffsetsRequest(lost, 0)));
+        restartedControlPlane.findBatches(List.of(new FindBatchRequest(otherLost, 0, Integer.MAX_VALUE)), Integer.MAX_VALUE, 0);
+
+        verify(logger).warn(contains("broker restart"), eq(lost));
+        verify(logger).warn(contains("broker restart"), eq(otherLost));
+        verify(logger, times(3)).debug(anyString(), eq(lost));
+        verifyNoMoreInteractions(logger);
     }
 }

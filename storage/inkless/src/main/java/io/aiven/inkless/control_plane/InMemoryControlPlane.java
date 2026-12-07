@@ -40,6 +40,7 @@ import java.util.Optional;
 import java.util.OptionalLong;
 import java.util.Set;
 import java.util.TreeMap;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.stream.Stream;
 
@@ -63,16 +64,25 @@ public class InMemoryControlPlane extends AbstractControlPlane {
     private final HashMap<TopicIdPartition, TreeMap<Long, BatchInfoInternal>> batches = new HashMap<>();
     // The key is the ID.
     private final HashMap<TopicIdPartition, TreeMap<Long, LatestProducerState>> producers = new HashMap<>();
+    // A client retries an unknown partition every retry.backoff.ms, so only the first request warns.
+    private final Set<TopicIdPartition> reportedUnknownPartitions = ConcurrentHashMap.newKeySet();
     // Same order as purge_deleted_logs_v1: older deleted_at first, then topic_id, partition.
     private static final Comparator<Map.Entry<TopicIdPartition, LogInfo>> DELETED_LOG_ORDER =
         Comparator.comparing((Map.Entry<TopicIdPartition, LogInfo> e) -> e.getValue().deletedAt)
             .thenComparing(e -> e.getKey().topicId())
             .thenComparingInt(e -> e.getKey().partition());
 
+    private final Logger unknownPartitionLogger;
     private InMemoryControlPlaneConfig controlPlaneConfig;
 
     public InMemoryControlPlane(final Time time) {
+        this(time, LOGGER);
+    }
+
+    // visible for testing
+    InMemoryControlPlane(final Time time, final Logger unknownPartitionLogger) {
         super(time);
+        this.unknownPartitionLogger = unknownPartitionLogger;
     }
 
     @Override
@@ -179,9 +189,8 @@ public class InMemoryControlPlane extends AbstractControlPlane {
         final TopicIdPartition topicIdPartition = request.topicIdPartition();
         final LogInfo logInfo = liveLog(topicIdPartition);
         final TreeMap<Long, BatchInfoInternal> coordinates = this.batches.get(topicIdPartition);
-        // This can't really happen as non-existing partitions should be filtered out earlier.
         if (logInfo == null || coordinates == null) {
-            LOGGER.warn("Unexpected non-existing partition {}", topicIdPartition);
+            logUnknownPartition(topicIdPartition);
             return CommitBatchResponse.unknownTopicOrPartition();
         }
 
@@ -302,9 +311,8 @@ public class InMemoryControlPlane extends AbstractControlPlane {
     ) {
         final LogInfo logInfo = liveLog(request.topicIdPartition());
         final TreeMap<Long, BatchInfoInternal> coordinates = batches.get(request.topicIdPartition());
-        // This can't really happen as non-existing partitions should be filtered out earlier.
         if (logInfo == null || coordinates == null) {
-            LOGGER.warn("Unexpected non-existing partition {}", request.topicIdPartition());
+            logUnknownPartition(request.topicIdPartition());
             return new PartitionServed(FindBatchResponse.unknownTopicOrPartition(), 0);
         }
 
@@ -356,9 +364,8 @@ public class InMemoryControlPlane extends AbstractControlPlane {
     private DeleteRecordsResponse deleteRecordsForPartition(final DeleteRecordsRequest request) {
         final LogInfo logInfo = liveLog(request.topicIdPartition());
         final TreeMap<Long, BatchInfoInternal> coordinates = this.batches.get(request.topicIdPartition());
-        // This can't really happen as non-existing partitions should be filtered out earlier.
         if (logInfo == null || coordinates == null) {
-            LOGGER.warn("Unexpected non-existing partition {}", request.topicIdPartition());
+            logUnknownPartition(request.topicIdPartition());
             return DeleteRecordsResponse.unknownTopicOrPartition();
         }
 
@@ -631,7 +638,7 @@ public class InMemoryControlPlane extends AbstractControlPlane {
         final LogInfo logInfo = liveLog(request.topicIdPartition());
 
         if (logInfo == null) {
-            LOGGER.warn("Unexpected non-existing partition {}", request.topicIdPartition());
+            logUnknownPartition(request.topicIdPartition());
             return ListOffsetsResponse.unknownTopicOrPartition(request.topicIdPartition());
         }
 
@@ -838,6 +845,18 @@ public class InMemoryControlPlane extends AbstractControlPlane {
     private LogInfo liveLog(final TopicIdPartition topicIdPartition) {
         final LogInfo logInfo = logs.get(topicIdPartition);
         return logInfo == null || logInfo.deletedAt != null ? null : logInfo;
+    }
+
+    // The control plane has no view of KRaft metadata, so this lookup is the only existence check. The usual
+    // cause is a broker restart: KRaft still lists the diskless topic, but this control plane starts empty.
+    private void logUnknownPartition(final TopicIdPartition topicIdPartition) {
+        if (reportedUnknownPartitions.add(topicIdPartition)) {
+            unknownPartitionLogger.warn("Partition {} is unknown to or deleted from the in-memory control plane, returning UNKNOWN_TOPIC_OR_PARTITION. "
+                + "The in-memory control plane doesn't persist state, so diskless partitions created before a broker "
+                + "restart are lost. Later requests for this partition log at DEBUG.", topicIdPartition);
+        } else {
+            unknownPartitionLogger.debug("Partition {} is unknown to the in-memory control plane", topicIdPartition);
+        }
     }
 
     // Effective timestamp of the oldest retained batch (smallest last-offset key == batch at logStartOffset),
