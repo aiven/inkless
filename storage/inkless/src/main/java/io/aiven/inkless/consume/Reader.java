@@ -120,6 +120,7 @@ public class Reader implements AutoCloseable {
     private final ConcurrentHashMap<CompletableFuture<?>, AtomicBoolean> hedgeGuards = new ConcurrentHashMap<>();
     private final boolean isConsolidationFetch;
     private final InklessFetchMetrics fetchMetrics;
+    private final FailedReadLog failedReadLog;
     private final BrokerTopicStats brokerTopicStats;
     private final Bucket rateLimiter;
     private ThreadPoolMonitor metadataThreadPoolMonitor;
@@ -412,6 +413,7 @@ public class Reader implements AutoCloseable {
 
         this.isConsolidationFetch = isConsolidationFetch;
         this.fetchMetrics = fetchMetrics;
+        this.failedReadLog = new FailedReadLog(time, LOGGER);
         this.brokerTopicStats = brokerTopicStats;
         try {
             // Initialize all monitors first, then assign to fields to ensure all-or-nothing semantics.
@@ -507,7 +509,7 @@ public class Reader implements AutoCloseable {
             // Fetch Data (dataExecutor): Flatten list of futures into single future with all results
             // Actual remote fetches happen on dataExecutor only when cache misses
             .thenCompose(requestsWithFutures ->
-                allOfFileExtents(requestsWithFutures, time, fetchMetrics, inFlight))
+                allOfFileExtents(requestsWithFutures, time, fetchMetrics, inFlight, failedReadLog))
             // Complete Fetch (completing thread): Combine fetched data with batch coordinates to build final response
             // Runs on whichever thread completes last (typically dataExecutor thread)
             .thenCombine(batchCoordinates, (fileExtents, coordinates) ->
@@ -579,13 +581,15 @@ public class Reader implements AutoCloseable {
      * @param time                clock for the phase duration
      * @param metrics             records the phase duration and the extent bytes it collected
      * @param inFlight            accrues this request's share of the broker-wide in-flight object bytes
+     * @param failedReads         logs each failed extent, which the consumer otherwise sees only as KAFKA_STORAGE_ERROR
      * @return a future that completes with a list of file extent results in the same order as the input
      */
     static CompletableFuture<List<FileExtentResult>> allOfFileExtents(
         List<FetchPlanner.FetchRequestWithFuture> requestsWithFutures,
         Time time,
         InklessFetchMetrics metrics,
-        InFlightObjectBytes inFlight
+        InFlightObjectBytes inFlight,
+        FailedReadLog failedReads
     ) {
         // The phase spans futures, so measure from here rather than wrapping a call.
         final Instant startAt = TimeUtils.durationMeasurementNow(time);
@@ -605,8 +609,9 @@ public class Reader implements AutoCloseable {
                         if (throwable instanceof InterruptedException) {
                             Thread.currentThread().interrupt();
                         }
-                        // Log at debug level - metrics are recorded in FetchPlanner
-                        LOGGER.debug("File extent fetch failed, returning failure result", throwable);
+                        // The fetch completes normally from here on, so this is the last point that sees the cause.
+                        metrics.fileFetchFailed();
+                        failedReads.log(request, requestWithFuture.cacheBypassing(), throwable);
                         // Extract object key and range from request for Failure result
                         return new FileExtentResult.Failure(request.objectKey(), request.byteRange(), throwable);
                     } else {
@@ -675,6 +680,56 @@ public class Reader implements AutoCloseable {
             if (total > 0) {
                 metrics.addInFlightLaggingObjectBytes(-total);
             }
+        }
+    }
+
+    /**
+     * Logs failed object reads. A consumer retrying the same offset repeats the same failure on every fetch, so this
+     * log writes at most one WARN per {@link #WARN_INTERVAL_MS}, and each one says how many failures it skipped. The
+     * stack trace goes to DEBUG.
+     */
+    static final class FailedReadLog {
+        static final long WARN_INTERVAL_MS = 30_000;
+        // Bounds the walk to the root cause, in case a malformed cause chain loops.
+        private static final int MAX_CAUSE_DEPTH = 16;
+
+        private final Time time;
+        private final Logger logger;
+        private final AtomicLong nextWarnAtMs = new AtomicLong(Long.MIN_VALUE);
+        private final AtomicLong skipped = new AtomicLong();
+
+        FailedReadLog(final Time time, final Logger logger) {
+            this.time = time;
+            this.logger = logger;
+        }
+
+        void log(final FetchPlanner.ObjectFetchRequest request, final boolean cacheBypassing, final Throwable error) {
+            final String read = "diskless object " + request.objectKey().value() + " range " + request.byteRange()
+                + " (path=" + (request.lagging() ? "lagging" : "recent")
+                + ", cache=" + (cacheBypassing ? "bypassed" : "used") + ")";
+            final long now = time.milliseconds();
+            final long due = nextWarnAtMs.get();
+            if (now >= due && nextWarnAtMs.compareAndSet(due, now + WARN_INTERVAL_MS)) {
+                final long skippedSinceWarn = skipped.getAndSet(0);
+                logger.warn("Failed to read " + read + ": " + rootCause(error)
+                    + ". Partitions served from this range return KAFKA_STORAGE_ERROR."
+                    + (skippedSinceWarn > 0
+                        ? " " + skippedSinceWarn + " more failed reads weren't logged since the previous warning."
+                        : ""));
+            } else {
+                skipped.incrementAndGet();
+            }
+            if (logger.isDebugEnabled()) {
+                logger.debug("Failed to read " + read, error);
+            }
+        }
+
+        private static Throwable rootCause(final Throwable error) {
+            Throwable root = error;
+            for (int depth = 0; depth < MAX_CAUSE_DEPTH && root.getCause() != null && root.getCause() != root; depth++) {
+                root = root.getCause();
+            }
+            return root;
         }
     }
 
