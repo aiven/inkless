@@ -508,6 +508,29 @@ class DisklessLeaderEndPointTest {
   }
 
   @Test
+  def testListDisklessOffsetTranslatesKafkaStorageExceptionToRetriableNonDiskError(): Unit = {
+    val fetchHandler = mock(classOf[FetchHandler])
+    val fetchOffsetHandler = mock(classOf[FetchOffsetHandler])
+    val replicaManager = replicaManagerMock()
+    val job = mock(classOf[FetchOffsetHandler.Job])
+
+    val holder = new FileRecordsOrError(
+      Optional.of(new KafkaStorageException("control plane unavailable")),
+      Optional.empty()
+    )
+    when(fetchOffsetHandler.createJob()).thenReturn(job)
+    when(job.mustHandle(topicPartition.topic())).thenReturn(true)
+    when(job.add(eqTo(topicPartition), any())).thenReturn(CompletableFuture.completedFuture(holder))
+
+    val endPoint = newEndPoint(fetchHandler, fetchOffsetHandler, replicaManager)
+    val ex = assertThrows(
+      classOf[NotLeaderOrFollowerException],
+      () => endPoint.fetchEarliestOffset(topicPartition, 0)
+    )
+    assertTrue(ex.getMessage.contains("control plane unavailable"))
+  }
+
+  @Test
   def testFetchEpochEndOffsetsReturnsEmptyForEmptyInput(): Unit = {
     val fetchHandler = mock(classOf[FetchHandler])
     val fetchOffsetHandler = mock(classOf[FetchOffsetHandler])
