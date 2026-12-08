@@ -22,7 +22,7 @@ import io.aiven.inkless.consume.{FetchHandler, FetchOffsetHandler}
 import kafka.server.{KafkaConfig, ReplicaManager}
 import org.apache.kafka.server.quota.ReplicaQuota
 import kafka.utils.Logging
-import org.apache.kafka.common.errors.{KafkaStorageException, UnknownTopicOrPartitionException}
+import org.apache.kafka.common.errors.{KafkaStorageException, NotLeaderOrFollowerException, UnknownTopicOrPartitionException}
 import org.apache.kafka.common.message.ListOffsetsRequestData.ListOffsetsPartition
 import org.apache.kafka.common.message.OffsetForLeaderEpochResponseData.EpochEndOffset
 import org.apache.kafka.common.message.{FetchResponseData, OffsetForLeaderEpochRequestData}
@@ -372,7 +372,18 @@ class DisklessLeaderEndPoint(
     job.start()
     val holder = future.get()
     if (holder.hasException) {
-      throw Errors.forException(holder.exception().get()).exception()
+      val cause = holder.exception().get()
+      val err = Errors.forException(cause)
+      if (err == Errors.KAFKA_STORAGE_ERROR) {
+        // `FetchOffsetHandler` maps control-plane unavailability to `KafkaStorageException` for client
+        // retriability. Rethrowing it here logs a misleading local-disk `KafkaStorageException` at
+        // `ERROR` in `AbstractFetcherThread`. `AbstractFetcherThread` logs
+        // `NotLeaderOrFollowerException` at `INFO` and retries with backoff.
+        throw new NotLeaderOrFollowerException(
+          s"Diskless storage or control plane unavailable while listing offset for $topicPartition: ${cause.getMessage}"
+        )
+      }
+      throw err.exception()
     }
     val tao: TimestampAndOffset = holder.timestampAndOffset().get()
     val offset =

@@ -80,6 +80,14 @@ abstract class AbstractFetcherThread(name: String,
   // overrides this so ConsolidationLocalLag is the external consolidation lag signal.
   protected def registerFetcherConsumerLagMetrics: Boolean = true
 
+  protected def logPartitionFetchError(
+    topicPartition: TopicPartition,
+    fetchOffset: Long,
+    partitionError: Errors
+  ): Unit = {
+    error(s"Error for partition $topicPartition at offset $fetchOffset", partitionError.exception)
+  }
+
   /* callbacks to be defined in subclass */
 
   // process fetched data
@@ -463,7 +471,7 @@ abstract class AbstractFetcherThread(name: String,
                   partitionsWithError += topicPartition
 
                 case partitionError =>
-                  error(s"Error for partition $topicPartition at offset ${currentFetchState.fetchOffset}", partitionError.exception)
+                  logPartitionFetchError(topicPartition, currentFetchState.fetchOffset, partitionError)
                   partitionsWithError += topicPartition
               }
             }
