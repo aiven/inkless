@@ -187,7 +187,7 @@ public class ServerConfigs {
         "Controls parallelism of consolidation independently from inter-broker replication (num.replica.fetchers).";
 
     public static final String DISKLESS_CONSOLIDATION_FIND_BATCHES_MAX_PER_PARTITION_CONFIG = "diskless.consolidation.fetch.find.batches.max.per.partition";
-    public static final int DISKLESS_CONSOLIDATION_FIND_BATCHES_MAX_PER_PARTITION_DEFAULT = 0;
+    public static final int DISKLESS_CONSOLIDATION_FIND_BATCHES_MAX_PER_PARTITION_DEFAULT = 1024;
     public static final String DISKLESS_CONSOLIDATION_FIND_BATCHES_MAX_PER_PARTITION_DOC = "The maximum number of batch coordinates " +
         "to return per partition per PG query for the consolidation fetcher. A value of 0 means unlimited (return all available). " +
         "Larger values improve the batch coordinate buffer hit rate since more iterations can be served from memory. " +
