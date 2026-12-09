@@ -19,11 +19,14 @@
 package io.aiven.inkless.consolidation
 
 import org.apache.kafka.common.TopicPartition
+import org.apache.kafka.common.record.internal.RecordBatch
+import org.apache.kafka.common.utils.Time
 import org.apache.kafka.server.metrics.KafkaMetricsGroup
 
 import java.io.Closeable
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicLong
+import scala.collection.mutable
 import scala.jdk.CollectionConverters._
 
 /**
@@ -52,31 +55,48 @@ import scala.jdk.CollectionConverters._
  *   Broker aggregate is the count of waiting partitions. Alert semantics: the
  *   `ConsolidationRemotePrefixUnknown` row in `docs/inkless/DISKLESS_CONSOLIDATION.md`.
  */
-class ConsolidationMetrics extends Closeable {
+class ConsolidationMetrics(time: Time = Time.SYSTEM) extends Closeable {
   private val TotalLag = "ConsolidationTotalLag"
   private val LocalLag = "ConsolidationLocalLag"
   private val DeletableMessages = "ConsolidationDeletableMessages"
   private val OversizedBatch = "ConsolidationOversizedBatch"
   private val TierRebuildRequests = "ConsolidationTierRebuildRequests"
   private val RemotePrefixUnknown = "ConsolidationRemotePrefixUnknown"
+  private val RegisteredPartitions = "ConsolidationRegisteredPartitions"
+  private val LocalLaggingPartitions = "ConsolidationLocalLaggingPartitions"
+  private val LocalLaggingTopics = "ConsolidationLocalLaggingTopics"
+  private val TotalLaggingPartitions = "ConsolidationTotalLaggingPartitions"
+  private val TotalLaggingTopics = "ConsolidationTotalLaggingTopics"
+  private val LocalLagMax = "ConsolidationLocalLagMax"
+  private val TotalLagMax = "ConsolidationTotalLagMax"
+  private val LocalLagMaxAgeMs = "ConsolidationLocalLagMaxAgeMs"
 
   private val metricsGroup = new KafkaMetricsGroup("io.aiven.inkless.consolidation", "ConsolidationMetrics")
 
   private val totalLagByPartition = new ConcurrentHashMap[TopicPartition, AtomicLong]()
   private val localLagByPartition = new ConcurrentHashMap[TopicPartition, AtomicLong]()
+  private val localLagTimestampByPartition = new ConcurrentHashMap[TopicPartition, AtomicLong]()
   private val deletableByPartition = new ConcurrentHashMap[TopicPartition, AtomicLong]()
   private val oversizedBatchByPartition = new ConcurrentHashMap[TopicPartition, AtomicLong]()
   private val tierRebuildRequestsByPartition = new ConcurrentHashMap[TopicPartition, AtomicLong]()
   private val remotePrefixUnknownByPartition = new ConcurrentHashMap[TopicPartition, AtomicLong]()
   private val remotePrefixGenerationByPartition = new ConcurrentHashMap[TopicPartition, AtomicLong]()
 
-  // Broker-level aggregate gauges (sum across all partitions)
+  // Broker-level aggregate gauges (sum, counts, max, and age across registered partitions)
   metricsGroup.newGauge(TotalLag, () => sumValues(totalLagByPartition))
   metricsGroup.newGauge(LocalLag, () => sumValues(localLagByPartition))
   metricsGroup.newGauge(DeletableMessages, () => sumValues(deletableByPartition))
   metricsGroup.newGauge(OversizedBatch, () => sumValues(oversizedBatchByPartition))
   metricsGroup.newGauge(TierRebuildRequests, () => sumValues(tierRebuildRequestsByPartition))
   metricsGroup.newGauge(RemotePrefixUnknown, () => sumValues(remotePrefixUnknownByPartition))
+  metricsGroup.newGauge(RegisteredPartitions, () => localLagByPartition.size.toLong)
+  metricsGroup.newGauge(LocalLaggingPartitions, () => countLaggingPartitions(localLagByPartition))
+  metricsGroup.newGauge(LocalLaggingTopics, () => countLaggingTopics(localLagByPartition))
+  metricsGroup.newGauge(TotalLaggingPartitions, () => countLaggingPartitions(totalLagByPartition))
+  metricsGroup.newGauge(TotalLaggingTopics, () => countLaggingTopics(totalLagByPartition))
+  metricsGroup.newGauge(LocalLagMax, () => maxValue(localLagByPartition))
+  metricsGroup.newGauge(TotalLagMax, () => maxValue(totalLagByPartition))
+  metricsGroup.newGauge(LocalLagMaxAgeMs, () => maxLocalLagAgeMs)
 
   def registerPartition(tp: TopicPartition): Unit = {
     val tags = Map("topic" -> tp.topic, "partition" -> tp.partition.toString).asJava
@@ -91,6 +111,8 @@ class ConsolidationMetrics extends Closeable {
       metricsGroup.newGauge(LocalLag, () => value.get, tags)
       value
     }).set(0)
+    localLagTimestampByPartition.computeIfAbsent(tp, _ => new AtomicLong(RecordBatch.NO_TIMESTAMP))
+      .set(RecordBatch.NO_TIMESTAMP)
     deletableByPartition.computeIfAbsent(tp, _ => {
       val value = new AtomicLong(0)
       metricsGroup.newGauge(DeletableMessages, () => value.get, tags)
@@ -122,7 +144,23 @@ class ConsolidationMetrics extends Closeable {
     Option(totalLagByPartition.get(tp)).foreach(_.set(lag))
 
   def updateLocalLag(tp: TopicPartition, lag: Long): Unit =
+    updateLocalLag(tp, lag, RecordBatch.NO_TIMESTAMP)
+
+  def updateLocalLag(tp: TopicPartition, lag: Long, lastRecordTimestampMs: Long): Unit = {
     Option(localLagByPartition.get(tp)).foreach(_.set(lag))
+    Option(localLagTimestampByPartition.get(tp)).foreach { ts =>
+      if (lag <= 0L) {
+        ts.set(RecordBatch.NO_TIMESTAMP)
+      } else if (lastRecordTimestampMs >= 0L) {
+        ts.set(lastRecordTimestampMs)
+      } else {
+        // An empty lagging fetch has no record timestamp. Seed with now if no lagging
+        // timestamp exists yet so stall duration grows without inheriting a record
+        // timestamp from before an idle period.
+        ts.compareAndSet(RecordBatch.NO_TIMESTAMP, time.milliseconds())
+      }
+    }
+  }
 
   def updateDeletableMessages(tp: TopicPartition, count: Long): Unit =
     Option(deletableByPartition.get(tp)).foreach(_.set(count))
@@ -178,6 +216,7 @@ class ConsolidationMetrics extends Closeable {
     val tags = Map("topic" -> tp.topic, "partition" -> tp.partition.toString).asJava
     totalLagByPartition.remove(tp)
     localLagByPartition.remove(tp)
+    localLagTimestampByPartition.remove(tp)
     deletableByPartition.remove(tp)
     oversizedBatchByPartition.remove(tp)
     tierRebuildRequestsByPartition.remove(tp)
@@ -203,8 +242,50 @@ class ConsolidationMetrics extends Closeable {
     metricsGroup.removeMetric(OversizedBatch)
     metricsGroup.removeMetric(TierRebuildRequests)
     metricsGroup.removeMetric(RemotePrefixUnknown)
+    metricsGroup.removeMetric(RegisteredPartitions)
+    metricsGroup.removeMetric(LocalLaggingPartitions)
+    metricsGroup.removeMetric(LocalLaggingTopics)
+    metricsGroup.removeMetric(TotalLaggingPartitions)
+    metricsGroup.removeMetric(TotalLaggingTopics)
+    metricsGroup.removeMetric(LocalLagMax)
+    metricsGroup.removeMetric(TotalLagMax)
+    metricsGroup.removeMetric(LocalLagMaxAgeMs)
   }
 
   private def sumValues(map: ConcurrentHashMap[TopicPartition, AtomicLong]): Long =
     map.values.asScala.foldLeft(0L)(_ + _.get)
+
+  private def maxValue(map: ConcurrentHashMap[TopicPartition, AtomicLong]): Long = {
+    var max = 0L
+    map.forEach((_, value) => {
+      val v = value.get
+      if (v > max) max = v
+    })
+    max
+  }
+
+  private def maxLocalLagAgeMs: Long = {
+    val now = time.milliseconds()
+    var maxAge = 0L
+    localLagTimestampByPartition.forEach { (tp, tsRef) =>
+      val ts = tsRef.get
+      if (ts >= 0L && Option(localLagByPartition.get(tp)).exists(_.get > 0L)) {
+        val age = Math.max(0L, now - ts)
+        if (age > maxAge) maxAge = age
+      }
+    }
+    maxAge
+  }
+
+  private def countLaggingPartitions(map: ConcurrentHashMap[TopicPartition, AtomicLong]): Long = {
+    var count = 0L
+    map.forEach((_, value) => if (value.get > 0L) count += 1L)
+    count
+  }
+
+  private def countLaggingTopics(map: ConcurrentHashMap[TopicPartition, AtomicLong]): Long = {
+    val topics = mutable.HashSet.empty[String]
+    map.forEach((tp, value) => if (value.get > 0L) topics.add(tp.topic))
+    topics.size.toLong
+  }
 }
