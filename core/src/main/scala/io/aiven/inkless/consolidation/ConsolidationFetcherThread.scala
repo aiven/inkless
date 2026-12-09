@@ -23,7 +23,7 @@ import kafka.server.{FailedPartitions, KafkaConfig, ReplicaFetcherThread, Replic
 import org.apache.kafka.common.TopicPartition
 import org.apache.kafka.common.errors.RecordBatchTooLargeException
 import org.apache.kafka.common.protocol.Errors
-import org.apache.kafka.common.record.{MemoryRecords, Records}
+import org.apache.kafka.common.record.{MemoryRecords, RecordBatch, Records}
 import org.apache.kafka.common.requests.FetchResponse
 import org.apache.kafka.metadata.{LeaderAndIsr, PartitionRegistration}
 import org.apache.kafka.server.LeaderEndPoint
@@ -122,7 +122,12 @@ class ConsolidationFetcherThread(name: String,
         val localLogEndOffset = log.logEndOffset
         val remoteLogEndOffset = log.highestOffsetInRemoteStorage()
 
-        metrics.updateLocalLag(topicPartition, Math.max(0L, disklessLogEndOffset - localLogEndOffset))
+        val localLag = Math.max(0L, disklessLogEndOffset - localLogEndOffset)
+        val lastRecordTimestampMs = result
+          .filter(_.validBytes > 0)
+          .map(_.maxTimestamp())
+          .getOrElse(RecordBatch.NO_TIMESTAMP)
+        metrics.updateLocalLag(topicPartition, localLag, lastRecordTimestampMs)
         if (remoteLogEndOffset >= 0) {
           metrics.updateTotalLag(topicPartition, Math.max(0L, disklessLogEndOffset - remoteLogEndOffset))
           metrics.updateDeletableMessages(topicPartition, Math.max(0L, remoteLogEndOffset - log.localLogStartOffset()))
