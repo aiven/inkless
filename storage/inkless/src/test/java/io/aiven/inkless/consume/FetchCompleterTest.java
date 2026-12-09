@@ -199,7 +199,7 @@ public class FetchCompleterTest {
     }
 
     @Test
-    public void testControlPlaneErrorRecordsControlPlaneErrorMetric() {
+    public void testOffsetOutOfRangeRecordsOffsetOutOfRangeMetric() {
         Map<TopicIdPartition, FetchRequest.PartitionData> fetchInfos = Map.of(
             partition0, new FetchRequest.PartitionData(topicId, 0, 0, 1000, Optional.empty())
         );
@@ -219,8 +219,32 @@ public class FetchCompleterTest {
         assertThat(data.error).isEqualTo(Errors.OFFSET_OUT_OF_RANGE);
         // The error path leaves the LSO unset, unlike the empty-but-successful path above.
         assertThat(data.lastStableOffset).isEqualTo(OptionalLong.empty());
+        verify(metrics, times(1)).recordPartitionOffsetOutOfRange();
+        verify(metrics, never()).recordPartitionControlPlaneError();
+        verify(metrics, never()).recordPartitionStorageError();
+        verify(metrics, never()).recordPartitionCorruptRecord();
+    }
+
+    @Test
+    public void testControlPlaneErrorRecordsControlPlaneErrorMetric() {
+        Map<TopicIdPartition, FetchRequest.PartitionData> fetchInfos =
+            Map.of(partition0, new FetchRequest.PartitionData(topicId, 0L, 0L, 1024, Optional.empty()));
+        Map<TopicIdPartition, FindBatchResponse> batchCoordinates =
+            Map.of(partition0, FindBatchResponse.unknownTopicOrPartition());
+
+        FetchCompleter job = new FetchCompleter(
+            new MockTime(),
+            OBJECT_KEY_CREATOR,
+            fetchInfos,
+            batchCoordinates,
+            Collections.emptyList(),
+            durationMs -> {}, metrics
+        );
+        FetchPartitionData data = job.get().get(partition0);
+        assertThat(data.error).isEqualTo(Errors.UNKNOWN_TOPIC_OR_PARTITION);
+        assertThat(data.lastStableOffset).isEqualTo(OptionalLong.empty());
         verify(metrics, times(1)).recordPartitionControlPlaneError();
-        // Control-plane errors are distinct from the data-plane storage/corrupt classification.
+        verify(metrics, never()).recordPartitionOffsetOutOfRange();
         verify(metrics, never()).recordPartitionStorageError();
         verify(metrics, never()).recordPartitionCorruptRecord();
     }
