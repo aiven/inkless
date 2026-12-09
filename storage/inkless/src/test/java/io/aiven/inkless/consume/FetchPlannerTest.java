@@ -37,6 +37,7 @@ import java.nio.ByteBuffer;
 import java.nio.channels.ReadableByteChannel;
 import java.time.Duration;
 import java.util.HashSet;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -3224,6 +3225,277 @@ public class FetchPlannerTest {
         @Override
         public void close() {
             shutdown();
+        }
+    }
+
+    @Nested
+    class ColdObjectByteBudgetTests {
+        private final Uuid topicId = Uuid.randomUuid();
+        private final TopicIdPartition p0 = new TopicIdPartition(topicId, 0, "diskless-topic");
+        private final TopicIdPartition p1 = new TopicIdPartition(topicId, 1, "diskless-topic");
+        private final TopicIdPartition p2 = new TopicIdPartition(topicId, 2, "diskless-topic");
+        private final KeyAlignmentStrategy fixed4MiB = new FixedBlockAlignment(4 * 1024 * 1024);
+
+        private FetchPlanner createBudgetedPlanner(
+            final Map<TopicIdPartition, FindBatchResponse> coords,
+            final boolean isConsolidationFetch,
+            final long maxColdObjectBytes,
+            final ExecutorService dataExec
+        ) {
+            final ObjectFetcher hotFetcher = mock(ObjectFetcher.class);
+            final ObjectFetcher laggingFetcher = mock(ObjectFetcher.class);
+            return new FetchPlanner(
+                time,
+                OBJECT_KEY_CREATOR,
+                fixed4MiB,
+                new NullCache(),
+                hotFetcher,
+                dataExec,
+                laggingFetcher,
+                60_000L,
+                null,
+                dataExec,
+                null,
+                0L,
+                0L,
+                new ConcurrentHashMap<>(),
+                coords,
+                isConsolidationFetch,
+                maxColdObjectBytes,
+                metrics
+            );
+        }
+
+        private BatchInfo batch(
+            final TopicIdPartition tp,
+            final long id,
+            final String objKey,
+            final long byteOffset,
+            final int byteSize,
+            final long baseOffset,
+            final long timestamp
+        ) {
+            return new BatchInfo(
+                id,
+                objKey,
+                BatchMetadata.of(tp, byteOffset, byteSize, baseOffset, baseOffset, timestamp, timestamp, TimestampType.CREATE_TIME)
+            );
+        }
+
+        @Test
+        void boundsPhysicalColdObjectBytesAcrossPartitionsAndTrimsLaterPartitionsCleanly() {
+            final long oldTs = time.milliseconds() - 120_000L;
+            // Each object contributes 200 KiB of bounding-range data. A 350 KiB budget fits obj-0
+            // completely on p0 and leaves p1 and p2 trimmed to empty `Errors.NONE` responses.
+            final Map<TopicIdPartition, FindBatchResponse> coords = new LinkedHashMap<>();
+            coords.put(p0, FindBatchResponse.success(List.of(
+                batch(p0, 1L, "obj-0", 0L, 100, 0L, oldTs),
+                batch(p0, 2L, "obj-0", 200_000L, 100, 1L, oldTs)
+            ), 0L, 10L));
+            coords.put(p1, FindBatchResponse.success(List.of(
+                batch(p1, 3L, "obj-1", 0L, 100, 0L, oldTs),
+                batch(p1, 4L, "obj-1", 200_000L, 100, 1L, oldTs)
+            ), 0L, 20L));
+            coords.put(p2, FindBatchResponse.success(List.of(
+                batch(p2, 5L, "obj-2", 0L, 200_000, 0L, oldTs)
+            ), 5L, 30L));
+
+            final ExecutorService exec = new SameThreadExecutorService();
+            final FetchPlanner planner = createBudgetedPlanner(coords, true, 350_000L, exec);
+
+            final FetchPlanner.PlannedFetch planned = planner.plan();
+            final long totalPlannedBytes = planned.requestsWithFutures().stream()
+                .mapToLong(r -> r.request().byteRange().size())
+                .sum();
+
+            assertThat(totalPlannedBytes).isLessThanOrEqualTo(350_000L);
+            // p0 admits both batches (200_100 bytes bounding range). p1 admits batch 3 (100 bytes)
+            // and stops before batch 4 expands obj-1 by 200_000 bytes past 350_000. p2 gets an empty list.
+            assertThat(planned.batchCoordinates().get(p0).batches()).hasSize(2);
+            assertThat(planned.batchCoordinates().get(p1).batches()).hasSize(1);
+            assertThat(planned.batchCoordinates().get(p1).batches().get(0).batchId()).isEqualTo(3L);
+            assertThat(planned.batchCoordinates().get(p2).batches()).isEmpty();
+            assertThat(planned.batchCoordinates().get(p2).logStartOffset()).isEqualTo(5L);
+            assertThat(planned.batchCoordinates().get(p2).highWatermark()).isEqualTo(30L);
+        }
+
+        @Test
+        void minOneMessageGrantAdmitsFirstBatchEvenWhenSingleExtentExceedsBudget() {
+            final long oldTs = time.milliseconds() - 120_000L;
+            final Map<TopicIdPartition, FindBatchResponse> coords = new LinkedHashMap<>();
+            coords.put(p0, FindBatchResponse.success(List.of(
+                batch(p0, 1L, "obj-big", 0L, 500_000, 0L, oldTs),
+                batch(p0, 2L, "obj-next", 0L, 100, 1L, oldTs)
+            ), 0L, 10L));
+            coords.put(p1, FindBatchResponse.success(List.of(
+                batch(p1, 3L, "obj-p1", 0L, 100, 0L, oldTs)
+            ), 0L, 20L));
+
+            final ExecutorService exec = new SameThreadExecutorService();
+            final FetchPlanner planner = createBudgetedPlanner(coords, true, 100_000L, exec);
+
+            final FetchPlanner.PlannedFetch planned = planner.plan();
+            assertThat(planned.batchCoordinates().get(p0).batches()).hasSize(1);
+            assertThat(planned.batchCoordinates().get(p0).batches().get(0).batchId()).isEqualTo(1L);
+            assertThat(planned.batchCoordinates().get(p1).batches()).isEmpty();
+            assertThat(planned.requestsWithFutures()).hasSize(1);
+        }
+
+        @Test
+        void colocatedBatchesInsideExistingBoundingRangeChargeZeroMarginalBytes() {
+            final long oldTs = time.milliseconds() - 120_000L;
+            final Map<TopicIdPartition, FindBatchResponse> coords = new LinkedHashMap<>();
+            coords.put(p0, FindBatchResponse.success(List.of(
+                batch(p0, 1L, "obj-shared", 0L, 100, 0L, oldTs),
+                batch(p0, 2L, "obj-shared", 10_000L, 100, 1L, oldTs)
+            ), 0L, 10L));
+            coords.put(p1, FindBatchResponse.success(List.of(
+                batch(p1, 3L, "obj-shared", 5_000L, 100, 0L, oldTs)
+            ), 0L, 20L));
+
+            final ExecutorService exec = new SameThreadExecutorService();
+            final FetchPlanner planner = createBudgetedPlanner(coords, true, 10_100L, exec);
+
+            final FetchPlanner.PlannedFetch planned = planner.plan();
+            assertThat(planned.batchCoordinates().get(p0).batches()).hasSize(2);
+            assertThat(planned.batchCoordinates().get(p1).batches()).hasSize(1);
+            assertThat(planned.requestsWithFutures()).hasSize(1);
+            assertThat(planned.requestsWithFutures().get(0).request().byteRange().size()).isEqualTo(10_100L);
+        }
+
+        @Test
+        void consolidationRecentAlignedBlocksRespectColdByteBudget() {
+            final long recentTs = time.milliseconds();
+            final Map<TopicIdPartition, FindBatchResponse> coords = new LinkedHashMap<>();
+            coords.put(p0, FindBatchResponse.success(List.of(
+                batch(p0, 1L, "obj-r0", 0L, 100, 0L, recentTs)
+            ), 0L, 10L));
+            coords.put(p1, FindBatchResponse.success(List.of(
+                batch(p1, 2L, "obj-r1", 0L, 100, 0L, recentTs)
+            ), 0L, 20L));
+
+            final ExecutorService exec = new SameThreadExecutorService();
+            // FixedBlockAlignment is 4 MiB. A 5 MiB budget fits one 4 MiB aligned block, not two.
+            final FetchPlanner planner = createBudgetedPlanner(coords, true, 5 * 1024 * 1024L, exec);
+
+            final FetchPlanner.PlannedFetch planned = planner.plan();
+            assertThat(planned.batchCoordinates().get(p0).batches()).hasSize(1);
+            assertThat(planned.batchCoordinates().get(p1).batches()).isEmpty();
+            assertThat(planned.requestsWithFutures()).hasSize(1);
+        }
+
+        @Test
+        void nonConsolidationHotPathDoesNotCountAgainstColdByteBudget() {
+            final long recentTs = time.milliseconds();
+            final Map<TopicIdPartition, FindBatchResponse> coords = new LinkedHashMap<>();
+            coords.put(p0, FindBatchResponse.success(List.of(
+                batch(p0, 1L, "obj-h0", 0L, 100, 0L, recentTs)
+            ), 0L, 10L));
+            coords.put(p1, FindBatchResponse.success(List.of(
+                batch(p1, 2L, "obj-h1", 0L, 100, 0L, recentTs)
+            ), 0L, 20L));
+
+            final ExecutorService exec = new SameThreadExecutorService();
+            final FetchPlanner planner = createBudgetedPlanner(coords, false, 100L, exec);
+
+            final FetchPlanner.PlannedFetch planned = planner.plan();
+            assertThat(planned.batchCoordinates().get(p0).batches()).hasSize(1);
+            assertThat(planned.batchCoordinates().get(p1).batches()).hasSize(1);
+            assertThat(planned.requestsWithFutures()).hasSize(2);
+        }
+
+        @Test
+        void laggingPartitionExhaustingColdBudgetDoesNotDropHotConsumerPartitions() {
+            final long oldTs = time.milliseconds() - 120_000L;
+            final long recentTs = time.milliseconds();
+            final Map<TopicIdPartition, FindBatchResponse> coords = new LinkedHashMap<>();
+            coords.put(p0, FindBatchResponse.success(List.of(
+                batch(p0, 1L, "obj-cold-0", 0L, 200_000, 0L, oldTs),
+                batch(p0, 2L, "obj-cold-1", 0L, 200_000, 1L, oldTs)
+            ), 0L, 10L));
+            coords.put(p1, FindBatchResponse.success(List.of(
+                batch(p1, 3L, "obj-hot-0", 0L, 100, 0L, recentTs)
+            ), 0L, 20L));
+            coords.put(p2, FindBatchResponse.success(List.of(
+                batch(p2, 4L, "obj-cold-2", 0L, 200_000, 0L, oldTs)
+            ), 0L, 30L));
+
+            final ExecutorService exec = new SameThreadExecutorService();
+            // Cold budget fits only obj-cold-0 (200 KiB), trims obj-cold-1 and p2 (obj-cold-2),
+            // and still admits hot partition p1 because hot reads charge 0 cold bytes.
+            final FetchPlanner planner = createBudgetedPlanner(coords, false, 250_000L, exec);
+
+            final FetchPlanner.PlannedFetch planned = planner.plan();
+            assertThat(planned.batchCoordinates().get(p0).batches()).hasSize(1);
+            assertThat(planned.batchCoordinates().get(p1).batches()).hasSize(1);
+            assertThat(planned.batchCoordinates().get(p2).batches()).isEmpty();
+            assertThat(planned.requestsWithFutures()).hasSize(2);
+        }
+
+        @Test
+        void consumerFetchClassifiesObjectRecencyAcrossAllCoordinatesBeforeTrimming() {
+            final long oldTs = time.milliseconds() - 120_000L;
+            final long recentTs = time.milliseconds();
+            // A shared WAL object holds old batches at offsets 0 and 1_000_000 plus a recent batch
+            // at 1_000_100. Precomputing maxTimestamp classifies the whole object as recent (hot)
+            // before trimming, so a 10 KiB cold budget doesn't stop at batch 2 or bypass the cache.
+            final Map<TopicIdPartition, FindBatchResponse> coords = new LinkedHashMap<>();
+            coords.put(p0, FindBatchResponse.success(List.of(
+                batch(p0, 1L, "obj-mixed", 0L, 100, 0L, oldTs),
+                batch(p0, 2L, "obj-mixed", 1_000_000L, 100, 1L, oldTs),
+                batch(p0, 3L, "obj-mixed", 1_000_100L, 100, 2L, recentTs)
+            ), 0L, 10L));
+
+            final ExecutorService exec = new SameThreadExecutorService();
+            final FetchPlanner planner = createBudgetedPlanner(coords, false, 10_000L, exec);
+
+            final FetchPlanner.PlannedFetch planned = planner.plan();
+            assertThat(planned.batchCoordinates().get(p0).batches()).hasSize(3);
+            assertThat(planned.requestsWithFutures()).hasSize(1);
+            assertThat(planned.requestsWithFutures().get(0).request().lagging()).isFalse();
+            assertThat(planned.requestsWithFutures().get(0).cacheBypassing()).isFalse();
+        }
+
+        @Test
+        void zeroOrNegativeBudgetEnforcesMinOneMessageGrantWithoutDisablingCap() {
+            final long oldTs = time.milliseconds() - 120_000L;
+            final long recentTs = time.milliseconds() - 5_000L;
+
+            for (final long budget : new long[] {0L, -1L}) {
+                final Map<TopicIdPartition, FindBatchResponse> coords = new LinkedHashMap<>();
+                coords.put(p0, FindBatchResponse.success(List.of(
+                    batch(p0, 1L, "obj-cold-0", 0L, 100, 0L, oldTs),
+                    batch(p0, 2L, "obj-cold-1", 0L, 100, 1L, oldTs)
+                ), 0L, 10L));
+                coords.put(p1, FindBatchResponse.success(List.of(
+                    batch(p1, 3L, "obj-hot-0", 0L, 100, 0L, recentTs)
+                ), 0L, 20L));
+                coords.put(p2, FindBatchResponse.success(List.of(
+                    batch(p2, 4L, "obj-cold-2", 0L, 100, 0L, oldTs)
+                ), 5L, 30L));
+
+                final ExecutorService exec = new SameThreadExecutorService();
+                final FetchPlanner planner = createBudgetedPlanner(coords, false, budget, exec);
+
+                final FetchPlanner.PlannedFetch planned = planner.plan();
+                assertThat(planned.batchCoordinates().get(p0).batches())
+                    .extracting(BatchInfo::objectKey)
+                    .containsExactly("obj-cold-0");
+                assertThat(planned.batchCoordinates().get(p1).batches())
+                    .extracting(BatchInfo::objectKey)
+                    .containsExactly("obj-hot-0");
+                assertThat(planned.batchCoordinates().get(p2).batches()).isEmpty();
+                assertThat(planned.batchCoordinates().get(p2).errors())
+                    .isEqualTo(org.apache.kafka.common.protocol.Errors.NONE);
+                assertThat(planned.batchCoordinates().get(p2).logStartOffset()).isEqualTo(5L);
+                assertThat(planned.batchCoordinates().get(p2).highWatermark()).isEqualTo(30L);
+                assertThat(planned.requestsWithFutures())
+                    .extracting(r -> r.request().objectKey())
+                    .containsExactlyInAnyOrder(
+                        OBJECT_KEY_CREATOR.from("obj-cold-0"),
+                        OBJECT_KEY_CREATOR.from("obj-hot-0")
+                    );
+            }
         }
     }
 }
