@@ -40,7 +40,8 @@ public final class CrossTierLogStartReporterMetrics implements Closeable {
         "Total number of errors while reporting cross-tier log start offsets to the control plane";
     static final String PENDING_PARTITIONS = "PendingPartitions";
     private static final String PENDING_PARTITIONS_DOC =
-        "Current number of partitions with a buffered cross-tier log start offset awaiting the next flush";
+        "Current number of partitions with a cross-tier log start offset buffered through enqueue and awaiting the next flush; "
+            + "synchronous reports don't buffer, so it stays 0 in production";
 
     /**
      * This method returns a list of all the metric name templates for the CrossTierLogStartReporterMetrics class.

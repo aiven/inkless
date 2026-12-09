@@ -172,7 +172,7 @@ Under ``inkless.``
   * Importance: low
 
 ``cross.tier.log.start.report.interval.ms``
-  The interval with which the leader reports the cross-tier (remote) log start offset of consolidating diskless partitions to the control plane. This is dwarfed by remote.log.manager.task.interval.ms (default 30s), which governs how often the underlying remote-retention observation is even produced, so raising this mainly trades off control-plane call frequency, not the effective staleness window.
+  The interval with which the broker flushes buffered cross-tier (remote) log start offset reports of consolidating diskless partitions to the control plane. The leader's RemoteLogManager reports the offset synchronously before it deletes expired remote segments, so this interval doesn't affect that report. It only applies to reports buffered through CrossTierLogStartReporter.enqueue, which the broker doesn't call in production.
 
   * Type: int
   * Default: 1000 (1 second)
