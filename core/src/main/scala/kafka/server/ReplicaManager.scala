@@ -682,7 +682,8 @@ class ReplicaManager(val config: KafkaConfig,
           inklessTopicPurger.foreach(_.run())
         }, sharedState.config().topicPurgerInterval().toMillis, sharedState.config().topicPurgerInterval().toMillis)
 
-      // The default 30s task delay would leave EARLIEST wrong for up to 30s after every startup.
+      // Drains reports buffered through `CrossTierLogStartReporter.enqueue`. The leader reports synchronously
+      // through `report`, so this task only matters for callers that use `enqueue`.
       scheduler.schedule("inkless-cross-tier-log-start-reporter",
         () => ReplicaManager.runIfControlPlaneAvailable(availability, "inkless-cross-tier-log-start-reporter") {
           sharedState.crossTierLogStartReporter().run()

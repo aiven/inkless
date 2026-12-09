@@ -18,6 +18,7 @@
 package kafka.server
 
 import io.aiven.inkless.common.SharedState
+import io.aiven.inkless.delete.CrossTierLogStartReporter
 import kafka.coordinator.group.CoordinatorPartitionWriter
 import kafka.coordinator.transaction.TransactionCoordinator
 import kafka.log.LogManager
@@ -62,7 +63,7 @@ import org.apache.kafka.server.util.timer.{SystemTimer, SystemTimerReaper, Timer
 import org.apache.kafka.server.util.{Deadline, FutureUtils, KafkaScheduler, NetworkPartitionMetadataClient, PartitionMetadataClient}
 import org.apache.kafka.server.{AssignmentsManager, AutoTopicCreationManager, BrokerFeatures, BrokerLifecycleManager, ClientMetricsManager, DefaultApiVersionManager, DefaultAutoTopicCreationManager, DelayedActionQueue, FetchManager, FetchSessionCacheShard, ForwardingManager, ForwardingManagerImpl, KRaftTopicCreator, NodeToControllerChannelManagerImpl, ProcessRole, RaftControllerNodeProvider}
 import org.apache.kafka.server.transaction.AddPartitionsToTxnManager
-import org.apache.kafka.storage.internals.log.{LogDirFailureChannel, LogManager => JLogManager}
+import org.apache.kafka.storage.internals.log.{LogDirFailureChannel, UnifiedLog, LogManager => JLogManager}
 import org.apache.kafka.storage.log.metrics.BrokerTopicStats
 import org.apache.kafka.server.partition.{AlterPartitionManager, DefaultAlterPartitionManager}
 import org.apache.kafka.server.share.dlq.{DefaultShareGroupDLQManager, NoOpShareGroupDLQManager, ShareGroupDLQManager}
@@ -886,14 +887,12 @@ class BrokerServer(
 
       val rlm = new RemoteLogManager(config.remoteLogManagerConfig, config.brokerId, config.logDirs.get(0), clusterId, time,
         (tp: TopicPartition) => logManager.getLog(tp),
-        (tp: TopicPartition, remoteLogStartOffset: java.lang.Long) => {
-          logManager.getLog(tp).ifPresent { log =>
-            log.updateLogStartOffsetFromRemoteTier(remoteLogStartOffset)
-          }
-          // For consolidating diskless topics, persist the leader's cross-tier earliest offset in the
-          // control plane so any broker can serve it for ListOffsets(EARLIEST). No-op for classic topics.
-          maybeInklessSharedState.foreach(_.crossTierLogStartReporter().enqueue(tp, remoteLogStartOffset))
-        },
+        (tp: TopicPartition, remoteLogStartOffset: java.lang.Long) =>
+          BrokerServer.updateRemoteLogStartOffset(
+            maybeInklessSharedState.map(_.crossTierLogStartReporter()),
+            (partition: TopicPartition) => logManager.getLog(partition),
+            tp,
+            remoteLogStartOffset),
         brokerTopicStats, metrics, endpoint.toJava,
         // Reclaim-floor / become-leader log-start override: for a consolidating diskless partition use the
         // raw control-plane remote log start instead of the local log start (pinned at the seal on a
@@ -1086,4 +1085,23 @@ class BrokerServer(
 
   override def boundPort(listenerName: ListenerName): Int = socketServer.boundPort(listenerName)
 
+}
+
+object BrokerServer {
+  /**
+   * Handles a remote log start offset advance from the `RemoteLogManager`.
+   *
+   * For consolidating diskless topics, the reporter persists the leader's cross-tier earliest offset in the
+   * control plane so any broker can serve it for ListOffsets(EARLIEST). The reporter is a no-op for classic
+   * topics. The report blocks and throws on failure: the RLM calls this before it deletes the expired remote
+   * segments, so a crash or a control-plane outage can't lose a report after the data is gone. The RLM task
+   * retries on its next run. The report goes first so a failure leaves the local log untouched.
+   */
+  private[server] def updateRemoteLogStartOffset(crossTierLogStartReporter: Option[CrossTierLogStartReporter],
+                                                 getLog: TopicPartition => Optional[UnifiedLog],
+                                                 tp: TopicPartition,
+                                                 remoteLogStartOffset: Long): Unit = {
+    crossTierLogStartReporter.foreach(_.report(tp, remoteLogStartOffset))
+    getLog(tp).ifPresent(_.updateLogStartOffsetFromRemoteTier(remoteLogStartOffset))
+  }
 }
