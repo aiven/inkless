@@ -27,6 +27,7 @@ import org.apache.kafka.common.record.internal.SimpleRecord;
 import org.apache.kafka.common.requests.FetchRequest;
 import org.apache.kafka.common.utils.MockTime;
 import org.apache.kafka.common.utils.Time;
+import org.apache.kafka.server.storage.log.FetchIsolation;
 import org.apache.kafka.server.storage.log.FetchParams;
 import org.apache.kafka.server.storage.log.FetchPartitionData;
 import org.apache.kafka.storage.log.metrics.BrokerTopicStats;
@@ -55,6 +56,7 @@ import java.util.Map;
 import java.util.Optional;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
+import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.RejectedExecutionException;
@@ -1715,6 +1717,116 @@ public class ReaderTest {
                   .hasMessageContaining("must be a distinct instance from fetchDataExecutor");
             } finally {
                 metadataExecutor.shutdownNow();
+            }
+        }
+
+        @Test
+        void consolidationFetchDoesNotMarkClientBrokerTopicStats() throws Exception {
+            final ExecutorService metadataExec = Executors.newSingleThreadExecutor();
+            final BrokerTopicStats topicStats = new BrokerTopicStats();
+            final Uuid topicId = Uuid.randomUuid();
+            final TopicIdPartition tp0 = new TopicIdPartition(topicId, 0, "consol-topic");
+            final Map<TopicIdPartition, FetchRequest.PartitionData> fetchInfos = Map.of(
+                tp0, new FetchRequest.PartitionData(topicId, 0L, 0L, 1024, Optional.empty())
+            );
+            final FetchParams params = new FetchParams(
+                FetchRequest.FUTURE_LOCAL_REPLICA_ID, -1, 0L, 1, 1024, FetchIsolation.LOG_END, Optional.empty()
+            );
+
+            final long totalBefore = topicStats.allTopicsStats().totalFetchRequestRate().count();
+            final long failedBefore = topicStats.allTopicsStats().failedFetchRequestRate().count();
+
+            try (Reader reader = new Reader(
+                time, OBJECT_KEY_CREATOR, KEY_ALIGNMENT_STRATEGY, OBJECT_CACHE,
+                coldPathControlPlane, objectFetcher, 10,
+                metadataExec, consolidationDataExecutor,
+                coldPathFetcher, 60_000L, 0, null,
+                null, 0, 0,
+                coldPathMetrics, topicStats, "consolidation-",
+                true
+            )) {
+                when(coldPathControlPlane.findBatches(anyList(), anyInt(), anyInt()))
+                    .thenReturn(List.of(FindBatchResponse.success(List.of(), 0L, 0L)));
+                final Map<TopicIdPartition, FetchPartitionData> ok = reader.fetch(params, fetchInfos).get(5, SECONDS);
+                assertThat(ok.get(tp0).error).isEqualTo(Errors.NONE);
+
+                when(coldPathControlPlane.findBatches(anyList(), anyInt(), anyInt()))
+                    .thenReturn(List.of(FindBatchResponse.offsetOutOfRange(10L, 20L)));
+                final Map<TopicIdPartition, FetchPartitionData> ooor = reader.fetch(params, fetchInfos).get(5, SECONDS);
+                assertThat(ooor.get(tp0).error).isEqualTo(Errors.OFFSET_OUT_OF_RANGE);
+
+                when(coldPathControlPlane.findBatches(anyList(), anyInt(), anyInt()))
+                    .thenReturn(List.of(FindBatchResponse.kafkaStorageError()));
+                final Map<TopicIdPartition, FetchPartitionData> storageErr = reader.fetch(params, fetchInfos).get(5, SECONDS);
+                assertThat(storageErr.get(tp0).error).isEqualTo(Errors.KAFKA_STORAGE_ERROR);
+
+                when(coldPathControlPlane.findBatches(anyList(), anyInt(), anyInt()))
+                    .thenThrow(new RuntimeException("control plane boom"));
+                assertThatThrownBy(() -> reader.fetch(params, fetchInfos).get(5, SECONDS))
+                    .isInstanceOf(ExecutionException.class);
+
+                assertThat(topicStats.allTopicsStats().totalFetchRequestRate().count()).isEqualTo(totalBefore);
+                assertThat(topicStats.allTopicsStats().failedFetchRequestRate().count()).isEqualTo(failedBefore);
+                assertThat(topicStats.topicStats(tp0.topic()).totalFetchRequestRate().count()).isZero();
+                assertThat(topicStats.topicStats(tp0.topic()).failedFetchRequestRate().count()).isZero();
+            } finally {
+                topicStats.close();
+            }
+        }
+
+        @Test
+        void clientFetchExpectedErrorsDoNotMarkFailedFetchRequestRate() throws Exception {
+            final ExecutorService metadataExec = Executors.newSingleThreadExecutor();
+            final BrokerTopicStats topicStats = new BrokerTopicStats();
+            final Uuid topicId = Uuid.randomUuid();
+            final TopicIdPartition tp0 = new TopicIdPartition(topicId, 0, "client-ooor-topic");
+            final Map<TopicIdPartition, FetchRequest.PartitionData> fetchInfos = Map.of(
+                tp0, new FetchRequest.PartitionData(topicId, 0L, 0L, 1024, Optional.empty())
+            );
+            final FetchParams params = new FetchParams(
+                FetchRequest.CONSUMER_REPLICA_ID, -1, 0L, 1, 1024, FetchIsolation.LOG_END, Optional.empty()
+            );
+
+            final long totalBefore = topicStats.allTopicsStats().totalFetchRequestRate().count();
+            final long failedBefore = topicStats.allTopicsStats().failedFetchRequestRate().count();
+
+            try (Reader reader = new Reader(
+                time, OBJECT_KEY_CREATOR, KEY_ALIGNMENT_STRATEGY, OBJECT_CACHE,
+                coldPathControlPlane, objectFetcher, 10,
+                metadataExec, consolidationDataExecutor,
+                coldPathFetcher, 60_000L, 0, null,
+                null, 0, 0,
+                coldPathMetrics, topicStats, "inkless-",
+                false
+            )) {
+                when(coldPathControlPlane.findBatches(anyList(), anyInt(), anyInt()))
+                    .thenReturn(List.of(FindBatchResponse.offsetOutOfRange(10L, 20L)));
+                final Map<TopicIdPartition, FetchPartitionData> ooor = reader.fetch(params, fetchInfos).get(5, SECONDS);
+                assertThat(ooor.get(tp0).error).isEqualTo(Errors.OFFSET_OUT_OF_RANGE);
+                assertThat(topicStats.allTopicsStats().totalFetchRequestRate().count()).isEqualTo(totalBefore + 1);
+                assertThat(topicStats.allTopicsStats().failedFetchRequestRate().count()).isEqualTo(failedBefore);
+                assertThat(topicStats.topicStats(tp0.topic()).totalFetchRequestRate().count()).isEqualTo(1L);
+                assertThat(topicStats.topicStats(tp0.topic()).failedFetchRequestRate().count()).isZero();
+
+                when(coldPathControlPlane.findBatches(anyList(), anyInt(), anyInt()))
+                    .thenReturn(List.of(FindBatchResponse.unknownTopicOrPartition()));
+                final Map<TopicIdPartition, FetchPartitionData> unknown = reader.fetch(params, fetchInfos).get(5, SECONDS);
+                assertThat(unknown.get(tp0).error).isEqualTo(Errors.UNKNOWN_TOPIC_OR_PARTITION);
+                assertThat(topicStats.allTopicsStats().totalFetchRequestRate().count()).isEqualTo(totalBefore + 2);
+                assertThat(topicStats.allTopicsStats().failedFetchRequestRate().count()).isEqualTo(failedBefore);
+                assertThat(topicStats.topicStats(tp0.topic()).totalFetchRequestRate().count()).isEqualTo(2L);
+                assertThat(topicStats.topicStats(tp0.topic()).failedFetchRequestRate().count()).isZero();
+
+                when(coldPathControlPlane.findBatches(anyList(), anyInt(), anyInt()))
+                    .thenReturn(List.of(FindBatchResponse.kafkaStorageError()));
+                final Map<TopicIdPartition, FetchPartitionData> storageErr = reader.fetch(params, fetchInfos).get(5, SECONDS);
+                assertThat(storageErr.get(tp0).error).isEqualTo(Errors.KAFKA_STORAGE_ERROR);
+                assertThat(topicStats.allTopicsStats().totalFetchRequestRate().count()).isEqualTo(totalBefore + 3);
+                assertThat(topicStats.allTopicsStats().failedFetchRequestRate().count()).isEqualTo(failedBefore + 1);
+                assertThat(topicStats.topicStats(tp0.topic()).totalFetchRequestRate().count()).isEqualTo(3L);
+                assertThat(topicStats.topicStats(tp0.topic()).failedFetchRequestRate().count()).isEqualTo(1L);
+            } finally {
+                topicStats.close();
             }
         }
     }
