@@ -149,8 +149,8 @@ public class CrossTierLogStartReporter implements Runnable, Closeable {
                 LOGGER.debug("Cross-tier log start offset report for {} returned unknown topic or partition", tidp);
             } else {
                 LOGGER.warn("Cross-tier log start offset report for {} returned error: {}", tidp, response.errors());
+                metrics.recordReportError();
             }
-            metrics.recordReportError();
             throw new CrossTierLogStartReportException(
                 "Cross-tier log start offset report for " + tidp + " returned error: " + response.errors(), null);
         }

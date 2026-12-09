@@ -21,6 +21,12 @@ import org.apache.kafka.common.TopicIdPartition;
 import org.apache.kafka.common.TopicPartition;
 import org.apache.kafka.common.Uuid;
 import org.apache.kafka.common.errors.RetriableException;
+import org.apache.kafka.common.protocol.Errors;
+import org.apache.kafka.server.metrics.KafkaMetricsGroup;
+import org.apache.kafka.server.metrics.KafkaYammerMetrics;
+
+import com.yammer.metrics.core.Gauge;
+import com.yammer.metrics.core.Metric;
 
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -31,6 +37,7 @@ import org.mockito.junit.jupiter.MockitoSettings;
 import org.mockito.quality.Strictness;
 
 import java.util.List;
+import java.util.Map;
 
 import io.aiven.inkless.cache.CrossTierLogStartCache;
 import io.aiven.inkless.control_plane.AdvanceCrossTierLogStartOffsetRequest;
@@ -254,6 +261,50 @@ class CrossTierLogStartReporterTest {
                 org.apache.kafka.common.protocol.Errors.UNKNOWN_TOPIC_OR_PARTITION, AdvanceCrossTierLogStartOffsetResponse.NO_OFFSET)));
 
         assertThrows(RetriableException.class, () -> reporter.report(TP0, 50));
+    }
+
+    @Test
+    void reportDoesNotCountUnknownTopicOrPartitionAsAnError() {
+        asConsolidatingDiskless();
+        when(controlPlane.advanceCrossTierLogStartOffset(any()))
+            .thenReturn(List.of(new AdvanceCrossTierLogStartOffsetResponse(
+                Errors.UNKNOWN_TOPIC_OR_PARTITION, AdvanceCrossTierLogStartOffsetResponse.NO_OFFSET)));
+        // The shared registry hands back the first registered gauge, so start from a fresh reporter.
+        reporter.close();
+        reporter = new CrossTierLogStartReporter(metadataView, controlPlane, cache);
+        try {
+            assertThrows(RetriableException.class, () -> reporter.report(TP0, 50));
+
+            // A topic deleted mid-cycle is routine, and flush doesn't count it either.
+            assertThat(reportErrors()).isEqualTo(0);
+        } finally {
+            reporter.close();
+        }
+    }
+
+    @Test
+    void reportCountsOtherErrorResponsesAsErrors() {
+        asConsolidatingDiskless();
+        when(controlPlane.advanceCrossTierLogStartOffset(any()))
+            .thenReturn(List.of(new AdvanceCrossTierLogStartOffsetResponse(
+                Errors.UNKNOWN_SERVER_ERROR, AdvanceCrossTierLogStartOffsetResponse.NO_OFFSET)));
+        reporter.close();
+        reporter = new CrossTierLogStartReporter(metadataView, controlPlane, cache);
+        try {
+            assertThrows(RetriableException.class, () -> reporter.report(TP0, 50));
+
+            assertThat(reportErrors()).isEqualTo(1);
+        } finally {
+            reporter.close();
+        }
+    }
+
+    private static Object reportErrors() {
+        final KafkaMetricsGroup group = new KafkaMetricsGroup(
+            CrossTierLogStartReporter.class.getPackageName(), CrossTierLogStartReporter.class.getSimpleName());
+        final Metric metric = KafkaYammerMetrics.defaultRegistry().allMetrics()
+            .get(group.metricName(CrossTierLogStartReporterMetrics.REPORT_ERRORS, Map.of()));
+        return ((Gauge<?>) metric).value();
     }
 
     @Test
