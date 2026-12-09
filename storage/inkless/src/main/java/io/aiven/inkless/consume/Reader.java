@@ -537,10 +537,12 @@ public class Reader implements AutoCloseable {
                         return;
                     }
                     LOGGER.warn("Fetch failed", throwable);
-                    for (final var entry : fetchInfos.entrySet()) {
-                        final String topic = entry.getKey().topic();
-                        brokerTopicStats.allTopicsStats().failedFetchRequestRate().mark();
-                        brokerTopicStats.topicStats(topic).failedFetchRequestRate().mark();
+                    if (!isConsolidationFetch) {
+                        for (final var entry : fetchInfos.entrySet()) {
+                            final String topic = entry.getKey().topic();
+                            brokerTopicStats.allTopicsStats().failedFetchRequestRate().mark();
+                            brokerTopicStats.topicStats(topic).failedFetchRequestRate().mark();
+                        }
                     }
                     // Record specific failure metrics based on exception type
                     if (cause instanceof FindBatchesException) {
@@ -550,14 +552,23 @@ public class Reader implements AutoCloseable {
                     }
                     fetchMetrics.fetchFailed();
                 } else {
-                    for (final var entry : topicIdPartitionFetchPartitionDataMap.entrySet()) {
-                        final String topic = entry.getKey().topic();
-                        if (entry.getValue().error == Errors.NONE) {
+                    // Internal consolidation fetches report through `ConsolidationFetchMetrics`, not
+                    // client-facing `BrokerTopicMetrics`. For client fetches, match classic Kafka
+                    // (`ReplicaManager`): count every partition toward `totalFetchRequestRate` and
+                    // don't count expected `OFFSET_OUT_OF_RANGE` or `UNKNOWN_TOPIC_OR_PARTITION`
+                    // responses as broker fetch failures.
+                    if (!isConsolidationFetch) {
+                        for (final var entry : topicIdPartitionFetchPartitionDataMap.entrySet()) {
+                            final String topic = entry.getKey().topic();
+                            final Errors error = entry.getValue().error;
                             brokerTopicStats.allTopicsStats().totalFetchRequestRate().mark();
                             brokerTopicStats.topicStats(topic).totalFetchRequestRate().mark();
-                        } else {
-                            brokerTopicStats.allTopicsStats().failedFetchRequestRate().mark();
-                            brokerTopicStats.topicStats(topic).failedFetchRequestRate().mark();
+                            if (error != Errors.NONE
+                                && error != Errors.OFFSET_OUT_OF_RANGE
+                                && error != Errors.UNKNOWN_TOPIC_OR_PARTITION) {
+                                brokerTopicStats.allTopicsStats().failedFetchRequestRate().mark();
+                                brokerTopicStats.topicStats(topic).failedFetchRequestRate().mark();
+                            }
                         }
                     }
                     fetchMetrics.fetchCompleted(startAt);
