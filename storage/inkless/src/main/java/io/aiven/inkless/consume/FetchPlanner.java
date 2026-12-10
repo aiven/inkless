@@ -23,6 +23,10 @@ import org.apache.kafka.common.utils.Time;
 
 import java.time.Duration;
 import java.time.Instant;
+import java.util.ArrayList;
+import java.util.HashMap;
+import java.util.HashSet;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -44,7 +48,7 @@ import java.util.stream.Collectors;
 import java.util.stream.Stream;
 
 import io.aiven.inkless.TimeUtils;
-import io.aiven.inkless.cache.BoundingRangeAlignment;
+import io.aiven.inkless.cache.FixedBlockAlignment;
 import io.aiven.inkless.cache.KeyAlignmentStrategy;
 import io.aiven.inkless.cache.ObjectCache;
 import io.aiven.inkless.common.ByteRange;
@@ -74,7 +78,7 @@ import io.github.bucket4j.Bucket;
  */
 public class FetchPlanner implements Supplier<List<FetchPlanner.FetchRequestWithFuture>> {
 
-    private static final KeyAlignmentStrategy COLD_PATH_ALIGNMENT = new BoundingRangeAlignment();
+    static final long UNBOUNDED_COLD_OBJECT_BYTES = Long.MAX_VALUE;
 
     private final Time time;
     private final ObjectKeyCreator objectKeyCreator;
@@ -94,6 +98,7 @@ public class FetchPlanner implements Supplier<List<FetchPlanner.FetchRequestWith
     private final ConcurrentHashMap<CompletableFuture<?>, AtomicBoolean> hedgeGuards;
     private final Map<TopicIdPartition, FindBatchResponse> batchCoordinates;
     private final boolean isConsolidationFetch;
+    private final long maxColdObjectBytes;
     private final InklessFetchMetrics metrics;
 
     public FetchPlanner(
@@ -113,6 +118,7 @@ public class FetchPlanner implements Supplier<List<FetchPlanner.FetchRequestWith
         ConcurrentHashMap<CompletableFuture<?>, AtomicBoolean> hedgeGuards,
         Map<TopicIdPartition, FindBatchResponse> batchCoordinates,
         boolean isConsolidationFetch,
+        long maxColdObjectBytes,
         InklessFetchMetrics metrics
     ) {
         this.time = time;
@@ -131,6 +137,7 @@ public class FetchPlanner implements Supplier<List<FetchPlanner.FetchRequestWith
         this.hedgeGuards = hedgeGuards;
         this.batchCoordinates = batchCoordinates;
         this.isConsolidationFetch = isConsolidationFetch;
+        this.maxColdObjectBytes = maxColdObjectBytes;
         this.metrics = metrics;
     }
 
@@ -141,11 +148,28 @@ public class FetchPlanner implements Supplier<List<FetchPlanner.FetchRequestWith
      */
     @Override
     public List<FetchRequestWithFuture> get() {
+        return plan().requestsWithFutures();
+    }
+
+    /**
+     * Executes the fetch plan and returns both admitted batch coordinates and submitted futures.
+     *
+     * <p>Partitions and batches past {@code maxColdObjectBytes} (clamped at {@code 0} with a
+     * request-level first-batch grant) become empty {@code Errors.NONE} responses so
+     * {@code FetchCompleter} returns a clean prefix and keeps deferred partitions at the head of
+     * rotation.
+     *
+     * @return the admitted batch coordinates paired with their submitted fetch futures
+     */
+    PlannedFetch plan() {
         return TimeUtils.measureDurationMsSupplier(
             time,
             () -> {
-                final List<ObjectFetchRequest> requests = planJobs(batchCoordinates);
-                return submitAllRequests(requests);
+                final PlannedJobs plannedJobs = planJobsWithCoordinates(batchCoordinates);
+                return new PlannedFetch(
+                    plannedJobs.batchCoordinates(),
+                    submitAllRequests(plannedJobs.requests())
+                );
             },
             metrics::fetchPlanFinished
         );
@@ -154,95 +178,223 @@ public class FetchPlanner implements Supplier<List<FetchPlanner.FetchRequestWith
     /**
      * Plans fetch jobs from batch coordinates.
      *
-     * <p>This method filters out responses with errors and groups batches by object key.
-     * If all responses have errors or batchCoordinates is empty, this returns an empty list,
-     * which is handled gracefully by the caller (no fetch requests are submitted).
+     * <p>Filters out responses with errors and groups batches by object key.
+     * If all responses have errors or batchCoordinates is empty, returns an empty list,
+     * which the caller handles without submitting fetch requests.
      *
      * @param batchCoordinates map of partition to batch information
      * @return list of planned fetch requests (empty if no valid batches found)
      */
     List<ObjectFetchRequest> planJobs(final Map<TopicIdPartition, FindBatchResponse> batchCoordinates) {
-        // Group batches by object key and collect full BatchInfo for metadata aggregation
-        final Set<Map.Entry<String, List<BatchInfo>>> objectKeysToBatches =
-            batchCoordinates.values().stream()
-                // Filter out responses with errors
-                .filter(findBatch -> findBatch.errors() == Errors.NONE)
-                .map(FindBatchResponse::batches)
-                .peek(batches -> metrics.recordFetchBatchSize(batches.size()))
-                .flatMap(List::stream)
-                .collect(Collectors.groupingBy(
-                    BatchInfo::objectKey,
-                    Collectors.toList()
-                ))
-                .entrySet();
-
-        metrics.recordFetchObjectsSize(objectKeysToBatches.size());
-
-        // Create fetch requests with aligned byte ranges and aggregated metadata
-        return objectKeysToBatches.stream()
-            .flatMap(e -> createFetchRequests(e.getKey(), e.getValue()))
-            .collect(Collectors.toList());
+        return planJobsWithCoordinates(batchCoordinates).requests();
     }
 
-    /**
-     * Creates fetch requests for a single object with multiple batches.
-     * Aggregates metadata and selects range strategy based on data recency:
-     * - Hot path (recent data): aligns ranges for cache efficiency
-     * - Cold path (lagging consumers): single bounding range to minimize HTTP requests
-     */
-    private Stream<ObjectFetchRequest> createFetchRequests(
-        final String objectKey,
-        final List<BatchInfo> batches
-    ) {
-        if (batches.isEmpty()) {
-            return Stream.empty(); // Defensive: shouldn't happen, but handle gracefully
+    private PlannedJobs planJobsWithCoordinates(final Map<TopicIdPartition, FindBatchResponse> coordinates) {
+        // Bound physical cold-path object bytes per fetch before submitting storage requests.
+        // Without this cap, small batches scattered across many multi-partition WAL objects amplify
+        // a bounded logical fetch into gigabytes pinned on heap in `allOfFileExtents`.
+        // Treat <= 0 as a 0-byte budget (only the request-level first-batch grant passes) so a
+        // client setting `fetch.max.bytes=0` can't turn off the cap.
+        final long effectiveMaxColdBytes = Math.max(0L, maxColdObjectBytes);
+        final long planTimeMs = time.milliseconds();
+        final boolean fixedBlockAlignment = keyAlignment instanceof FixedBlockAlignment;
+        // Classify each object's recency across all successful coordinates before trimming so a
+        // later recent batch in the same WAL object selects the hot cache path for the whole object.
+        final Map<String, Long> objectMaxTimestamps = new HashMap<>();
+        for (final FindBatchResponse response : coordinates.values()) {
+            if (response.errors() == Errors.NONE) {
+                for (final BatchInfo batch : response.batches()) {
+                    objectMaxTimestamps.merge(batch.objectKey(), batch.metadata().batchMaxTimestamp(), Math::max);
+                }
+            }
+        }
+        final Map<TopicIdPartition, FindBatchResponse> admittedCoordinates = new LinkedHashMap<>(coordinates.size());
+        final Map<String, ObjectPlanState> objectStates = new LinkedHashMap<>();
+        long plannedColdBytes = 0L;
+        int admittedTotalBatches = 0;
+
+        for (final Map.Entry<TopicIdPartition, FindBatchResponse> entry : coordinates.entrySet()) {
+            final TopicIdPartition tidp = entry.getKey();
+            final FindBatchResponse response = entry.getValue();
+            if (response.errors() != Errors.NONE) {
+                admittedCoordinates.put(tidp, response);
+                continue;
+            }
+            if (response.batches().isEmpty()) {
+                metrics.recordFetchBatchSize(0);
+                admittedCoordinates.put(tidp, response);
+                continue;
+            }
+
+            final List<BatchInfo> admittedBatches = new ArrayList<>(response.batches().size());
+            for (final BatchInfo batch : response.batches()) {
+                final String objectKey = batch.objectKey();
+                final ObjectPlanState state = objectStates.get(objectKey);
+                final long objectMaxTs = state != null ? state.maxTimestamp : objectMaxTimestamps.get(objectKey);
+                final boolean objectLagging = state != null ? state.lagging : isLagging(objectMaxTs, planTimeMs);
+                final boolean objectIsCold = isConsolidationFetch || objectLagging;
+                final ByteRange batchRange = batch.metadata().range();
+                final long oldColdBytes = state == null ? 0L : state.coldBytes;
+                final Set<ByteRange> batchAlignedBlocks = (!objectLagging && fixedBlockAlignment)
+                    ? keyAlignment.align(List.of(batchRange))
+                    : Set.of();
+                final long newColdBytes = computeColdBytes(
+                    state, batchRange, batchAlignedBlocks, objectIsCold, objectLagging, fixedBlockAlignment
+                );
+                final long delta = newColdBytes - oldColdBytes;
+
+                // Only enforce the cold byte budget when this batch adds cold bytes: hot (cached)
+                // partitions and batches co-located in an already-planned extent cost 0 cold bytes.
+                // Request-level `minOneMessage` grant: always admit the first batch so one
+                // extent larger than `maxColdObjectBytes` still makes progress.
+                if (delta > 0L
+                    && admittedTotalBatches > 0
+                    && delta > effectiveMaxColdBytes - plannedColdBytes) {
+                    break;
+                }
+
+                final ObjectPlanState targetState = state != null
+                    ? state
+                    : objectStates.computeIfAbsent(objectKey, k -> new ObjectPlanState(objectMaxTs, objectLagging));
+                targetState.add(batchRange, newColdBytes, batchAlignedBlocks);
+                plannedColdBytes += delta;
+                admittedTotalBatches++;
+                admittedBatches.add(batch);
+            }
+
+            metrics.recordFetchBatchSize(admittedBatches.size());
+            if (admittedBatches.size() == response.batches().size()) {
+                admittedCoordinates.put(tidp, response);
+            } else {
+                admittedCoordinates.put(
+                    tidp,
+                    FindBatchResponse.success(admittedBatches, response.logStartOffset(), response.highWatermark())
+                );
+            }
         }
 
-        // Use max timestamp for hot/cold path decision.
-        // Objects contain multi-partition data, so if ANY batch is recent, use hot path (cache + priority).
-        // Since we check for empty batches above, max() is guaranteed to have a value here.
-        final long timestamp = batches.stream()
-            .mapToLong(b -> b.metadata().batchMaxTimestamp())
-            .max()
-            .getAsLong();
+        metrics.recordFetchObjectsSize(objectStates.size());
 
-        // Extract byte ranges
-        final List<ByteRange> byteRanges = batches.stream()
-            .map(b -> b.metadata().range())
+        final List<ObjectFetchRequest> requests = objectStates.entrySet().stream()
+            .flatMap(e -> createFetchRequestsFromState(e.getKey(), e.getValue(), fixedBlockAlignment))
             .collect(Collectors.toList());
+        return new PlannedJobs(admittedCoordinates, requests);
+    }
 
-        // Compute the lagging decision once during planning so range strategy and execution path stay consistent.
-        final boolean lagging = isLagging(timestamp);
+    private long computeColdBytes(
+        final ObjectPlanState state,
+        final ByteRange batchRange,
+        final Set<ByteRange> batchAlignedBlocks,
+        final boolean candidateIsCold,
+        final boolean candidateLagging,
+        final boolean fixedBlockAlignment
+    ) {
+        if (!candidateIsCold) {
+            return 0L;
+        }
+        if (candidateLagging) {
+            final long batchEnd = batchRange.offset() + batchRange.size();
+            final long minOffset = state == null ? batchRange.offset() : Math.min(state.minOffset, batchRange.offset());
+            final long maxEnd = state == null ? batchEnd : Math.max(state.maxEnd, batchEnd);
+            return maxEnd - minOffset;
+        }
+        // FixedBlockAlignment is additive per range, so compute incremental block bytes in O(1)
+        // instead of re-aligning all prior batches in this object.
+        if (fixedBlockAlignment) {
+            long alignedBytes = state == null ? 0L : state.alignedBlockBytes;
+            for (final ByteRange block : batchAlignedBlocks) {
+                if (state == null || !state.alignedBlocks.contains(block)) {
+                    alignedBytes += block.size();
+                }
+            }
+            return alignedBytes;
+        }
+        final List<ByteRange> candidateRanges;
+        if (state == null) {
+            candidateRanges = List.of(batchRange);
+        } else {
+            candidateRanges = new ArrayList<>(state.ranges.size() + 1);
+            candidateRanges.addAll(state.ranges);
+            candidateRanges.add(batchRange);
+        }
+        long alignedBytes = 0L;
+        for (final ByteRange aligned : keyAlignment.align(candidateRanges)) {
+            alignedBytes += aligned.size();
+        }
+        return alignedBytes;
+    }
 
-        // Select range strategy based on data recency:
-        // - Hot path: align to fixed blocks for cache hit rate
-        // - Cold path: single bounding range to minimize HTTP requests (cache is bypassed anyway)
+    private Stream<ObjectFetchRequest> createFetchRequestsFromState(
+        final String objectKey,
+        final ObjectPlanState state,
+        final boolean fixedBlockAlignment
+    ) {
+        final boolean lagging = state.lagging;
         final Set<ByteRange> fetchRanges = lagging
-            ? COLD_PATH_ALIGNMENT.align(byteRanges)
-            : keyAlignment.align(byteRanges);
-
-        // Create a fetch request for each range with aggregated metadata
+            ? Set.of(new ByteRange(state.minOffset, state.maxEnd - state.minOffset))
+            : (fixedBlockAlignment ? state.alignedBlocks : keyAlignment.align(state.ranges));
         return fetchRanges.stream()
             .map(byteRange -> new ObjectFetchRequest(
                 objectKeyCreator.from(objectKey),
                 byteRange,
-                timestamp,
+                state.maxTimestamp,
                 lagging
             ));
     }
+
+    private static final class ObjectPlanState {
+        private final List<ByteRange> ranges = new ArrayList<>();
+        private final Set<ByteRange> alignedBlocks = new HashSet<>();
+        private final long maxTimestamp;
+        private final boolean lagging;
+        private long minOffset = Long.MAX_VALUE;
+        private long maxEnd = Long.MIN_VALUE;
+        private long alignedBlockBytes = 0L;
+        private long coldBytes = 0L;
+
+        private ObjectPlanState(final long maxTimestamp, final boolean lagging) {
+            this.maxTimestamp = maxTimestamp;
+            this.lagging = lagging;
+        }
+
+        private void add(
+            final ByteRange range,
+            final long updatedColdBytes,
+            final Set<ByteRange> batchAlignedBlocks
+        ) {
+            ranges.add(range);
+            minOffset = Math.min(minOffset, range.offset());
+            maxEnd = Math.max(maxEnd, range.offset() + range.size());
+            coldBytes = updatedColdBytes;
+            for (final ByteRange block : batchAlignedBlocks) {
+                if (alignedBlocks.add(block)) {
+                    alignedBlockBytes += block.size();
+                }
+            }
+        }
+    }
+
+    private record PlannedJobs(
+        Map<TopicIdPartition, FindBatchResponse> batchCoordinates,
+        List<ObjectFetchRequest> requests
+    ) {}
+
+    public record PlannedFetch(
+        Map<TopicIdPartition, FindBatchResponse> batchCoordinates,
+        List<FetchRequestWithFuture> requestsWithFutures
+    ) {}
 
     /**
      * Determines if data with the given timestamp should use the cold (lagging) path.
      * This decision is computed once during planning and carried through via {@link ObjectFetchRequest#lagging()}
      * to ensure range strategy (aligned vs bounding) and execution path (cache vs bypass) stay consistent.
      */
-    private boolean isLagging(final long timestamp) {
+    private boolean isLagging(final long timestamp, final long currentTimeMs) {
         final boolean laggingFeatureEnabled = laggingFetchDataExecutor != null && laggingObjectFetcher != null;
         if (!laggingFeatureEnabled) {
             return false;
         }
-        final long currentTime = time.milliseconds();
-        final long dataAge = Math.max(0, currentTime - timestamp);
+        final long dataAge = Math.max(0, currentTimeMs - timestamp);
         return dataAge > laggingConsumerThresholdMs;
     }
 
