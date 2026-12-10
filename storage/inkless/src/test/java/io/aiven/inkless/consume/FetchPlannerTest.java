@@ -1088,6 +1088,7 @@ public class FetchPlannerTest {
                             new ConcurrentHashMap<>(),
                             coordinates,
                             false,
+                            FetchPlanner.UNBOUNDED_COLD_OBJECT_BYTES,
                             metrics
                         );
 
@@ -1168,6 +1169,7 @@ public class FetchPlannerTest {
                         new ConcurrentHashMap<>(),
                         coordinates,
                         false,
+                        FetchPlanner.UNBOUNDED_COLD_OBJECT_BYTES,
                         metrics
                     );
 
@@ -1299,6 +1301,7 @@ public class FetchPlannerTest {
                             new ConcurrentHashMap<>(),
                             coordinates,
                             false,
+                            FetchPlanner.UNBOUNDED_COLD_OBJECT_BYTES,
                             metrics
                         );
 
@@ -1652,6 +1655,7 @@ public class FetchPlannerTest {
             new ConcurrentHashMap<>(),
             batchCoordinatesFuture,
             false,
+            FetchPlanner.UNBOUNDED_COLD_OBJECT_BYTES,
             metrics
         );
     }
@@ -1727,6 +1731,7 @@ public class FetchPlannerTest {
                 hedgeGuards,
                 coordinates,
                 false,
+                FetchPlanner.UNBOUNDED_COLD_OBJECT_BYTES,
                 metrics
             );
         }
@@ -1810,6 +1815,7 @@ public class FetchPlannerTest {
                     hedgeGuards,
                     coordinates,
                     false,
+                    FetchPlanner.UNBOUNDED_COLD_OBJECT_BYTES,
                     metrics
                 );
 
@@ -1914,6 +1920,7 @@ public class FetchPlannerTest {
                     hedgeGuards,
                     coordinates,
                     false,
+                    FetchPlanner.UNBOUNDED_COLD_OBJECT_BYTES,
                     metrics
                 );
 
@@ -1979,6 +1986,7 @@ public class FetchPlannerTest {
                     hedgeGuards,
                     coordinates,
                     false,
+                    FetchPlanner.UNBOUNDED_COLD_OBJECT_BYTES,
                     metrics
                 );
 
@@ -2043,6 +2051,7 @@ public class FetchPlannerTest {
                     hedgeGuards,
                     coordinates,
                     false,
+                    FetchPlanner.UNBOUNDED_COLD_OBJECT_BYTES,
                     metrics
                 );
 
@@ -2113,6 +2122,7 @@ public class FetchPlannerTest {
                     hedgeGuards,
                     coordinates,
                     false,
+                    FetchPlanner.UNBOUNDED_COLD_OBJECT_BYTES,
                     metrics
                 );
 
@@ -2189,6 +2199,7 @@ public class FetchPlannerTest {
                     hedgeGuards,
                     coordinates,
                     false,
+                    FetchPlanner.UNBOUNDED_COLD_OBJECT_BYTES,
                     metrics
                 );
 
@@ -2254,6 +2265,7 @@ public class FetchPlannerTest {
                 hedgeGuards,
                 coordinates,
                 false,
+                FetchPlanner.UNBOUNDED_COLD_OBJECT_BYTES,
                 metrics
             );
 
@@ -2316,6 +2328,7 @@ public class FetchPlannerTest {
                     hedgeGuards,
                     coordinates,
                     false,
+                    FetchPlanner.UNBOUNDED_COLD_OBJECT_BYTES,
                     metrics
                 );
 
@@ -2386,12 +2399,14 @@ public class FetchPlannerTest {
                 final FetchPlanner planner1 = new FetchPlanner(
                     time, OBJECT_KEY_CREATOR, keyAlignmentStrategy, cache, fetcher,
                     multiExecutor, fetcher, 60 * 1000L, null, laggingFetchDataExecutor,
-                    hedgeScheduler, 0, hedgeThresholdMs, hedgeGuards, coordinates, false, metrics
+                    hedgeScheduler, 0, hedgeThresholdMs, hedgeGuards, coordinates, false,
+                    FetchPlanner.UNBOUNDED_COLD_OBJECT_BYTES, metrics
                 );
                 final FetchPlanner planner2 = new FetchPlanner(
                     time, OBJECT_KEY_CREATOR, keyAlignmentStrategy, cache, fetcher,
                     multiExecutor, fetcher, 60 * 1000L, null, laggingFetchDataExecutor,
-                    hedgeScheduler, 0, hedgeThresholdMs, hedgeGuards, coordinates, false, metrics
+                    hedgeScheduler, 0, hedgeThresholdMs, hedgeGuards, coordinates, false,
+                    FetchPlanner.UNBOUNDED_COLD_OBJECT_BYTES, metrics
                 );
 
                 final List<FetchPlanner.FetchRequestWithFuture> results1 = planner1.get();
@@ -2477,6 +2492,7 @@ public class FetchPlannerTest {
                     hedgeGuards,
                     coordinates,
                     false,
+                    FetchPlanner.UNBOUNDED_COLD_OBJECT_BYTES,
                     metrics
                 );
 
@@ -2551,6 +2567,7 @@ public class FetchPlannerTest {
                     hedgeGuards,
                     coordinates,
                     false,
+                    FetchPlanner.UNBOUNDED_COLD_OBJECT_BYTES,
                     metrics
                 );
 
@@ -2791,6 +2808,7 @@ public class FetchPlannerTest {
                 new ConcurrentHashMap<>(),
                 coordinates,
                 true, // isConsolidationFetch
+                FetchPlanner.UNBOUNDED_COLD_OBJECT_BYTES,
                 metrics
             );
         }
@@ -3001,6 +3019,7 @@ public class FetchPlannerTest {
                     new ConcurrentHashMap<>(),
                     coordinates,
                     false,
+                    FetchPlanner.UNBOUNDED_COLD_OBJECT_BYTES,
                     metrics
                 );
                 final long range = planner.planJobs(coordinates).get(0).byteRange().size();
@@ -3169,6 +3188,7 @@ public class FetchPlannerTest {
             new ConcurrentHashMap<>(),
             batchCoordinates,
             false,
+            FetchPlanner.UNBOUNDED_COLD_OBJECT_BYTES,
             metrics
         );
     }

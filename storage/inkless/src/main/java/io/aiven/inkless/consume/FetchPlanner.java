@@ -118,47 +118,6 @@ public class FetchPlanner implements Supplier<List<FetchPlanner.FetchRequestWith
         ConcurrentHashMap<CompletableFuture<?>, AtomicBoolean> hedgeGuards,
         Map<TopicIdPartition, FindBatchResponse> batchCoordinates,
         boolean isConsolidationFetch,
-        InklessFetchMetrics metrics
-    ) {
-        this(
-            time,
-            objectKeyCreator,
-            keyAlignment,
-            cache,
-            objectFetcher,
-            fetchDataExecutor,
-            laggingObjectFetcher,
-            laggingConsumerThresholdMs,
-            laggingRateLimiter,
-            laggingFetchDataExecutor,
-            hedgeScheduler,
-            hedgeTtfbThresholdMs,
-            hedgeTotalTimeThresholdMs,
-            hedgeGuards,
-            batchCoordinates,
-            isConsolidationFetch,
-            UNBOUNDED_COLD_OBJECT_BYTES,
-            metrics
-        );
-    }
-
-    public FetchPlanner(
-        Time time,
-        ObjectKeyCreator objectKeyCreator,
-        KeyAlignmentStrategy keyAlignment,
-        ObjectCache cache,
-        ObjectFetcher objectFetcher,
-        ExecutorService fetchDataExecutor,
-        ObjectFetcher laggingObjectFetcher,
-        long laggingConsumerThresholdMs,
-        Bucket laggingRateLimiter,
-        ExecutorService laggingFetchDataExecutor,
-        ScheduledExecutorService hedgeScheduler,
-        long hedgeTtfbThresholdMs,
-        long hedgeTotalTimeThresholdMs,
-        ConcurrentHashMap<CompletableFuture<?>, AtomicBoolean> hedgeGuards,
-        Map<TopicIdPartition, FindBatchResponse> batchCoordinates,
-        boolean isConsolidationFetch,
         long maxColdObjectBytes,
         InklessFetchMetrics metrics
     ) {
