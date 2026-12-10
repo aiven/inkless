@@ -3647,11 +3647,17 @@ public class ReplicationControlManager {
             configurationControl.computeEffectiveTopicConfigs(topicOverrides);
         boolean uncleanEnabled = Boolean.parseBoolean(
             effectiveTopicConfigs.get(UNCLEAN_LEADER_ELECTION_ENABLE_CONFIG).value());
-        boolean disklessEnabled = topicOverrides.containsKey(DISKLESS_ENABLE_CONFIG)
-            ? Boolean.parseBoolean(topicOverrides.get(DISKLESS_ENABLE_CONFIG))
+        // A topic that predates log.diskless.enable=true carries no override and resolves to the
+        // cluster default, yet stays classic. Only a change to the override starts a switch.
+        String currentOverride =
+            configurationControl.currentTopicConfig(topicName).get(DISKLESS_ENABLE_CONFIG);
+        String projectedOverride = topicOverrides.get(DISKLESS_ENABLE_CONFIG);
+        boolean overrideChanged = !Objects.equals(currentOverride, projectedOverride);
+        boolean disklessEnabled = projectedOverride != null
+            ? Boolean.parseBoolean(projectedOverride)
             : defaultDisklessEnable;
         boolean hasLocalClassicPrefix = hasAnyPartitionWithLocalClassicPrefix(topicInfo);
-        boolean initiatingSwitch = disklessEnabled && !isDisklessTopic(topicName);
+        boolean initiatingSwitch = overrideChanged && disklessEnabled && !isDisklessTopic(topicName);
 
         // Unclean leader election is incompatible with diskless
         if (uncleanEnabled) {
