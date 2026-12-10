@@ -482,46 +482,40 @@ public class Reader implements AutoCloseable {
 
         // Plan & Submit (completing thread): Create fetch plan and submit to cache (non-blocking)
         // Runs on the thread that completed batchCoordinates (metadataExecutor thread)
-        return batchCoordinates.thenApply(coordinates -> {
-                // FetchPlanner creates a plan and submits requests to cache
-                // Recent vs lagging consumer path separation happens here based on data age
-                // Rate limiter is reused across all requests for consistent rate limiting
-                return new FetchPlanner(
-                    time,
-                    objectKeyCreator,
-                    keyAlignmentStrategy,
-                    cache,
-                    objectFetcher,
-                    fetchDataExecutor,
-                    laggingConsumerObjectFetcher,
-                    laggingConsumerThresholdMs,
-                    rateLimiter,
-                    laggingFetchDataExecutor,
-                    hedgeScheduler,
-                    hedgeTtfbThresholdMs,
-                    hedgeTotalTimeThresholdMs,
-                    hedgeGuards,
-                    coordinates,
-                    isConsolidationFetch,
-                    fetchMetrics
-                ).get();
-            })
+        return batchCoordinates.thenApply(coordinates -> new FetchPlanner(
+                time,
+                objectKeyCreator,
+                keyAlignmentStrategy,
+                cache,
+                objectFetcher,
+                fetchDataExecutor,
+                laggingConsumerObjectFetcher,
+                laggingConsumerThresholdMs,
+                rateLimiter,
+                laggingFetchDataExecutor,
+                hedgeScheduler,
+                hedgeTtfbThresholdMs,
+                hedgeTotalTimeThresholdMs,
+                hedgeGuards,
+                coordinates,
+                isConsolidationFetch,
+                params.maxBytes,
+                fetchMetrics
+            ).plan())
             // Fetch Data (dataExecutor): Flatten list of futures into single future with all results
             // Actual remote fetches happen on dataExecutor only when cache misses
-            .thenCompose(requestsWithFutures ->
-                allOfFileExtents(requestsWithFutures, time, fetchMetrics, inFlight, failedReadLog))
-            // Complete Fetch (completing thread): Combine fetched data with batch coordinates to build final response
-            // Runs on whichever thread completes last (typically dataExecutor thread)
-            .thenCombine(batchCoordinates, (fileExtents, coordinates) ->
-                new FetchCompleter(
-                    time,
-                    objectKeyCreator,
-                    fetchInfos,
-                    coordinates,
-                    fileExtents,
-                    fetchMetrics::fetchCompletionFinished,
-                    fetchMetrics
-                ).get()
+            .thenCompose(planned ->
+                allOfFileExtents(planned.requestsWithFutures(), time, fetchMetrics, inFlight, failedReadLog)
+                    // Complete Fetch (completing thread): combine fetched data with admitted coordinates
+                    .thenApply(fileExtents -> new FetchCompleter(
+                        time,
+                        objectKeyCreator,
+                        fetchInfos,
+                        planned.batchCoordinates(),
+                        fileExtents,
+                        fetchMetrics::fetchCompletionFinished,
+                        fetchMetrics
+                    ).get())
             )
             .whenComplete((topicIdPartitionFetchPartitionDataMap, throwable) -> {
                 inFlight.release();

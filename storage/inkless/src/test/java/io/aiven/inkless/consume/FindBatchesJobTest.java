@@ -35,6 +35,7 @@ import org.mockito.junit.jupiter.MockitoSettings;
 import org.mockito.quality.Strictness;
 
 import java.util.ArrayList;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
@@ -105,6 +106,29 @@ public class FindBatchesJobTest {
         // FindBatchesException would hide a reported outage behind an UNKNOWN_SERVER_ERROR.
         assertThatThrownBy(job::get)
             .isInstanceOf(ControlPlaneUnavailableException.class);
+    }
+
+    @Test
+    public void preservesRequestOrderInResponseMap() {
+        final TopicIdPartition p2 = new TopicIdPartition(topicId, 2, "diskless-topic");
+        final TopicIdPartition p0 = new TopicIdPartition(topicId, 0, "diskless-topic");
+        final TopicIdPartition p1 = new TopicIdPartition(topicId, 1, "diskless-topic");
+        final Map<TopicIdPartition, FetchRequest.PartitionData> fetchInfos = new LinkedHashMap<>();
+        fetchInfos.put(p2, new FetchRequest.PartitionData(topicId, 0, 0, 1000, Optional.empty()));
+        fetchInfos.put(p0, new FetchRequest.PartitionData(topicId, 0, 0, 1000, Optional.empty()));
+        fetchInfos.put(p1, new FetchRequest.PartitionData(topicId, 0, 0, 1000, Optional.empty()));
+
+        final List<FindBatchResponse> cpResponses = List.of(
+            FindBatchResponse.success(List.of(), 0L, 10L),
+            FindBatchResponse.success(List.of(), 0L, 20L),
+            FindBatchResponse.success(List.of(), 0L, 30L)
+        );
+        when(controlPlane.findBatches(anyList(), anyInt(), anyInt())).thenReturn(cpResponses);
+
+        final FindBatchesJob job = new FindBatchesJob(time, controlPlane, params, fetchInfos, maxBatchesPerPartition, durationMs -> {});
+        final Map<TopicIdPartition, FindBatchResponse> result = job.get();
+
+        assertThat(result.keySet()).containsExactly(p2, p0, p1);
     }
 
 }

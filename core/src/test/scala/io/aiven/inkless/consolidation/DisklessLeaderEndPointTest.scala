@@ -1868,7 +1868,7 @@ class DisklessLeaderEndPointTest {
     assertEquals(8 * 1024 * 1024, config.disklessConsolidationFetchMinBytes)
     assertEquals(1000, config.disklessConsolidationFetchMaxWaitMs)
     assertEquals(1, config.disklessConsolidationNumFetchers)
-    assertEquals(0, config.disklessConsolidationFindBatchesMaxPerPartition)
+    assertEquals(1024, config.disklessConsolidationFindBatchesMaxPerPartition)
     assertEquals(4, config.disklessConsolidationFetchMetadataThreadPoolSize)
     assertEquals(8, config.disklessConsolidationFetchDataThreadPoolSize)
   }
