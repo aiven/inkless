@@ -85,7 +85,7 @@ public class InklessFetchMetrics {
     private static final String FETCH_RESPONSE_SIZE_DOC = "Total bytes returned to the caller in each fetch response, recorded for every fetch (0 when no data was served, e.g. a caught-up long-poll or an all-error response).";
     private static final String FETCH_LAGGING_OBJECT_BYTES = "FetchLaggingObjectBytes";
     private static final String FETCH_LAGGING_OBJECT_BYTES_DOC = "Bytes of object data one fetch request held from cache-bypassing (cold) fetches, summed over the request. "
-        + "No other request holds them, the request holds all of them until it completes, and nothing caps the total.";
+        + "No other request holds them and the request holds all of them until it completes; FetchPlanner caps planned cold bytes per request at params.maxBytes (modulo the first-batch grant).";
     private static final String IN_FLIGHT_LAGGING_OBJECT_BYTES = "InFlightLaggingObjectBytes";
     private static final String IN_FLIGHT_LAGGING_OBJECT_BYTES_DOC = "Bytes of cache-bypassing (cold) object data held right now by the requests this metrics group serves: the buffer of every running download plus every payload that arrived and is still held. "
         + "Jobs waiting in a queue and jobs rejected at submission hold nothing and are not counted.";
