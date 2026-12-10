@@ -51,6 +51,7 @@ import java.nio.channels.ReadableByteChannel;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Collections;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
@@ -78,6 +79,7 @@ import io.aiven.inkless.control_plane.FindBatchResponse;
 import io.aiven.inkless.generated.FileExtent;
 import io.aiven.inkless.storage_backend.common.KeyNotFoundException;
 import io.aiven.inkless.storage_backend.common.ObjectFetcher;
+import io.aiven.inkless.storage_backend.common.SizedReadableByteChannel;
 import io.aiven.inkless.storage_backend.common.StorageBackend;
 import io.aiven.inkless.storage_backend.common.StorageBackendException;
 
@@ -123,8 +125,15 @@ public class ReaderTest {
     private ControlPlane controlPlane;
     @Mock
     private ObjectFetcher objectFetcher;
-    @Mock
-    private FetchParams fetchParams;
+    private final FetchParams fetchParams = new FetchParams(
+        FetchRequest.ORDINARY_CONSUMER_ID,
+        -1L,
+        0L,
+        1,
+        1024 * 1024,
+        FetchIsolation.HIGH_WATERMARK,
+        Optional.empty()
+    );
     @Mock
     private InklessFetchMetrics fetchMetrics;
 
@@ -1825,6 +1834,64 @@ public class ReaderTest {
                 assertThat(topicStats.allTopicsStats().failedFetchRequestRate().count()).isEqualTo(failedBefore + 1);
                 assertThat(topicStats.topicStats(tp0.topic()).totalFetchRequestRate().count()).isEqualTo(3L);
                 assertThat(topicStats.topicStats(tp0.topic()).failedFetchRequestRate().count()).isEqualTo(1L);
+            } finally {
+                topicStats.close();
+            }
+        }
+
+        @Test
+        void consolidationFetchBoundsPhysicalObjectBytesAndReturnsEmptyNoneForDeferredPartitions() throws Exception {
+            final ExecutorService metadataExec = Executors.newSingleThreadExecutor();
+            final Uuid topicId = Uuid.randomUuid();
+            final TopicIdPartition tp0 = new TopicIdPartition(topicId, 0, "t");
+            final TopicIdPartition tp1 = new TopicIdPartition(topicId, 1, "t");
+            final long oldTs = time.milliseconds() - 120_000L;
+
+            final MemoryRecords rec0 = MemoryRecords.withRecords(0L, Compression.NONE, new SimpleRecord("a".getBytes()));
+            final byte[] raw0 = new byte[rec0.sizeInBytes()];
+            rec0.buffer().duplicate().get(raw0);
+
+            // tp0 reads obj-0 (`raw0.length` bytes) and tp1 reads obj-1 (2000 bytes).
+            // With `params.maxBytes = 1200`, the planner admits tp0 and defers tp1.
+            final Map<TopicIdPartition, FetchRequest.PartitionData> fetchInfos = new LinkedHashMap<>();
+            fetchInfos.put(tp0, new FetchRequest.PartitionData(topicId, 0L, 0L, 1024, Optional.empty()));
+            fetchInfos.put(tp1, new FetchRequest.PartitionData(topicId, 0L, 0L, 1024, Optional.empty()));
+
+            when(coldPathControlPlane.findBatches(anyList(), anyInt(), anyInt())).thenReturn(List.of(
+                FindBatchResponse.success(List.of(
+                    new BatchInfo(1L, "obj-0", BatchMetadata.of(tp0, 0L, raw0.length, 0L, 0L, oldTs, oldTs, TimestampType.CREATE_TIME))
+                ), 0L, 1L),
+                FindBatchResponse.success(List.of(
+                    new BatchInfo(2L, "obj-1", BatchMetadata.of(tp1, 0L, 2000, 0L, 0L, oldTs, oldTs, TimestampType.CREATE_TIME))
+                ), 0L, 1L)
+            ));
+            final ReadableByteChannel ch0 = SizedReadableByteChannel.of(ByteBuffer.wrap(raw0));
+            when(coldPathFetcher.fetch(eq(OBJECT_KEY_CREATOR.from("obj-0")), any(ByteRange.class)))
+                .thenReturn(ch0);
+            when(coldPathFetcher.readToByteBuffer(any())).thenReturn(ByteBuffer.wrap(raw0));
+
+            final FetchParams params = new FetchParams(
+                FetchRequest.FUTURE_LOCAL_REPLICA_ID, -1, 0L, 1, 1200, FetchIsolation.LOG_END, Optional.empty()
+            );
+
+            final BrokerTopicStats topicStats = new BrokerTopicStats();
+            try (Reader reader = new Reader(
+                time, OBJECT_KEY_CREATOR, KEY_ALIGNMENT_STRATEGY, OBJECT_CACHE,
+                coldPathControlPlane, objectFetcher, 10,
+                metadataExec, consolidationDataExecutor,
+                coldPathFetcher, 60_000L, 0, null,
+                null, 0, 0,
+                coldPathMetrics, topicStats, "consolidation-",
+                true
+            )) {
+                final Map<TopicIdPartition, FetchPartitionData> response = reader.fetch(params, fetchInfos).get(5, SECONDS);
+
+                assertThat(response.get(tp0).error).isEqualTo(Errors.NONE);
+                assertThat(response.get(tp0).records.sizeInBytes()).isEqualTo(raw0.length);
+                assertThat(response.get(tp1).error).isEqualTo(Errors.NONE);
+                assertThat(response.get(tp1).records.sizeInBytes()).isEqualTo(0);
+                // The cold byte budget defers obj-1. The reader never fetches it from remote storage.
+                verify(coldPathFetcher, never()).fetch(eq(OBJECT_KEY_CREATOR.from("obj-1")), any(ByteRange.class));
             } finally {
                 topicStats.close();
             }

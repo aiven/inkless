@@ -23,7 +23,7 @@ import org.apache.kafka.common.utils.Time;
 import org.apache.kafka.server.storage.log.FetchParams;
 
 import java.util.ArrayList;
-import java.util.HashMap;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.function.Consumer;
@@ -86,7 +86,8 @@ public class FindBatchesJob implements Supplier<Map<TopicIdPartition, FindBatchR
 
             // Map responses to partitions by index, relying on control plane contract that
             // responses[i] corresponds to requests[i] for all i.
-            Map<TopicIdPartition, FindBatchResponse> out = new HashMap<>();
+            // Preserve request order so budget trimming rotates fairly across partitions.
+            Map<TopicIdPartition, FindBatchResponse> out = new LinkedHashMap<>(requests.size());
             for (int i = 0; i < requests.size(); i++) {
                 FindBatchRequest request = requests.get(i);
                 FindBatchResponse response = responses.get(i);
