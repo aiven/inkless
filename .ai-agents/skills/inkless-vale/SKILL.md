@@ -12,18 +12,18 @@ catches the fingerprints of AI-written text.
 
 ## Scope
 
-The runner (`.vale/inkless.py`) limits alerts to:
+The runner ([`.vale/inkless.py`]) limits alerts to:
 
 - Files on inkless-OWNED paths, derived from the single-owner `@aiven/inkless`
   entries in `INKLESS_OWNERSHIP`. Upstream Kafka files and INTERLEAVED files are
-  never checked. The runner also skips files that `.gitattributes` marks
+  never checked. The runner also skips files that [`.gitattributes`] marks
   `linguist-generated=true`.
 - Lines added relative to the merge base with `main`, so pre-existing prose
   doesn't surface.
 - Markdown files plus comments in `.java`, `.scala`, `.py`, and `.sql` files.
 
 License headers (AGPL and Apache) are exempt through `BlockIgnores` in
-`.vale.ini`. Don't reword them.
+[`.vale.ini`]. Don't reword them.
 
 Besides the Google and ai-tells packages, local `Inkless` rules check:
 
@@ -54,11 +54,16 @@ it finds an alert on an added line. Useful variants:
 
 ## Fix alerts
 
-- Reword the prose. Don't weaken `.vale.ini`, turn off a rule, or add an inline
+- Reword the prose. Don't weaken [`.vale.ini`], turn off a rule, or add an inline
   skip comment.
 - If Vale flags an existing Kafka or Inkless identifier, write it in backticks.
   Vale skips code spans.
 - If a backticked term still alerts, add it to
-  `.vale/styles/config/vocabularies/Inkless/accept.txt` and mention the addition
+  [`.vale/styles/config/vocabularies/Inkless/accept.txt`] and mention the addition
   in the PR body.
 - Rerun `make vale` until the run is clean.
+
+[`.vale/inkless.py`]: ../../../.vale/inkless.py
+[`.gitattributes`]: ../../../.gitattributes
+[`.vale.ini`]: ../../../.vale.ini
+[`.vale/styles/config/vocabularies/Inkless/accept.txt`]: ../../../.vale/styles/config/vocabularies/Inkless/accept.txt
