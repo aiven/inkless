@@ -526,9 +526,7 @@ public class FetchCompleterTest {
     }
 
     @Test
-    public void testFirstFailureStopsProcessingNoDataReturned() {
-        // Test that when the first extent for an object key fails, processing stops
-        // and no data is returned (to avoid gaps)
+    public void testUnreadableFirstBatchReturnsNoData() {
         MemoryRecords records1 = MemoryRecords.withRecords(0L, Compression.NONE, new SimpleRecord("data1".getBytes()));
         MemoryRecords records2 = MemoryRecords.withRecords(0L, Compression.NONE, new SimpleRecord("data2".getBytes()));
 
@@ -549,7 +547,6 @@ public class FetchCompleterTest {
             ), logStartOffset, highWatermark)
         );
 
-        // First range fails, second succeeds - should stop at failure and not return second
         final ByteRange range1 = new ByteRange(0, batch1Size);
         final ByteRange range2 = new ByteRange(batch1Size, batch2Size);
         List<FileExtentResult> files = List.of(
@@ -569,10 +566,48 @@ public class FetchCompleterTest {
         Map<TopicIdPartition, FetchPartitionData> result = job.get();
         FetchPartitionData data = result.get(partition0);
 
-        // Should return KAFKA_STORAGE_ERROR because no data is available
-        // (first range failed, so we stop and don't process the second range to avoid gaps)
         assertThat(data.error).isEqualTo(Errors.KAFKA_STORAGE_ERROR);
         assertThat(data.records).isEqualTo(MemoryRecords.EMPTY);
+    }
+
+    @Test
+    public void testFailedExtentDoesNotDiscardOtherPartitionInSameObject() {
+        TopicIdPartition partition1 = new TopicIdPartition(topicId, 1, "diskless-topic");
+        MemoryRecords records0 = MemoryRecords.withRecords(0L, Compression.NONE, new SimpleRecord(new byte[]{0}));
+        MemoryRecords records1 = MemoryRecords.withRecords(0L, Compression.NONE, new SimpleRecord(new byte[]{1, 2}));
+        int size0 = records0.sizeInBytes();
+        int size1 = records1.sizeInBytes();
+
+        Map<TopicIdPartition, FetchRequest.PartitionData> fetchInfos = Map.of(
+            partition0, new FetchRequest.PartitionData(topicId, 0, 0, 1000, Optional.empty()),
+            partition1, new FetchRequest.PartitionData(topicId, 0, 0, 1000, Optional.empty())
+        );
+        Map<TopicIdPartition, FindBatchResponse> coordinates = Map.of(
+            partition0, FindBatchResponse.success(List.of(
+                new BatchInfo(1L, OBJECT_KEY_A.value(), BatchMetadata.of(partition0, 0, size0, 0, 0, 10L, 20L, TimestampType.CREATE_TIME))
+            ), 0, 1),
+            partition1, FindBatchResponse.success(List.of(
+                new BatchInfo(2L, OBJECT_KEY_A.value(), BatchMetadata.of(partition1, size0, size1, 0, 0, 10L, 20L, TimestampType.CREATE_TIME))
+            ), 0, 1)
+        );
+        ByteRange range0 = new ByteRange(0, size0);
+        ByteRange range1 = new ByteRange(size0, size1);
+        List<FileExtentResult> files = List.of(
+            new FileExtentResult.Failure(OBJECT_KEY_A, range0, new RuntimeException("Fetch failed for first range")),
+            new FileExtentResult.Success(OBJECT_KEY_A, range1, FileFetchJob.createFileExtent(OBJECT_KEY_A, range1, records1.buffer()))
+        );
+
+        FetchCompleter job = new FetchCompleter(
+            new MockTime(), OBJECT_KEY_CREATOR, fetchInfos, coordinates, files,
+            durationMs -> {}, metrics
+        );
+        Map<TopicIdPartition, FetchPartitionData> result = job.get();
+
+        assertThat(result.get(partition0).error).isEqualTo(Errors.KAFKA_STORAGE_ERROR);
+        FetchPartitionData data = result.get(partition1);
+        assertThat(data.error).isEqualTo(Errors.NONE);
+        assertThat(data.records.sizeInBytes()).isEqualTo(size1);
+        verify(metrics, times(1)).recordPartitionStorageError();
     }
 
     @Test
@@ -758,9 +793,6 @@ public class FetchCompleterTest {
 
     @Test
     public void testSingleBatchWithFailedMiddleExtentFails() {
-        // Test that a single batch spanning multiple extents fails when a middle extent fetch fails
-        // groupFileData() stops at first failure, so only extents before failure are included
-        // The batch is incomplete and should fail
         var blockSize = 16;
         byte[] firstValue = {1};
         byte[] secondValue = {2};
@@ -792,7 +824,6 @@ public class FetchCompleterTest {
                 // Simulate failed middle extent
                 fileExtents.add(new FileExtentResult.Failure(OBJECT_KEY_A, range, new RuntimeException("Fetch failed for middle extent")));
                 failMiddle = false;
-                // groupFileData() stops at first failure, so subsequent extents won't be processed
                 continue;
             }
             var startOffset = Math.toIntExact(range.offset());
@@ -815,8 +846,6 @@ public class FetchCompleterTest {
         Map<TopicIdPartition, FetchPartitionData> result = job.get();
         FetchPartitionData data = result.get(partition0);
 
-        // Should fail because batch is incomplete (middle extent failed, groupFileData stops at first failure)
-        // Incomplete batches are useless to consumers, so we return KAFKA_STORAGE_ERROR
         assertThat(data)
             .satisfies(d -> {
                 assertThat(d.error).isEqualTo(Errors.KAFKA_STORAGE_ERROR);
@@ -826,9 +855,6 @@ public class FetchCompleterTest {
 
     @Test
     public void testSingleBatchWithGapInExtentsFails() {
-        // Test that a single batch fails when extents have a gap (not contiguous)
-        // This shouldn't happen with groupFileData() which stops at first failure,
-        // but we validate it anyway to be safe
         byte[] firstValue = {1};
         byte[] secondValue = {2};
         MemoryRecords records = MemoryRecords.withRecords(0L, Compression.NONE, new SimpleRecord(firstValue), new SimpleRecord(secondValue));

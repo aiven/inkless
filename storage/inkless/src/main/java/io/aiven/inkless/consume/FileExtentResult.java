@@ -32,14 +32,13 @@ import io.aiven.inkless.generated.FileExtent;
  * <ul>
  *   <li>Grouping results by object key</li>
  *   <li>Ordering results by range offset for proper sequential reading</li>
- *   <li>Stopping processing when a failure occurs for an object key</li>
  * </ul>
  *
  * <p>Usage in fetch pipeline:
  * <ul>
- *   <li>FetchPlanner returns CompletableFuture&lt;FileExtentResult&gt; for each object fetch</li>
- *   <li>Reader.allOfFileExtents converts exceptions to Failure instances</li>
- *   <li>FetchCompleter pattern-matches on Success/Failure to build responses</li>
+ *   <li>FetchPlanner returns CompletableFuture&lt;FileExtent&gt; for each object fetch</li>
+ *   <li>Reader.allOfFileExtents wraps each outcome as a Success or a Failure</li>
+ *   <li>FetchCompleter builds responses from Success extents; a batch that a Failure leaves uncovered is unreadable</li>
  * </ul>
  */
 public sealed interface FileExtentResult {

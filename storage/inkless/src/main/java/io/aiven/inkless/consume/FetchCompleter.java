@@ -101,11 +101,7 @@ public class FetchCompleter implements Supplier<Map<TopicIdPartition, FetchParti
         }
     }
 
-    // Groups file extents by their object keys, handling failures per object.
-    // When a failure occurs for an object key, processing stops for that object and only
-    // successfully fetched ranges up to that point are used.
     private Map<String, List<FileExtent>> groupFileData() {
-        // First, group all results by object key
         final Map<String, List<FileExtentResult>> resultsByObject = new HashMap<>();
         for (FileExtentResult result : backingData) {
             final String objectKey = result.objectKey().value();
@@ -117,22 +113,15 @@ public class FetchCompleter implements Supplier<Map<TopicIdPartition, FetchParti
             final String objectKey = entry.getKey();
             final List<FileExtentResult> results = entry.getValue();
 
-            // Sort results by range offset to process in order
             results.sort(Comparator.comparingLong(a -> a.byteRange().offset()));
 
-            // Process results in order, stopping at first failure
             final List<FileExtent> successfulExtents = new ArrayList<>();
             for (FileExtentResult result : results) {
-                if (result instanceof FileExtentResult.Failure) {
-                    // Stop processing this object key on first failure
-                    // Only successfully fetched ranges up to this point will be used
-                    break;
-                } else if (result instanceof FileExtentResult.Success success) {
+                if (result instanceof FileExtentResult.Success success) {
                     successfulExtents.add(success.extent());
                 }
             }
 
-            // Only add object key to files map if we have at least one successful fetch
             if (!successfulExtents.isEmpty()) {
                 files.put(objectKey, successfulExtents);
             }
@@ -349,7 +338,7 @@ public class FetchCompleter implements Supplier<Map<TopicIdPartition, FetchParti
      * range (an incomplete batch is unusable and must be failed).
      *
      * @param batch        the batch metadata
-     * @param files        the list of file extents (should be contiguous from groupFileData)
+     * @param files        the object's successful file extents
      * @param dest         the destination byte array (typically a partition-level buffer)
      * @param destOffset   start position within {@code dest} to write this batch's bytes
      * @param batchSize    expected size of the batch (must equal {@code batch.metadata().byteSize()})
