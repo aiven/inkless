@@ -5192,6 +5192,92 @@ public class ReplicationControlManagerInklessTest {
                 InitDisklessLogFields.decodeClassicToDisklessStartOffset(record.unknownTaggedFields()));
         }
 
+        /**
+         * Builds a classic topic that carries no {@code diskless.enable} override on a cluster
+         * where {@code log.diskless.enable=true}. A topic reaches that state when it is created
+         * while {@code log.diskless.enable} is false and the create request omits
+         * {@code diskless.enable}, and an operator turns the cluster default on afterwards.
+         */
+        private ReplicationControlTestContext classicTopicWithoutDisklessOverride(String topicName) {
+            ReplicationControlTestContext ctx = new ReplicationControlTestContext.Builder()
+                .setStaticConfig(ServerConfigs.DISKLESS_ALLOW_FROM_CLASSIC_ENABLE_CONFIG, true)
+                .setDisklessStorageSystemEnabled(true)
+                .setDefaultDisklessEnable(true)
+                .build();
+            ctx.registerBrokers(0, 1, 2);
+            ctx.unfenceBrokers(0, 1, 2);
+            ctx.createTestTopic(topicName, new int[][] {new int[] {0, 1, 2}},
+                Map.of(DISKLESS_ENABLE_CONFIG, "false"), (short) 0);
+            // createTopics always persists the override while the default is true, so strip it to
+            // reach the state of a topic that predates the flip.
+            ctx.replay(List.of(new ApiMessageAndVersion(new ConfigRecord()
+                .setResourceType(ConfigResource.Type.TOPIC.id())
+                .setResourceName(topicName)
+                .setName(DISKLESS_ENABLE_CONFIG)
+                .setValue(null), (short) 0)));
+            return ctx;
+        }
+
+        @Test
+        public void testUnrelatedConfigChangeAcceptedOnClassicTopicWithoutDisklessOverride() {
+            ReplicationControlTestContext ctx = classicTopicWithoutDisklessOverride("foo");
+            // Under-replicate the partition: a switch precondition that must not apply here,
+            // because the request never asks for a switch.
+            ctx.fenceBrokers(2);
+            ConfigResource resource = new ConfigResource(ConfigResource.Type.TOPIC, "foo");
+
+            Map<ConfigResource, Map<String, Map.Entry<AlterConfigOp.OpType, String>>> configChanges = Map.of(
+                resource, Map.of(TopicConfig.FLUSH_MESSAGES_INTERVAL_CONFIG,
+                    new AbstractMap.SimpleImmutableEntry<>(AlterConfigOp.OpType.SET, "1")));
+            Map<ConfigResource, Map<String, String>> newConfigs = Map.of(
+                resource, Map.of(TopicConfig.FLUSH_MESSAGES_INTERVAL_CONFIG, "1"));
+
+            assertEquals(ApiError.NONE,
+                ctx.replicationControl.validateClassicToDisklessSwitchPrecondition(resource, configChanges));
+            assertEquals(ApiError.NONE,
+                ctx.replicationControl.validateClassicToDisklessSwitchPreconditionForLegacy(resource, newConfigs));
+        }
+
+        @Test
+        public void testUncleanLeaderElectionAcceptedOnClassicTopicWithoutDisklessOverride() {
+            ReplicationControlTestContext ctx = classicTopicWithoutDisklessOverride("foo");
+            ConfigResource resource = new ConfigResource(ConfigResource.Type.TOPIC, "foo");
+
+            Map<ConfigResource, Map<String, Map.Entry<AlterConfigOp.OpType, String>>> configChanges = Map.of(
+                resource, Map.of(TopicConfig.UNCLEAN_LEADER_ELECTION_ENABLE_CONFIG,
+                    new AbstractMap.SimpleImmutableEntry<>(AlterConfigOp.OpType.SET, "true")));
+            Map<ConfigResource, Map<String, String>> newConfigs = Map.of(
+                resource, Map.of(TopicConfig.UNCLEAN_LEADER_ELECTION_ENABLE_CONFIG, "true"));
+
+            assertEquals(ApiError.NONE,
+                ctx.replicationControl.validateClassicToDisklessSwitchPrecondition(resource, configChanges));
+            assertEquals(ApiError.NONE,
+                ctx.replicationControl.validateClassicToDisklessSwitchPreconditionForLegacy(resource, newConfigs));
+        }
+
+        @Test
+        public void testExplicitSwitchStillValidatedOnClassicTopicWithoutDisklessOverride() {
+            ReplicationControlTestContext ctx = classicTopicWithoutDisklessOverride("foo");
+            ctx.fenceBrokers(2);
+            ConfigResource resource = new ConfigResource(ConfigResource.Type.TOPIC, "foo");
+
+            Map<ConfigResource, Map<String, Map.Entry<AlterConfigOp.OpType, String>>> configChanges = Map.of(
+                resource, Map.of(DISKLESS_ENABLE_CONFIG,
+                    new AbstractMap.SimpleImmutableEntry<>(AlterConfigOp.OpType.SET, "true")));
+            Map<ConfigResource, Map<String, String>> newConfigs = Map.of(
+                resource, Map.of(DISKLESS_ENABLE_CONFIG, "true"));
+
+            ApiError incrementalError =
+                ctx.replicationControl.validateClassicToDisklessSwitchPrecondition(resource, configChanges);
+            ApiError legacyError =
+                ctx.replicationControl.validateClassicToDisklessSwitchPreconditionForLegacy(resource, newConfigs);
+
+            assertEquals(Errors.INVALID_CONFIG, incrementalError.error());
+            assertTrue(incrementalError.message().contains("under-replicated"),
+                "Expected 'under-replicated' in: " + incrementalError.message());
+            assertEquals(incrementalError, legacyError);
+        }
+
         @Test
         public void testSwitchRejectedWhenPartitionIsOffline() {
             ReplicationControlTestContext ctx = new ReplicationControlTestContext.Builder()
