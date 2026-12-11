@@ -3,6 +3,10 @@
 name: Inkless Upstream System Tests
 
 on:
+  # TEMPORARY: runs every shard in series on this PR. Remove this trigger before merging.
+  pull_request:
+    paths:
+      - '.github/workflows/inkless-upstream-system-tests.yml'
   # Fridays at 22:00 UTC, so the run finishes before the Saturday `ci.yml` cron and the
   # weekday `inkless-system-tests.yml` cron start. Scheduled workflows run on the default
   # branch only. To test a release branch, dispatch the workflow and set `ref`.
@@ -70,7 +74,7 @@ jobs:
     strategy:
       # A failing shard doesn't cancel the others, so one run reports every failure.
       fail-fast: false
-      max-parallel: ${{ fromJSON(inputs.max-parallel || 16) }}
+      max-parallel: ${{ fromJSON(github.event_name == 'pull_request' && 1 || inputs.max-parallel || 16) }}
       matrix: ${{ fromJSON(needs.prepare.outputs.matrix) }}
 
     steps:
