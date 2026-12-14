@@ -79,6 +79,7 @@ import io.github.bucket4j.Bucket;
 public class FetchPlanner implements Supplier<List<FetchPlanner.FetchRequestWithFuture>> {
 
     static final long UNBOUNDED_COLD_OBJECT_BYTES = Long.MAX_VALUE;
+    static final int UNBOUNDED_LAGGING_OBJECTS = Integer.MAX_VALUE;
 
     private final Time time;
     private final ObjectKeyCreator objectKeyCreator;
@@ -99,6 +100,7 @@ public class FetchPlanner implements Supplier<List<FetchPlanner.FetchRequestWith
     private final Map<TopicIdPartition, FindBatchResponse> batchCoordinates;
     private final boolean isConsolidationFetch;
     private final long maxColdObjectBytes;
+    private final int maxLaggingObjects;
     private final InklessFetchMetrics metrics;
 
     public FetchPlanner(
@@ -119,6 +121,7 @@ public class FetchPlanner implements Supplier<List<FetchPlanner.FetchRequestWith
         Map<TopicIdPartition, FindBatchResponse> batchCoordinates,
         boolean isConsolidationFetch,
         long maxColdObjectBytes,
+        int maxLaggingObjects,
         InklessFetchMetrics metrics
     ) {
         this.time = time;
@@ -138,6 +141,7 @@ public class FetchPlanner implements Supplier<List<FetchPlanner.FetchRequestWith
         this.batchCoordinates = batchCoordinates;
         this.isConsolidationFetch = isConsolidationFetch;
         this.maxColdObjectBytes = maxColdObjectBytes;
+        this.maxLaggingObjects = maxLaggingObjects;
         this.metrics = metrics;
     }
 
@@ -154,10 +158,11 @@ public class FetchPlanner implements Supplier<List<FetchPlanner.FetchRequestWith
     /**
      * Executes the fetch plan and returns both admitted batch coordinates and submitted futures.
      *
-     * <p>Partitions and batches past {@code maxColdObjectBytes} (clamped at {@code 0} with a
-     * request-level first-batch grant) become empty {@code Errors.NONE} responses so
-     * {@code FetchCompleter} returns a clean prefix and keeps deferred partitions at the head of
-     * rotation.
+     * <p>Admits batches in partition round-robin order by batch index so every partition's earliest
+     * batch enters the executor queue first. Partitions and batches past {@code maxColdObjectBytes}
+     * or {@code maxLaggingObjects} (both floored at {@code 0} with a shared request-level
+     * first-batch grant) become trimmed or empty {@code Errors.NONE} responses so
+     * {@code FetchCompleter} returns a contiguous prefix.
      *
      * @return the admitted batch coordinates paired with their submitted fetch futures
      */
@@ -190,12 +195,15 @@ public class FetchPlanner implements Supplier<List<FetchPlanner.FetchRequestWith
     }
 
     private PlannedJobs planJobsWithCoordinates(final Map<TopicIdPartition, FindBatchResponse> coordinates) {
-        // Bound physical cold-path object bytes per fetch before submitting storage requests.
-        // Without this cap, small batches scattered across many multi-partition WAL objects amplify
-        // a bounded logical fetch into gigabytes pinned on heap in `allOfFileExtents`.
-        // Treat <= 0 as a 0-byte budget (only the request-level first-batch grant passes) so a
-        // client setting `fetch.max.bytes=0` can't turn off the cap.
+        // Bound physical cold-path object bytes and lagging object count per fetch before submitting
+        // storage requests. Without the byte cap, small batches scattered across multi-partition WAL
+        // objects amplify a bounded logical fetch into gigabytes pinned on heap in `allOfFileExtents`.
+        // Without the object cap, thousands of tiny distinct cold objects fit inside `fetch.max.bytes`
+        // yet overflow the lagging executor's bounded queue.
+        // Treat <= 0 as a 0 budget (only the request-level first-batch grant passes) so a client
+        // setting `fetch.max.bytes=0` or a full lagging queue can't turn off budgeting.
         final long effectiveMaxColdBytes = Math.max(0L, maxColdObjectBytes);
+        final int effectiveMaxLaggingObjects = Math.max(0, maxLaggingObjects);
         final long planTimeMs = time.milliseconds();
         final boolean fixedBlockAlignment = keyAlignment instanceof FixedBlockAlignment;
         // Classify each object's recency across all successful coordinates before trimming so a
@@ -208,26 +216,41 @@ public class FetchPlanner implements Supplier<List<FetchPlanner.FetchRequestWith
                 }
             }
         }
+        // Pre-seed `admittedCoordinates` in request order so post-loop updates to trimmed
+        // partitions modify existing `LinkedHashMap` entries in place without altering order.
         final Map<TopicIdPartition, FindBatchResponse> admittedCoordinates = new LinkedHashMap<>(coordinates.size());
-        final Map<String, ObjectPlanState> objectStates = new LinkedHashMap<>();
-        long plannedColdBytes = 0L;
-        int admittedTotalBatches = 0;
-
+        final List<PartitionPlanState> activePartitions = new ArrayList<>(coordinates.size());
         for (final Map.Entry<TopicIdPartition, FindBatchResponse> entry : coordinates.entrySet()) {
             final TopicIdPartition tidp = entry.getKey();
             final FindBatchResponse response = entry.getValue();
+            admittedCoordinates.put(tidp, response);
             if (response.errors() != Errors.NONE) {
-                admittedCoordinates.put(tidp, response);
                 continue;
             }
             if (response.batches().isEmpty()) {
                 metrics.recordFetchBatchSize(0);
-                admittedCoordinates.put(tidp, response);
                 continue;
             }
+            activePartitions.add(new PartitionPlanState(tidp, response));
+        }
 
-            final List<BatchInfo> admittedBatches = new ArrayList<>(response.batches().size());
-            for (final BatchInfo batch : response.batches()) {
+        final Map<String, ObjectPlanState> objectStates = new LinkedHashMap<>();
+        long plannedColdBytes = 0L;
+        int plannedLaggingObjects = 0;
+        int admittedTotalBatches = 0;
+
+        // Plan in partition round-robin by batch index so `objectStates` admits and queues every
+        // partition's batch 0 first. Even if concurrent fetches overflow the lagging queue,
+        // `AbortPolicy` rejects trailing batch indices while batch 0..k-1 still commit progress.
+        // Reuse two buffers across rounds to avoid allocating a list per batch index.
+        List<PartitionPlanState> round = new ArrayList<>(activePartitions);
+        List<PartitionPlanState> nextRound = new ArrayList<>(activePartitions.size());
+        int batchIndex = 0;
+        while (!round.isEmpty()) {
+            nextRound.clear();
+            for (final PartitionPlanState part : round) {
+                final List<BatchInfo> batches = part.response.batches();
+                final BatchInfo batch = batches.get(batchIndex);
                 final String objectKey = batch.objectKey();
                 final ObjectPlanState state = objectStates.get(objectKey);
                 final long objectMaxTs = state != null ? state.maxTimestamp : objectMaxTimestamps.get(objectKey);
@@ -241,34 +264,57 @@ public class FetchPlanner implements Supplier<List<FetchPlanner.FetchRequestWith
                 final long newColdBytes = computeColdBytes(
                     state, batchRange, batchAlignedBlocks, objectIsCold, objectLagging, fixedBlockAlignment
                 );
-                final long delta = newColdBytes - oldColdBytes;
+                final long deltaBytes = newColdBytes - oldColdBytes;
+                // Lagging consumer objects use `BoundingRangeAlignment` (1 task per distinct object);
+                // co-located batches in an already-admitted object and hot-path objects cost 0 slots.
+                final int deltaLaggingObjects = (state == null && objectLagging && !isConsolidationFetch) ? 1 : 0;
 
-                // Only enforce the cold byte budget when this batch adds cold bytes: hot (cached)
-                // partitions and batches co-located in an already-planned extent cost 0 cold bytes.
-                // Request-level `minOneMessage` grant: always admit the first batch so one
-                // extent larger than `maxColdObjectBytes` still makes progress.
-                if (delta > 0L
-                    && admittedTotalBatches > 0
-                    && delta > effectiveMaxColdBytes - plannedColdBytes) {
-                    break;
+                // Only enforce budgets when this batch adds cold bytes or a new lagging object: hot
+                // (cached) partitions and co-located batches inside an already-planned extent stay
+                // exempt. Request-level `minOneMessage` grant: always admit the first batch so an
+                // oversized extent or a saturated lagging queue still probes instead of spinning empty.
+                final boolean exceedsBytes = deltaBytes > 0L
+                    && deltaBytes > effectiveMaxColdBytes - plannedColdBytes;
+                final boolean exceedsObjects = deltaLaggingObjects > 0
+                    && plannedLaggingObjects >= effectiveMaxLaggingObjects;
+                if (admittedTotalBatches > 0 && (exceedsBytes || exceedsObjects)) {
+                    // Drop this partition from later rounds so admitted batches remain a contiguous prefix.
+                    continue;
                 }
 
                 final ObjectPlanState targetState = state != null
                     ? state
                     : objectStates.computeIfAbsent(objectKey, k -> new ObjectPlanState(objectMaxTs, objectLagging));
                 targetState.add(batchRange, newColdBytes, batchAlignedBlocks);
-                plannedColdBytes += delta;
+                plannedColdBytes += deltaBytes;
+                plannedLaggingObjects += deltaLaggingObjects;
                 admittedTotalBatches++;
-                admittedBatches.add(batch);
+                part.admittedBatches.add(batch);
+                // Advance only admitted partitions that still have more batches into `nextRound`.
+                // Exhausted or budget-rejected partitions drop out permanently, avoiding wasted
+                // passes and preventing a later co-located batch from creating an offset gap.
+                if (batchIndex + 1 < batches.size()) {
+                    nextRound.add(part);
+                }
             }
+            final List<PartitionPlanState> completedRound = round;
+            round = nextRound;
+            nextRound = completedRound;
+            batchIndex++;
+        }
 
-            metrics.recordFetchBatchSize(admittedBatches.size());
-            if (admittedBatches.size() == response.batches().size()) {
-                admittedCoordinates.put(tidp, response);
-            } else {
+        // Replace trimmed partitions with their admitted prefix (or empty `Errors.NONE`) while
+        // preserving `logStartOffset` and `highWatermark` so `FetchCompleter` returns valid metadata.
+        for (final PartitionPlanState part : activePartitions) {
+            metrics.recordFetchBatchSize(part.admittedBatches.size());
+            if (part.admittedBatches.size() < part.response.batches().size()) {
                 admittedCoordinates.put(
-                    tidp,
-                    FindBatchResponse.success(admittedBatches, response.logStartOffset(), response.highWatermark())
+                    part.tidp,
+                    FindBatchResponse.success(
+                        part.admittedBatches,
+                        part.response.logStartOffset(),
+                        part.response.highWatermark()
+                    )
                 );
             }
         }
@@ -340,6 +386,18 @@ public class FetchPlanner implements Supplier<List<FetchPlanner.FetchRequestWith
                 state.maxTimestamp,
                 lagging
             ));
+    }
+
+    private static final class PartitionPlanState {
+        private final TopicIdPartition tidp;
+        private final FindBatchResponse response;
+        private final List<BatchInfo> admittedBatches;
+
+        private PartitionPlanState(final TopicIdPartition tidp, final FindBatchResponse response) {
+            this.tidp = tidp;
+            this.response = response;
+            this.admittedBatches = new ArrayList<>(response.batches().size());
+        }
     }
 
     private static final class ObjectPlanState {

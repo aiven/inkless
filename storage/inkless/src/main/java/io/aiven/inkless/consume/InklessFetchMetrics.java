@@ -80,7 +80,8 @@ public class InklessFetchMetrics {
     private static final String FETCH_BATCHES_PER_FETCH_COUNT = "FetchBatchesPerPartitionCount";
     private static final String FETCH_BATCHES_PER_FETCH_COUNT_DOC = "Number of batches fetched per partition";
     private static final String FETCH_OBJECTS_PER_FETCH_COUNT = "FetchObjectsPerFetchCount";
-    private static final String FETCH_OBJECTS_PER_FETCH_COUNT_DOC = "Number of storage objects accessed per fetch request";
+    private static final String FETCH_OBJECTS_PER_FETCH_COUNT_DOC = "Number of storage objects accessed per fetch request. "
+        + "FetchPlanner caps lagging-consumer cold objects against the lagging executor pool size and live queue headroom (modulo the first-batch grant).";
     private static final String FETCH_RESPONSE_SIZE = "FetchResponseSize";
     private static final String FETCH_RESPONSE_SIZE_DOC = "Total bytes returned to the caller in each fetch response, recorded for every fetch (0 when no data was served, e.g. a caught-up long-poll or an all-error response).";
     private static final String FETCH_LAGGING_OBJECT_BYTES = "FetchLaggingObjectBytes";

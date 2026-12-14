@@ -37,6 +37,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.concurrent.ArrayBlockingQueue;
+import java.util.concurrent.BlockingQueue;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
 import java.util.concurrent.ConcurrentHashMap;
@@ -91,6 +92,9 @@ public class Reader implements AutoCloseable {
      * and load; request-rate limiting is disabled by default (see fetch.lagging.consumer.request.rate.limit).
      */
     private static final int LAGGING_CONSUMER_QUEUE_MULTIPLIER = 100;
+    // Cap each lagging fetch at 16 waves per worker thread (~800 ms at 50 ms S3 RTT) so one
+    // multi-partition request can't fill the 100x FIFO queue or starve concurrent lagging fetches.
+    static final int LAGGING_OBJECTS_PER_THREAD_CAP = 16;
     private final Time time;
     private final ObjectKeyCreator objectKeyCreator;
     private final KeyAlignmentStrategy keyAlignmentStrategy;
@@ -102,6 +106,8 @@ public class Reader implements AutoCloseable {
     private final ExecutorService fetchDataExecutor;
     private final long laggingConsumerThresholdMs;
     private final ExecutorService laggingFetchDataExecutor;
+    private final int staticLaggingObjectCap;
+    private final BlockingQueue<Runnable> laggingFetchQueue;
     private final boolean ownsLaggingExecutor;
     /**
      * Separate ObjectFetcher for lagging consumer requests to provide resource isolation.
@@ -293,6 +299,49 @@ public class Reader implements AutoCloseable {
         );
     }
 
+    /**
+     * Computes the static per-fetch lagging object cap once from the executor's pool size and queue capacity.
+     *
+     * <p>Unbounded queues (such as consolidation's shared data pool), zero-capacity handoff queues
+     * (such as {@code SynchronousQueue}), and non-{@link ThreadPoolExecutor} executors return
+     * {@link FetchPlanner#UNBOUNDED_LAGGING_OBJECTS}.
+     */
+    static int computeStaticLaggingObjectCap(final ExecutorService laggingFetchDataExecutor) {
+        if (!(laggingFetchDataExecutor instanceof ThreadPoolExecutor tpe)) {
+            return FetchPlanner.UNBOUNDED_LAGGING_OBJECTS;
+        }
+        final BlockingQueue<Runnable> queue = tpe.getQueue();
+        // `BlockingQueue` doesn't expose a `capacity()` method, so infer it from `size() + remaining`.
+        // `totalCapacity == 0L` catches zero-capacity handoff queues (`SynchronousQueue`), and
+        // `remaining >= Integer.MAX_VALUE / 2` guards against an unbounded `LinkedBlockingQueue`
+        // draining between the two reads.
+        final int remaining = queue.remainingCapacity();
+        final long totalCapacity = (long) queue.size() + remaining;
+        if (totalCapacity == 0L || totalCapacity >= Integer.MAX_VALUE || remaining >= Integer.MAX_VALUE / 2) {
+            return FetchPlanner.UNBOUNDED_LAGGING_OBJECTS;
+        }
+        final int poolSize = Math.max(
+            1,
+            tpe.getCorePoolSize() > 0 ? tpe.getCorePoolSize() : tpe.getMaximumPoolSize()
+        );
+        final long poolCap = (long) poolSize * LAGGING_OBJECTS_PER_THREAD_CAP;
+        // `poolCap` dominates at the default 100x queue multiplier. `halfQueueCap` keeps one fetch
+        // from filling smaller custom queues or a tighter multiplier if the default shrinks later.
+        final int halfQueueCap = Math.max(1, (int) (totalCapacity / 2L));
+        return (int) Math.min(poolCap, halfQueueCap);
+    }
+
+    /**
+     * Snapshots the live per-fetch lagging object cap against remaining queue headroom using a
+     * single {@link BlockingQueue#remainingCapacity()} read.
+     */
+    int snapshotMaxLaggingObjects() {
+        if (laggingFetchQueue == null) {
+            return FetchPlanner.UNBOUNDED_LAGGING_OBJECTS;
+        }
+        return Math.min(staticLaggingObjectCap, Math.max(0, laggingFetchQueue.remainingCapacity()));
+    }
+
     // visible for testing
     Reader(
         Time time,
@@ -389,6 +438,16 @@ public class Reader implements AutoCloseable {
         this.laggingFetchDataExecutor = laggingFetchDataExecutor != null
             ? laggingFetchDataExecutor
             : (laggingConsumerObjectFetcher != null ? fetchDataExecutor : null);
+        // Precompute the static lagging object bound once so `snapshotMaxLaggingObjects()` needs
+        // only one `remainingCapacity()` lock per fetch (and zero locks for consolidation or
+        // unbounded pools where `laggingFetchQueue` is null).
+        this.staticLaggingObjectCap = isConsolidationFetch
+            ? FetchPlanner.UNBOUNDED_LAGGING_OBJECTS
+            : computeStaticLaggingObjectCap(this.laggingFetchDataExecutor);
+        this.laggingFetchQueue = this.staticLaggingObjectCap != FetchPlanner.UNBOUNDED_LAGGING_OBJECTS
+            && this.laggingFetchDataExecutor instanceof ThreadPoolExecutor tpe
+            ? tpe.getQueue()
+            : null;
 
         // Initialize rate limiter only if cold path is enabled (resolved executor exists) and rate limit > 0
         // This avoids creating unused objects when the feature is disabled
@@ -500,6 +559,7 @@ public class Reader implements AutoCloseable {
                 coordinates,
                 isConsolidationFetch,
                 params.maxBytes,
+                snapshotMaxLaggingObjects(),
                 fetchMetrics
             ).plan())
             // Fetch Data (dataExecutor): Flatten list of futures into single future with all results
