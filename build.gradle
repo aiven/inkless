@@ -2804,8 +2804,21 @@ project(':storage') {
 
 project(':storage:inkless') {
 
+  apply plugin: 'com.gradleup.shadow'
+
   configurations {
     generator
+    // AWS SDK is shaded and relocated into the inkless JAR so it does not leak onto the
+    // broker's runtime classpath and collide with plugins (e.g. tiered-storage-for-apache-kafka)
+    // that bundle a different AWS SDK version via ChildFirstClassLoader.
+    shadedAwsSdk {
+      canBeConsumed = false
+      canBeResolved = true
+    }
+    compileClasspath.extendsFrom(shadedAwsSdk)
+    runtimeClasspath.extendsFrom(shadedAwsSdk)
+    testCompileClasspath.extendsFrom(shadedAwsSdk)
+    testRuntimeClasspath.extendsFrom(shadedAwsSdk)
   }
 
   apply plugin: 'dev.monosoul.jooq-docker'
@@ -2826,8 +2839,10 @@ project(':storage:inkless') {
     implementation libs.flywayPostgres
     implementation libs.jooq
     compileOnly libs.jooqMeta  // mostly to suppress compiler warnings, we don't use this at run time
-    implementation libs.awsSdkS3
-    runtimeOnly libs.awsSdkSts
+    shadedAwsSdk libs.awsSdkS3
+    shadedAwsSdk libs.awsSdkSts
+    // Non-AWS runtime dependency required by the shaded AWS SDK apache-client.
+    runtimeOnly libs.httpclient
     // The Azure/GCS SDKs and wiremock pull in an older Jackson BOM transitively. Enforce
     // Kafka's own Jackson version here so dependency resolution doesn't produce a strict
     // version conflict between the SDKs' preferred Jackson BOM and Kafka's.
@@ -2876,6 +2891,33 @@ project(':storage:inkless') {
     jooqCodegen libs.jooqMeta
     jooqCodegen libs.jooqCodegen
     jooqCodegen libs.postgresql
+  }
+
+  shadowJar {
+    archiveClassifier = null
+    configurations = [project.configurations.shadedAwsSdk]
+    dependencies {
+      include(dependency('software.amazon.awssdk:.*'))
+      include(dependency('software.amazon.eventstream:.*'))
+    }
+    relocate('software.amazon.awssdk', 'io.aiven.inkless.shaded.software.amazon.awssdk')
+    relocate('software.amazon.eventstream', 'io.aiven.inkless.shaded.software.amazon.eventstream')
+    filesMatching('META-INF/services/**') {
+      duplicatesStrategy = DuplicatesStrategy.INCLUDE
+    }
+    mergeServiceFiles()
+  }
+
+  jar {
+    enabled = false
+    dependsOn 'shadowJar'
+  }
+
+  configurations {
+    apiElements.outgoing.artifacts.clear()
+    apiElements.outgoing.artifact(tasks.shadowJar)
+    runtimeElements.outgoing.artifacts.clear()
+    runtimeElements.outgoing.artifact(tasks.shadowJar)
   }
 
   // Needed for Docker compatibility when generating classes using jooq

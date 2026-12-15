@@ -25,6 +25,7 @@ import java.lang.reflect.InvocationTargetException;
 import java.lang.reflect.Method;
 import java.net.URI;
 import java.time.Duration;
+import java.util.HashMap;
 import java.util.Locale;
 import java.util.Map;
 
@@ -216,10 +217,37 @@ public class S3StorageConfig extends AbstractConfig {
             );
     }
 
+    private static final String UNSHADED_AWS_SDK_PREFIX = String.join(".", "software", "amazon", "awssdk") + ".";
+    private static final String AWS_SDK_PREFIX = computeAwsSdkPrefix();
+
     @SuppressWarnings({"this-escape"})
     public S3StorageConfig(final Map<String, ?> props) {
-        super(configDef(), props);
+        super(configDef(), remapCredentialsProviderClass(props));
         validate();
+    }
+
+    private static String computeAwsSdkPrefix() {
+        final String name = AwsCredentialsProvider.class.getName();
+        final int idx = name.indexOf(UNSHADED_AWS_SDK_PREFIX);
+        return idx > 0 ? name.substring(0, idx) + UNSHADED_AWS_SDK_PREFIX : UNSHADED_AWS_SDK_PREFIX;
+    }
+
+    // Maps unshaded `software.amazon.awssdk.*` provider class names from user configs to the
+    // relocated package when running from the shaded inkless JAR.
+    private static Map<String, ?> remapCredentialsProviderClass(final Map<String, ?> props) {
+        if (props == null || AWS_SDK_PREFIX.equals(UNSHADED_AWS_SDK_PREFIX)) {
+            return props;
+        }
+        final Object value = props.get(AWS_CREDENTIALS_PROVIDER_CLASS_CONFIG);
+        if (value instanceof String className && className.startsWith(UNSHADED_AWS_SDK_PREFIX)) {
+            final Map<String, Object> remapped = new HashMap<>(props);
+            remapped.put(
+                AWS_CREDENTIALS_PROVIDER_CLASS_CONFIG,
+                AWS_SDK_PREFIX + className.substring(UNSHADED_AWS_SDK_PREFIX.length())
+            );
+            return remapped;
+        }
+        return props;
     }
 
     private void validate() {
