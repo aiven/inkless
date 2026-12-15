@@ -6,10 +6,14 @@ Each shard is a set of whole test files that one GitHub Actions job runs on its 
 ducker cluster. Shards use whole files because `ducker-ak test` can't pass parametrized
 ducktape targets (`file.py::Class.test@{...}`) through its `bash -c` wrapper.
 
+A shard with `subsets: N` splits its tests into N jobs of about equal size with the ducktape
+options `--subsets N --subset I`. The jobs are named `<shard>-<I+1>of<N>`. Use it for a file
+that has too many parametrized tests for one job.
+
 Usage:
   upstream-system-test-shards.py --check           Fail unless every upstream test file is in exactly one shard.
   upstream-system-test-shards.py --matrix [NAMES]  Print the GitHub Actions matrix JSON, optionally limited
-                                                   to a comma-separated list of shard names.
+                                                   to a comma-separated list of shard or job names.
 """
 
 import argparse
@@ -47,6 +51,7 @@ KNOWN_FAILING = {
 SHARDS = {
     "client-consumer-protocol-migration": {
         "nodes": 9,
+        "subsets": 3,
         "files": ["client/consumer_protocol_migration_test.py"],
     },
     "client-consumer": {
@@ -88,17 +93,27 @@ SHARDS = {
     },
     "core-transactions": {
         "nodes": 10,
+        "subsets": 4,
         "files": ["core/transactions_test.py"],
     },
-    "core-upgrade": {
+    "core-upgrade-compatibility": {
         "nodes": 10,
         "files": [
             "core/compatibility_test_new_broker_test.py",
             "core/security_rolling_upgrade_test.py",
+        ],
+    },
+    "core-upgrade-transactions": {
+        "nodes": 10,
+        "files": [
             "core/transactions_mixed_versions_test.py",
             "core/transactions_upgrade_test.py",
-            "core/upgrade_test.py",
         ],
+    },
+    "core-upgrade-broker": {
+        "nodes": 10,
+        "subsets": 2,
+        "files": ["core/upgrade_test.py"],
     },
     "core-replication": {
         "nodes": 10,
@@ -209,23 +224,35 @@ def check():
     return 1 if errors else 0
 
 
+def jobs():
+    """Returns one job per shard, or one per subset for a shard with `subsets`."""
+    for name, shard in SHARDS.items():
+        targets = " ".join(f"tests/kafkatest/tests/{file}" for file in shard["files"])
+        subsets = shard.get("subsets", 1)
+        if subsets == 1:
+            yield {"shard": name, "base": name, "nodes": shard["nodes"], "targets": targets, "args": ""}
+            continue
+        for index in range(subsets):
+            yield {
+                "shard": f"{name}-{index + 1}of{subsets}",
+                "base": name,
+                "nodes": shard["nodes"],
+                "targets": targets,
+                "args": f"--subsets {subsets} --subset {index}",
+            }
+
+
 def matrix(names):
-    selected = SHARDS
+    selected = list(jobs())
     if names:
         requested = [name.strip() for name in names.split(",") if name.strip()]
-        unknown = [name for name in requested if name not in SHARDS]
+        known = {job["shard"] for job in selected} | {job["base"] for job in selected}
+        unknown = [name for name in requested if name not in known]
         if unknown:
-            print(f"error: unknown shard(s): {', '.join(unknown)}. Known: {', '.join(SHARDS)}", file=sys.stderr)
+            print(f"error: unknown shard(s): {', '.join(unknown)}. Known: {', '.join(sorted(known))}", file=sys.stderr)
             return 1
-        selected = {name: SHARDS[name] for name in requested}
-    include = [
-        {
-            "shard": name,
-            "nodes": shard["nodes"],
-            "targets": " ".join(f"tests/kafkatest/tests/{file}" for file in shard["files"]),
-        }
-        for name, shard in selected.items()
-    ]
+        selected = [job for job in selected if job["shard"] in requested or job["base"] in requested]
+    include = [{key: job[key] for key in ("shard", "nodes", "targets", "args")} for job in selected]
     print(json.dumps({"include": include}, separators=(",", ":")))
     return 0
 

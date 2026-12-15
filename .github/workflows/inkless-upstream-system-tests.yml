@@ -106,12 +106,25 @@ jobs:
         id: system-tests
         env:
           TARGETS: ${{ matrix.targets }}
+          SUBSET_ARGS: ${{ matrix.args }}
         run: |
           set +e
+          # Some tests (`transactions_test.py` for one) collect the broker data directories into
+          # `results/`, about 2.5 GB per test. A hosted runner has far less free disk than a
+          # whole shard needs, so delete a data directory a few minutes after ducktape
+          # finishes writing it. The broker logs stay for the archive.
+          (
+            while true; do
+              sleep 60
+              find results -type d -name 'kafka-data-logs-*' -mmin +3 -prune -exec rm -rf {} + 2>/dev/null
+            done
+          ) &
+          pruner="$!"
           # `targets` holds whole test files, which `ducker-ak test` passes through unmodified.
           # shellcheck disable=SC2086
-          timeout 300m bash tests/docker/ducker-ak test $TARGETS -- --test-runner-timeout 7200000
+          timeout 300m bash tests/docker/ducker-ak test $TARGETS -- --test-runner-timeout 7200000 $SUBSET_ARGS
           exitcode="$?"
+          kill "$pruner"
           echo "exitcode=$exitcode" >> "$GITHUB_OUTPUT"
 
       - name: Archive ducktape results

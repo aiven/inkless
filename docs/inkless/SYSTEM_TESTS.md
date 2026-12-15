@@ -24,16 +24,19 @@ The `Inkless Upstream System Tests` workflow runs the Apache Kafka ducktape suit
 
 The suite is far larger than one GitHub Actions job can run, so
 [`upstream-system-test-shards.py`](../../.github/scripts/upstream-system-test-shards.py) splits it
-into shards of whole test files. Each shard runs as its own job with its own ducker cluster,
-and the shards run in parallel. The dispatch inputs are:
+into shards of whole test files. A file with many parametrized tests, such as
+`transactions_test.py`, splits further with the ducktape `--subsets` option into jobs named
+`core-transactions-1of4` and so on. Each job runs with its own ducker cluster, and the jobs run
+in parallel. The dispatch inputs are:
 
 - `ref`: the branch, tag, or SHA to test. A scheduled run tests the default branch, so dispatch
   the workflow with `ref` set to test a release branch such as `inkless-4.1`.
-- `shards`: a comma-separated list of shard names. If empty, every shard runs.
-- `max-parallel`: the number of shards that run at once. Set it to `1` to run the shards one
+- `shards`: a comma-separated list of shard or job names, such as `core-transactions` for every
+  subset or `core-transactions-2of4` for one. If empty, every shard runs.
+- `max-parallel`: the number of jobs that run at once. Set it to `1` to run the shards one
   after another.
 
-To list the shards and the nodes each one needs, run:
+To list the jobs and the nodes each one needs, run:
 
 ```shell
 python3 .github/scripts/upstream-system-test-shards.py --matrix
@@ -45,6 +48,11 @@ the file to a shard. To check locally, run `python3 .github/scripts/upstream-sys
 Shards pass whole files to `ducker-ak test`, because its `bash -c` wrapper strips the quotes
 from parametrized targets such as `file.py::Class.test@{...}`. To run one parametrized test
 locally, call `ducktape` in the `ducker01` container with `docker exec`.
+
+`transactions_test.py` copies the broker data directories into `results/`, about 2.5 GB per test.
+While the tests run, the job deletes each `kafka-data-logs-*` directory a few minutes after
+ducktape finishes writing it, and keeps the broker logs. If you run that file locally, delete
+the data directories yourself or the `results/` directory grows to tens of gigabytes.
 
 ## Prerequisites
 
