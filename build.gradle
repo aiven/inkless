@@ -1276,6 +1276,12 @@ project(':core') {
     implementation.exclude module: 'jmxtools'
     implementation.exclude module: 'mail'
     releaseOnly
+    // Resolved independently of the broker runtime classpath to test loading
+    // tiered-storage-for-apache-kafka through ChildFirstClassLoader.
+    tieredStoragePlugin {
+      canBeConsumed = false
+      canBeResolved = true
+    }
   }
 
   dependencies {
@@ -1367,6 +1373,12 @@ project(':core') {
       exclude group: 'io.confluent'
     }
     testImplementation(libs.tieredStorageForKafkaS3) {
+      exclude group: 'io.confluent'
+    }
+    tieredStoragePlugin(libs.tieredStorageForKafkaCore) {
+      exclude group: 'io.confluent'
+    }
+    tieredStoragePlugin(libs.tieredStorageForKafkaS3) {
       exclude group: 'io.confluent'
     }
     testImplementation libs.awsSdkS3
@@ -1574,6 +1586,27 @@ project(':core') {
     useJUnitPlatform {
       includeEngines 'junit-jupiter'
     }
+    def brokerRuntimeClasspath = sourceSets.main.runtimeClasspath
+    def tieredStoragePluginClasspath = configurations.tieredStoragePlugin
+    jvmArgumentProviders.add(new org.gradle.process.CommandLineArgumentProvider() {
+      @org.gradle.api.tasks.Classpath
+      FileCollection getBrokerClasspath() {
+        return brokerRuntimeClasspath
+      }
+
+      @org.gradle.api.tasks.Classpath
+      FileCollection getPluginClasspath() {
+        return tieredStoragePluginClasspath
+      }
+
+      @Override
+      Iterable<String> asArguments() {
+        return [
+          "-Dinkless.broker.runtime.classpath=${brokerRuntimeClasspath.asPath}",
+          "-Dinkless.tiered.storage.plugin.classpath=${tieredStoragePluginClasspath.asPath}"
+        ]
+      }
+    })
   }
 
   tasks.create(name: "copyDependantTestLibs", type: Copy) {
