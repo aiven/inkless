@@ -871,4 +871,30 @@ class InklessConfigTest {
             .isInstanceOf(ConfigException.class)
             .hasMessageContaining("Duplicate listener name");
     }
+
+    @Test
+    void laggingConsumerMaxObjectsPerFetchDefaultsToAutoAndAcceptsPositiveOverride() {
+        final InklessConfig defaultConfig = new InklessConfig(new AbstractConfig(new ConfigDef(), new HashMap<>()));
+        assertThat(defaultConfig.fetchLaggingConsumerMaxObjectsPerFetch())
+            .isEqualTo(InklessConfig.FETCH_LAGGING_CONSUMER_MAX_OBJECTS_PER_FETCH_DEFAULT);
+
+        final Map<String, Object> explicitProps = new HashMap<>();
+        explicitProps.put("inkless." + InklessConfig.FETCH_LAGGING_CONSUMER_MAX_OBJECTS_PER_FETCH_CONFIG, 64);
+        final InklessConfig explicitConfig = new InklessConfig(new AbstractConfig(new ConfigDef(), explicitProps));
+        assertThat(explicitConfig.fetchLaggingConsumerMaxObjectsPerFetch()).isEqualTo(64);
+    }
+
+    @Test
+    void laggingConsumerMaxObjectsPerFetchRejectsZeroAndBelowMinusOne() {
+        final Map<String, Object> zeroProps = new HashMap<>();
+        zeroProps.put("inkless." + InklessConfig.FETCH_LAGGING_CONSUMER_MAX_OBJECTS_PER_FETCH_CONFIG, 0);
+        assertThatThrownBy(() -> new InklessConfig(new AbstractConfig(new ConfigDef(), zeroProps)))
+            .isInstanceOf(ConfigException.class)
+            .hasMessageContaining("cannot be 0");
+
+        final Map<String, Object> negativeProps = new HashMap<>();
+        negativeProps.put("inkless." + InklessConfig.FETCH_LAGGING_CONSUMER_MAX_OBJECTS_PER_FETCH_CONFIG, -2);
+        assertThatThrownBy(() -> new InklessConfig(new AbstractConfig(new ConfigDef(), negativeProps)))
+            .isInstanceOf(ConfigException.class);
+    }
 }
