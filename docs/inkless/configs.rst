@@ -211,6 +211,14 @@ Under ``inkless.``
   * Valid Values: [0,...]
   * Importance: low
 
+``fetch.lagging.consumer.max.objects.per.fetch``
+  Maximum number of distinct cold storage objects admitted per lagging consumer fetch request. Set to -1 (default) to size automatically as min(fetch.lagging.consumer.thread.pool.size * 16, queueCapacity / 2), further bounded by fetch.lagging.consumer.request.rate.limit when that limit is positive (keeping each fetch within roughly one second of rate-limited GETs). Set a positive integer (>= 1) to override the static cap explicitly without resizing the lagging thread pool (still bounded by half the queue capacity and live remaining queue headroom). Consolidation fetches and hot-path objects are exempt. Value 0 is invalid.
+
+  * Type: int
+  * Default: -1
+  * Valid Values: [-1,...]
+  * Importance: low
+
 ``fetch.lagging.consumer.thread.pool.size``
   Thread pool size for lagging consumer fetch requests (consumers reading old data). Set to 0 to disable the lagging consumer feature (all requests will use the recent data path). The default value of 16 is designed as approximately half of the default fetch.data.thread.pool.size (32), providing sufficient capacity for typical cold storage access patterns while leaving headroom for the hot path. The queue capacity is automatically set to thread.pool.size * 100, providing burst buffering (for example, 16 threads = 1600 queue capacity); the drain time depends on storage latency and load. Tune based on lagging consumer SLA and expected load patterns.
 

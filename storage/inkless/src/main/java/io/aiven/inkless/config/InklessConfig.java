@@ -272,6 +272,18 @@ public class InklessConfig extends AbstractConfig {
         + "Note: when a positive limit is set, hedge requests triggered by slow fetches, if enabled, are exempt from it, so the effective GET rate can reach up to 2x the configured value.";
     private static final int FETCH_LAGGING_CONSUMER_REQUEST_RATE_LIMIT_DEFAULT = 0;
 
+    public static final String FETCH_LAGGING_CONSUMER_MAX_OBJECTS_PER_FETCH_CONFIG =
+        "fetch.lagging.consumer.max.objects.per.fetch";
+    public static final String FETCH_LAGGING_CONSUMER_MAX_OBJECTS_PER_FETCH_DOC =
+        "Maximum number of distinct cold storage objects admitted per lagging consumer fetch request. "
+            + "Set to -1 (default) to size automatically as min(fetch.lagging.consumer.thread.pool.size * 16, "
+            + "queueCapacity / 2), further bounded by fetch.lagging.consumer.request.rate.limit when that limit "
+            + "is positive (keeping each fetch within roughly one second of rate-limited GETs). "
+            + "Set a positive integer (>= 1) to override the static cap explicitly without resizing the lagging "
+            + "thread pool (still bounded by half the queue capacity and live remaining queue headroom). "
+            + "Consolidation fetches and hot-path objects are exempt. Value 0 is invalid.";
+    public static final int FETCH_LAGGING_CONSUMER_MAX_OBJECTS_PER_FETCH_DEFAULT = -1;
+
     public static final String FETCH_HEDGE_TTFB_THRESHOLD_MS_CONFIG = "fetch.hedge.ttfb.threshold.ms";
     public static final String FETCH_HEDGE_TTFB_THRESHOLD_MS_DOC = "Time-to-first-byte threshold in milliseconds to trigger a hedge request. "
         + "When a storage fetch has not received its first byte within this threshold, a competing hedge request is submitted. "
@@ -586,6 +598,14 @@ public class InklessConfig extends AbstractConfig {
             FETCH_LAGGING_CONSUMER_REQUEST_RATE_LIMIT_DOC
         );
         configDef.define(
+            FETCH_LAGGING_CONSUMER_MAX_OBJECTS_PER_FETCH_CONFIG,
+            ConfigDef.Type.INT,
+            FETCH_LAGGING_CONSUMER_MAX_OBJECTS_PER_FETCH_DEFAULT,
+            ConfigDef.Range.atLeast(-1),
+            ConfigDef.Importance.LOW,
+            FETCH_LAGGING_CONSUMER_MAX_OBJECTS_PER_FETCH_DOC
+        );
+        configDef.define(
             FETCH_HEDGE_TOTAL_TIME_THRESHOLD_MS_CONFIG,
             ConfigDef.Type.LONG,
             FETCH_HEDGE_TOTAL_TIME_THRESHOLD_MS_DEFAULT,
@@ -753,6 +773,18 @@ public class InklessConfig extends AbstractConfig {
                 thresholdMs,
                 "Lagging consumer threshold (" + thresholdMs + "ms) must be >= cache lifespan ("
                     + lifespanMs + "ms) to avoid routing requests for cached data to the lagging path."
+            );
+        }
+
+        final int laggingMaxObjectsPerFetch =
+            ((Number) parsedProps.get(FETCH_LAGGING_CONSUMER_MAX_OBJECTS_PER_FETCH_CONFIG)).intValue();
+        // Reject 0 explicitly so operators don't confuse 0 with "unlimited" (which -1 doesn't mean
+        // either: -1 selects automatic sizing and >= 1 sets an explicit object cap).
+        if (laggingMaxObjectsPerFetch == 0) {
+            throw new ConfigException(
+                FETCH_LAGGING_CONSUMER_MAX_OBJECTS_PER_FETCH_CONFIG,
+                laggingMaxObjectsPerFetch,
+                "Lagging consumer max objects per fetch cannot be 0. Use -1 for automatic sizing or a value >= 1."
             );
         }
 
@@ -954,6 +986,10 @@ public class InklessConfig extends AbstractConfig {
 
     public int fetchLaggingConsumerRequestRateLimit() {
         return getInt(FETCH_LAGGING_CONSUMER_REQUEST_RATE_LIMIT_CONFIG);
+    }
+
+    public int fetchLaggingConsumerMaxObjectsPerFetch() {
+        return getInt(FETCH_LAGGING_CONSUMER_MAX_OBJECTS_PER_FETCH_CONFIG);
     }
 
     public long fetchHedgeTtfbThresholdMs() {
