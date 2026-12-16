@@ -68,7 +68,7 @@ public class TcpKeepAliveSocketFactory extends SocketFactory {
             setIfSupported(socket, ExtendedSocketOptions.TCP_KEEPCOUNT, KEEPALIVE_COUNT);
             return socket;
         } catch (final IOException | RuntimeException e) {
-            socket.close();
+            closeSuppressing(socket, e);
             throw e;
         }
     }
@@ -104,8 +104,17 @@ public class TcpKeepAliveSocketFactory extends SocketFactory {
             socket.connect(remote);
             return socket;
         } catch (final IOException | RuntimeException e) {
-            socket.close();
+            closeSuppressing(socket, e);
             throw e;
+        }
+    }
+
+    // Keeps the original failure as the thrown exception; a close error would otherwise replace it.
+    private static void closeSuppressing(final Socket socket, final Throwable failure) {
+        try {
+            socket.close();
+        } catch (final IOException closeException) {
+            failure.addSuppressed(closeException);
         }
     }
 
