@@ -28,8 +28,6 @@ import com.zaxxer.hikari.HikariDataSource;
 import com.zaxxer.hikari.util.IsolationLevel;
 
 import org.jooq.DSLContext;
-import org.jooq.SQLDialect;
-import org.jooq.impl.DSL;
 
 import java.io.IOException;
 import java.time.Instant;
@@ -127,13 +125,13 @@ public class PostgresControlPlane extends AbstractControlPlane {
             throw new RuntimeException(e);
         }
 
-        jobsJooqCtx = DSL.using(jobsDataSource, SQLDialect.POSTGRES);
+        jobsJooqCtx = AcquireFailureAwareTransactionProvider.dslContext(jobsDataSource);
 
         // Set up read and write contexts if configured
         if (controlPlaneConfig.writeConfig() != null) {
             LOGGER.info("Using separate write configuration");
             writeDataSource = new HikariDataSource(dataSourceConfig(POOL_NAME + "-write", controlPlaneConfig.writeConfig()));
-            writeJooqCtx = DSL.using(writeDataSource, SQLDialect.POSTGRES);
+            writeJooqCtx = AcquireFailureAwareTransactionProvider.dslContext(writeDataSource);
         } else {
             LOGGER.info("No separate write configuration found, using jobs context for writes");
             writeJooqCtx = jobsJooqCtx;
@@ -149,8 +147,8 @@ public class PostgresControlPlane extends AbstractControlPlane {
         }
 
         if (readDataSource != null && readPrimaryDataSource != null) {
-            readJooqCtx = DSL.using(readDataSource, SQLDialect.POSTGRES);
-            primaryReadJooqCtx = DSL.using(readPrimaryDataSource, SQLDialect.POSTGRES);
+            readJooqCtx = AcquireFailureAwareTransactionProvider.dslContext(readDataSource);
+            primaryReadJooqCtx = AcquireFailureAwareTransactionProvider.dslContext(readPrimaryDataSource);
             standbyProtectionEnabled = true;
             final int configuredMaxConcurrent = controlPlaneConfig.standbyFallbackMaxConcurrent();
             final int maxConcurrentPermits = configuredMaxConcurrent > 0
@@ -167,12 +165,12 @@ public class PostgresControlPlane extends AbstractControlPlane {
         } else if (readDataSource != null) {
             // Keep `jobsDataSource` isolated for background and controller jobs instead of borrowing
             // it for read fallback when `read.primary.*` is absent.
-            readJooqCtx = DSL.using(readDataSource, SQLDialect.POSTGRES);
+            readJooqCtx = AcquireFailureAwareTransactionProvider.dslContext(readDataSource);
             primaryReadJooqCtx = readJooqCtx;
             standbyProtectionEnabled = false;
         } else if (readPrimaryDataSource != null) {
             LOGGER.warn("Configured read.primary.* without read.*; routing all reads to read.primary and disabling standby protection");
-            readJooqCtx = DSL.using(readPrimaryDataSource, SQLDialect.POSTGRES);
+            readJooqCtx = AcquireFailureAwareTransactionProvider.dslContext(readPrimaryDataSource);
             primaryReadJooqCtx = readJooqCtx;
             standbyProtectionEnabled = false;
         } else {
