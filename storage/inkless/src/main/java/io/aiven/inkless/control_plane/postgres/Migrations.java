@@ -43,7 +43,9 @@ class Migrations {
             .jdbcProperties(Map.of(
                 "connectTimeout", Long.toString(controlPlaneConfig.tcpConnectTimeoutSeconds()),
                 "loginTimeout", Long.toString(controlPlaneConfig.tcpConnectTimeoutSeconds()),
-                "socketTimeout", Long.toString(migrationTimeoutSeconds)))
+                "socketTimeout", Long.toString(migrationTimeoutSeconds),
+                "tcpKeepAlive", "true",
+                "socketFactory", TcpKeepAliveSocketFactory.class.getName()))
             // Flyway takes an advisory lock so that only one broker migrates at a time, and retries
             // once a second while another broker holds it. One retry per second means the retry
             // count is the budget in seconds.
