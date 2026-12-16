@@ -2010,12 +2010,20 @@ public class ReaderTest {
 
         @Test
         void laggingObjectCapHandlesBoundedPartiallyFullFullAndUnboundedExecutors() throws Exception {
-            // Standard 16-thread bounded executor (queue = 1600): staticCap = min(16*16, 800) = 256.
+            // Standard 16-thread bounded executor (queue = 1600): auto staticCap = min(16*16, 800) = 256.
             final ThreadPoolExecutor standardPool = new ThreadPoolExecutor(
                 16, 16, 0L, TimeUnit.MILLISECONDS, new ArrayBlockingQueue<>(1_600), new ThreadPoolExecutor.AbortPolicy()
             );
             try {
-                assertThat(Reader.computeStaticLaggingObjectCap(standardPool)).isEqualTo(256);
+                assertThat(Reader.computeStaticLaggingObjectCap(standardPool, -1, 0)).isEqualTo(256);
+                // Positive request rate limit bounds auto mode when tighter than poolSize * 16.
+                assertThat(Reader.computeStaticLaggingObjectCap(standardPool, -1, 50)).isEqualTo(50);
+                // A rate limit higher than `poolSize * 16` keeps `poolSize * 16` as the auto bound.
+                assertThat(Reader.computeStaticLaggingObjectCap(standardPool, -1, 500)).isEqualTo(256);
+                // An explicit positive limit takes precedence over auto sizing and rate limiting, still capped at `halfQueueCap` (800).
+                assertThat(Reader.computeStaticLaggingObjectCap(standardPool, 100, 50)).isEqualTo(100);
+                assertThat(Reader.computeStaticLaggingObjectCap(standardPool, 400, 0)).isEqualTo(400);
+                assertThat(Reader.computeStaticLaggingObjectCap(standardPool, 1_200, 0)).isEqualTo(800);
             } finally {
                 standardPool.shutdownNow();
             }
@@ -2025,7 +2033,9 @@ public class ReaderTest {
                 4, 4, 0L, TimeUnit.MILLISECONDS, new ArrayBlockingQueue<>(20), new ThreadPoolExecutor.AbortPolicy()
             );
             try {
-                assertThat(Reader.computeStaticLaggingObjectCap(smallPool)).isEqualTo(10);
+                assertThat(Reader.computeStaticLaggingObjectCap(smallPool, -1, 0)).isEqualTo(10);
+                assertThat(Reader.computeStaticLaggingObjectCap(smallPool, 4, 0)).isEqualTo(4);
+                assertThat(Reader.computeStaticLaggingObjectCap(smallPool, 20, 0)).isEqualTo(10);
             } finally {
                 smallPool.shutdownNow();
             }
@@ -2092,7 +2102,9 @@ public class ReaderTest {
                 4, 4, 0L, TimeUnit.MILLISECONDS, new LinkedBlockingQueue<>()
             );
             try {
-                assertThat(Reader.computeStaticLaggingObjectCap(unboundedPool))
+                assertThat(Reader.computeStaticLaggingObjectCap(unboundedPool, -1, 0))
+                    .isEqualTo(FetchPlanner.UNBOUNDED_LAGGING_OBJECTS);
+                assertThat(Reader.computeStaticLaggingObjectCap(unboundedPool, 10, 0))
                     .isEqualTo(FetchPlanner.UNBOUNDED_LAGGING_OBJECTS);
             } finally {
                 unboundedPool.shutdownNow();
@@ -2101,7 +2113,7 @@ public class ReaderTest {
             // Zero-capacity SynchronousQueue (cached thread pool) returns UNBOUNDED.
             final ExecutorService cachedPool = Executors.newCachedThreadPool();
             try {
-                assertThat(Reader.computeStaticLaggingObjectCap(cachedPool))
+                assertThat(Reader.computeStaticLaggingObjectCap(cachedPool, -1, 0))
                     .isEqualTo(FetchPlanner.UNBOUNDED_LAGGING_OBJECTS);
             } finally {
                 cachedPool.shutdownNow();
@@ -2109,8 +2121,82 @@ public class ReaderTest {
 
             // Non-ThreadPoolExecutor returns UNBOUNDED.
             final ExecutorService nonTpe = mock(ExecutorService.class);
-            assertThat(Reader.computeStaticLaggingObjectCap(nonTpe))
+            assertThat(Reader.computeStaticLaggingObjectCap(nonTpe, -1, 0))
                 .isEqualTo(FetchPlanner.UNBOUNDED_LAGGING_OBJECTS);
+        }
+
+        @Test
+        void explicitMaxObjectsPerFetchOverrideBoundsLaggingFetchWithoutResizingPool() throws Exception {
+            final ExecutorService metaExec = Executors.newSingleThreadExecutor();
+            final ExecutorService hotExec = Executors.newSingleThreadExecutor();
+            // 2 threads, 20-slot queue -> auto cap would be 10, explicit override narrows it to 4.
+            final ThreadPoolExecutor boundedLaggingExec = new ThreadPoolExecutor(
+                2, 2, 0L, TimeUnit.MILLISECONDS, new ArrayBlockingQueue<>(20), new ThreadPoolExecutor.AbortPolicy()
+            );
+            final ObjectFetcher laggingFetcher = mock(ObjectFetcher.class);
+            final long oldTs = time.milliseconds() - 120_000L;
+            final MemoryRecords validRecords = MemoryRecords.withRecords(
+                0L, Compression.NONE, new SimpleRecord(oldTs, "k".getBytes(StandardCharsets.UTF_8), "v".getBytes(StandardCharsets.UTF_8))
+            );
+            final byte[] batchBytes = new byte[validRecords.sizeInBytes()];
+            validRecords.buffer().duplicate().get(batchBytes);
+            when(laggingFetcher.fetch(any(ObjectKey.class), any(ByteRange.class)))
+                .thenAnswer(inv -> SizedReadableByteChannel.of(ByteBuffer.wrap(batchBytes)));
+            when(laggingFetcher.readToByteBuffer(any())).thenCallRealMethod();
+
+            final int numPartitions = 8;
+            final Uuid topicId = Uuid.randomUuid();
+            final Map<TopicIdPartition, FetchRequest.PartitionData> fetchInfos = new LinkedHashMap<>();
+            final List<FindBatchResponse> findResponses = new ArrayList<>(numPartitions);
+            for (int p = 0; p < numPartitions; p++) {
+                final TopicIdPartition tp = new TopicIdPartition(topicId, p, "override-topic");
+                fetchInfos.put(tp, new FetchRequest.PartitionData(topicId, 0L, 0L, 1024 * 1024, Optional.empty()));
+                findResponses.add(FindBatchResponse.success(List.of(
+                    new BatchInfo(
+                        p + 1L,
+                        "ovr-p" + p + "-b0",
+                        BatchMetadata.of(tp, 0L, batchBytes.length, 0L, 0L, oldTs, oldTs, TimestampType.CREATE_TIME)
+                    )
+                ), 0L, 50L));
+            }
+            when(controlPlane.findBatches(anyList(), anyInt(), anyInt())).thenReturn(findResponses);
+            final FetchParams params = new FetchParams(
+                FetchRequest.ORDINARY_CONSUMER_ID, -1L, 0L, 1, 50 * 1024 * 1024, FetchIsolation.HIGH_WATERMARK, Optional.empty()
+            );
+
+            try (final Reader reader = new Reader(
+                time,
+                OBJECT_KEY_CREATOR,
+                KEY_ALIGNMENT_STRATEGY,
+                OBJECT_CACHE,
+                controlPlane,
+                objectFetcher,
+                1024,
+                metaExec,
+                hotExec,
+                laggingFetcher,
+                60_000L,
+                0,
+                boundedLaggingExec,
+                4,
+                null,
+                0L,
+                0L,
+                fetchMetrics,
+                brokerTopicStats,
+                "test-",
+                false
+            )) {
+                assertThat(reader.snapshotMaxLaggingObjects()).isEqualTo(4);
+                final Map<TopicIdPartition, FetchPartitionData> result = reader.fetch(params, fetchInfos).get(5, SECONDS);
+
+                assertThat(result).hasSize(numPartitions);
+                assertThat(result.values()).allSatisfy(d -> assertThat(d.error).isEqualTo(Errors.NONE));
+                final long partitionsWithData = result.values().stream()
+                    .filter(d -> d.records.sizeInBytes() > 0)
+                    .count();
+                assertThat(partitionsWithData).isEqualTo(4L);
+            }
         }
 
         @Test

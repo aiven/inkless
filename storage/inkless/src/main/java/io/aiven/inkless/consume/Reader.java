@@ -92,9 +92,10 @@ public class Reader implements AutoCloseable {
      * and load; request-rate limiting is disabled by default (see fetch.lagging.consumer.request.rate.limit).
      */
     private static final int LAGGING_CONSUMER_QUEUE_MULTIPLIER = 100;
-    // Cap each lagging fetch at 16 waves per worker thread (~800 ms at 50 ms S3 RTT) so one
-    // multi-partition request can't fill the 100x FIFO queue or starve concurrent lagging fetches.
+    // Cap each lagging fetch at 16 waves per worker thread (~800 ms at 50 ms S3 RTT) by default
+    // so one multi-partition request can't fill the 100x FIFO queue or starve concurrent lagging fetches.
     static final int LAGGING_OBJECTS_PER_THREAD_CAP = 16;
+    static final int AUTO_LAGGING_MAX_OBJECTS_PER_FETCH = -1;
     private final Time time;
     private final ObjectKeyCreator objectKeyCreator;
     private final KeyAlignmentStrategy keyAlignmentStrategy;
@@ -154,10 +155,39 @@ public class Reader implements AutoCloseable {
         this(time, objectKeyCreator, keyAlignmentStrategy, cache, controlPlane, objectFetcher, brokerTopicStats,
             fetchMetadataThreadPoolSize, fetchDataThreadPoolSize, maybeLaggingFetchStorage,
             laggingConsumerThresholdMs, laggingConsumerRequestRateLimit, laggingConsumerThreadPoolSize,
+            AUTO_LAGGING_MAX_OBJECTS_PER_FETCH,
+            hedgeTtfbThresholdMs, hedgeTotalTimeThresholdMs,
+            maxBatchesPerPartitionToFind);
+    }
+
+    public Reader(
+        Time time,
+        ObjectKeyCreator objectKeyCreator,
+        KeyAlignmentStrategy keyAlignmentStrategy,
+        ObjectCache cache,
+        ControlPlane controlPlane,
+        ObjectFetcher objectFetcher,
+        BrokerTopicStats brokerTopicStats,
+        int fetchMetadataThreadPoolSize,
+        int fetchDataThreadPoolSize,
+        Optional<ObjectFetcher> maybeLaggingFetchStorage,
+        long laggingConsumerThresholdMs,
+        int laggingConsumerRequestRateLimit,
+        int laggingConsumerThreadPoolSize,
+        int laggingConsumerMaxObjectsPerFetch,
+        long hedgeTtfbThresholdMs,
+        long hedgeTotalTimeThresholdMs,
+        int maxBatchesPerPartitionToFind
+    ) {
+        this(time, objectKeyCreator, keyAlignmentStrategy, cache, controlPlane, objectFetcher, brokerTopicStats,
+            fetchMetadataThreadPoolSize, fetchDataThreadPoolSize, maybeLaggingFetchStorage,
+            laggingConsumerThresholdMs, laggingConsumerRequestRateLimit, laggingConsumerThreadPoolSize,
+            laggingConsumerMaxObjectsPerFetch,
             hedgeTtfbThresholdMs, hedgeTotalTimeThresholdMs,
             maxBatchesPerPartitionToFind,
             new KafkaMetricsGroup(InklessFetchMetrics.class.getPackageName(), InklessFetchMetrics.class.getSimpleName()),
-            "inkless-");
+            "inkless-",
+            false);
     }
 
     public Reader(
@@ -194,6 +224,7 @@ public class Reader implements AutoCloseable {
             laggingConsumerThresholdMs,
             laggingConsumerRequestRateLimit,
             laggingConsumerThreadPoolSize,
+            AUTO_LAGGING_MAX_OBJECTS_PER_FETCH,
             hedgeTtfbThresholdMs,
             hedgeTotalTimeThresholdMs,
             maxBatchesPerPartitionToFind,
@@ -231,6 +262,52 @@ public class Reader implements AutoCloseable {
             cache,
             controlPlane,
             objectFetcher,
+            brokerTopicStats,
+            fetchMetadataThreadPoolSize,
+            fetchDataThreadPoolSize,
+            maybeLaggingFetchStorage,
+            laggingConsumerThresholdMs,
+            laggingConsumerRequestRateLimit,
+            laggingConsumerThreadPoolSize,
+            AUTO_LAGGING_MAX_OBJECTS_PER_FETCH,
+            hedgeTtfbThresholdMs,
+            hedgeTotalTimeThresholdMs,
+            maxBatchesPerPartitionToFind,
+            metricsGroup,
+            threadNamePrefix,
+            isConsolidationFetch
+        );
+    }
+
+    public Reader(
+        Time time,
+        ObjectKeyCreator objectKeyCreator,
+        KeyAlignmentStrategy keyAlignmentStrategy,
+        ObjectCache cache,
+        ControlPlane controlPlane,
+        ObjectFetcher objectFetcher,
+        BrokerTopicStats brokerTopicStats,
+        int fetchMetadataThreadPoolSize,
+        int fetchDataThreadPoolSize,
+        Optional<ObjectFetcher> maybeLaggingFetchStorage,
+        long laggingConsumerThresholdMs,
+        int laggingConsumerRequestRateLimit,
+        int laggingConsumerThreadPoolSize,
+        int laggingConsumerMaxObjectsPerFetch,
+        long hedgeTtfbThresholdMs,
+        long hedgeTotalTimeThresholdMs,
+        int maxBatchesPerPartitionToFind,
+        KafkaMetricsGroup metricsGroup,
+        String threadNamePrefix,
+        boolean isConsolidationFetch
+    ) {
+        this(
+            time,
+            objectKeyCreator,
+            keyAlignmentStrategy,
+            cache,
+            controlPlane,
+            objectFetcher,
             maxBatchesPerPartitionToFind,
             Executors.newFixedThreadPool(fetchMetadataThreadPoolSize, new InklessThreadFactory(threadNamePrefix + "fetch-metadata-", false)),
             Executors.newFixedThreadPool(fetchDataThreadPoolSize, new InklessThreadFactory(threadNamePrefix + "fetch-data-", false)),
@@ -254,6 +331,7 @@ public class Reader implements AutoCloseable {
             laggingConsumerThreadPoolSize > 0
                 ? createBoundedThreadPool(threadNamePrefix, laggingConsumerThreadPoolSize)
                 : null,
+            laggingConsumerMaxObjectsPerFetch,
             // Only create hedge scheduler when any hedging trigger is enabled (threshold > 0).
             // Single-threaded: only schedules timer tasks, actual fetches run on data executors.
             (hedgeTtfbThresholdMs > 0 || hedgeTotalTimeThresholdMs > 0)
@@ -300,13 +378,23 @@ public class Reader implements AutoCloseable {
     }
 
     /**
-     * Computes the static per-fetch lagging object cap once from the executor's pool size and queue capacity.
+     * Computes the static per-fetch lagging object cap once from the executor's pool size, queue
+     * capacity, optional explicit override, and optional request rate limit.
      *
      * <p>Unbounded queues (such as consolidation's shared data pool), zero-capacity handoff queues
      * (such as {@code SynchronousQueue}), and non-{@link ThreadPoolExecutor} executors return
      * {@link FetchPlanner#UNBOUNDED_LAGGING_OBJECTS}.
+     *
+     * <p>When {@code configuredMaxObjectsPerFetch > 0}, that explicit value overrides the automatic
+     * {@code poolSize * 16} heuristic while remaining bounded by half the queue capacity. In
+     * automatic mode ({@code <= 0}), a positive {@code laggingConsumerRequestRateLimit} also bounds
+     * the cap so one fetch stays within roughly one second of rate-limited GETs.
      */
-    static int computeStaticLaggingObjectCap(final ExecutorService laggingFetchDataExecutor) {
+    static int computeStaticLaggingObjectCap(
+        final ExecutorService laggingFetchDataExecutor,
+        final int configuredMaxObjectsPerFetch,
+        final int laggingConsumerRequestRateLimit
+    ) {
         if (!(laggingFetchDataExecutor instanceof ThreadPoolExecutor tpe)) {
             return FetchPlanner.UNBOUNDED_LAGGING_OBJECTS;
         }
@@ -320,15 +408,24 @@ public class Reader implements AutoCloseable {
         if (totalCapacity == 0L || totalCapacity >= Integer.MAX_VALUE || remaining >= Integer.MAX_VALUE / 2) {
             return FetchPlanner.UNBOUNDED_LAGGING_OBJECTS;
         }
+        // `halfQueueCap` keeps one fetch from filling smaller custom queues, an oversized explicit
+        // override, or a tighter multiplier if the default shrinks later.
+        final int halfQueueCap = Math.max(1, (int) (totalCapacity / 2L));
+        if (configuredMaxObjectsPerFetch > 0) {
+            return Math.min(configuredMaxObjectsPerFetch, halfQueueCap);
+        }
         final int poolSize = Math.max(
             1,
             tpe.getCorePoolSize() > 0 ? tpe.getCorePoolSize() : tpe.getMaximumPoolSize()
         );
-        final long poolCap = (long) poolSize * LAGGING_OBJECTS_PER_THREAD_CAP;
-        // `poolCap` dominates at the default 100x queue multiplier. `halfQueueCap` keeps one fetch
-        // from filling smaller custom queues or a tighter multiplier if the default shrinks later.
-        final int halfQueueCap = Math.max(1, (int) (totalCapacity / 2L));
-        return (int) Math.min(poolCap, halfQueueCap);
+        long autoCap = (long) poolSize * LAGGING_OBJECTS_PER_THREAD_CAP;
+        // When request rate limiting is active, worker threads block inside `applyRateLimit()`.
+        // Bounding auto mode by the per-second rate limit keeps one fetch within roughly one second
+        // of throttled GETs instead of queuing multi-second stalls.
+        if (laggingConsumerRequestRateLimit > 0) {
+            autoCap = Math.min(autoCap, laggingConsumerRequestRateLimit);
+        }
+        return (int) Math.min(autoCap, halfQueueCap);
     }
 
     /**
@@ -394,6 +491,38 @@ public class Reader implements AutoCloseable {
         String monitorPrefix,
         boolean isConsolidationFetch
     ) {
+        this(time, objectKeyCreator, keyAlignmentStrategy, cache, controlPlane, objectFetcher,
+            maxBatchesPerPartitionToFind, metadataExecutor, fetchDataExecutor,
+            laggingConsumerObjectFetcher, laggingConsumerThresholdMs, laggingConsumerRequestRateLimit,
+            laggingFetchDataExecutor, AUTO_LAGGING_MAX_OBJECTS_PER_FETCH,
+            hedgeScheduler, hedgeTtfbThresholdMs, hedgeTotalTimeThresholdMs,
+            fetchMetrics, brokerTopicStats, monitorPrefix, isConsolidationFetch);
+    }
+
+    // visible for testing
+    Reader(
+        Time time,
+        ObjectKeyCreator objectKeyCreator,
+        KeyAlignmentStrategy keyAlignmentStrategy,
+        ObjectCache cache,
+        ControlPlane controlPlane,
+        ObjectFetcher objectFetcher,
+        int maxBatchesPerPartitionToFind,
+        ExecutorService metadataExecutor,
+        ExecutorService fetchDataExecutor,
+        ObjectFetcher laggingConsumerObjectFetcher,
+        long laggingConsumerThresholdMs,
+        int laggingConsumerRequestRateLimit,
+        ExecutorService laggingFetchDataExecutor,
+        int laggingConsumerMaxObjectsPerFetch,
+        ScheduledExecutorService hedgeScheduler,
+        long hedgeTtfbThresholdMs,
+        long hedgeTotalTimeThresholdMs,
+        InklessFetchMetrics fetchMetrics,
+        BrokerTopicStats brokerTopicStats,
+        String monitorPrefix,
+        boolean isConsolidationFetch
+    ) {
         this.time = time;
         this.objectKeyCreator = objectKeyCreator;
         this.keyAlignmentStrategy = keyAlignmentStrategy;
@@ -443,7 +572,11 @@ public class Reader implements AutoCloseable {
         // unbounded pools where `laggingFetchQueue` is null).
         this.staticLaggingObjectCap = isConsolidationFetch
             ? FetchPlanner.UNBOUNDED_LAGGING_OBJECTS
-            : computeStaticLaggingObjectCap(this.laggingFetchDataExecutor);
+            : computeStaticLaggingObjectCap(
+                this.laggingFetchDataExecutor,
+                laggingConsumerMaxObjectsPerFetch,
+                laggingConsumerRequestRateLimit
+            );
         this.laggingFetchQueue = this.staticLaggingObjectCap != FetchPlanner.UNBOUNDED_LAGGING_OBJECTS
             && this.laggingFetchDataExecutor instanceof ThreadPoolExecutor tpe
             ? tpe.getQueue()
