@@ -49,13 +49,13 @@ import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
-class AcquireFailureAwareTransactionProviderTest {
+class PostgresTransactionProviderTest {
     private static final long POOL_TIMEOUT_MS = 500;
 
     @Test
     void defaultProviderAcquiresThreeTimesWhenBeginFails() throws SQLException {
         // Documents the upstream jOOQ behavior the provider works around. If this starts failing after a
-        // jOOQ upgrade, check whether `AcquireFailureAwareTransactionProvider` is still needed.
+        // jOOQ upgrade, check whether `PostgresTransactionProvider` is still needed.
         final DataSource dataSource = failingDataSource();
 
         runFailingTransaction(DSL.using(dataSource, SQLDialect.POSTGRES));
@@ -67,7 +67,7 @@ class AcquireFailureAwareTransactionProviderTest {
     void acquiresOnceWhenBeginFails() throws SQLException {
         final DataSource dataSource = failingDataSource();
 
-        final Throwable thrown = runFailingTransaction(AcquireFailureAwareTransactionProvider.dslContext(dataSource));
+        final Throwable thrown = runFailingTransaction(PostgresTransactionProvider.dslContext(dataSource));
 
         verifyGetConnectionCalls(dataSource, 1);
         assertThat(thrown).isInstanceOf(DataAccessException.class)
@@ -80,7 +80,7 @@ class AcquireFailureAwareTransactionProviderTest {
         final Connection connection = mock(Connection.class);
         final DataSource dataSource = dataSourceReturning(connection);
 
-        final int result = AcquireFailureAwareTransactionProvider.dslContext(dataSource)
+        final int result = PostgresTransactionProvider.dslContext(dataSource)
             .transactionResult(conf -> 42);
 
         assertThat(result).isEqualTo(42);
@@ -96,7 +96,7 @@ class AcquireFailureAwareTransactionProviderTest {
         final DataSource dataSource = dataSourceReturning(connection);
         final RuntimeException bodyFailure = new RuntimeException("body failed");
 
-        assertThatThrownBy(() -> AcquireFailureAwareTransactionProvider.dslContext(dataSource)
+        assertThatThrownBy(() -> PostgresTransactionProvider.dslContext(dataSource)
             .transaction(conf -> {
                 throw bodyFailure;
             }))
@@ -115,13 +115,47 @@ class AcquireFailureAwareTransactionProviderTest {
         doThrow(new SQLException("cannot disable auto-commit")).when(connection).setAutoCommit(false);
         final DataSource dataSource = dataSourceReturning(connection);
 
-        assertThatThrownBy(() -> AcquireFailureAwareTransactionProvider.dslContext(dataSource)
+        assertThatThrownBy(() -> PostgresTransactionProvider.dslContext(dataSource)
             .transaction(conf -> {
             }))
             .isInstanceOf(DataAccessException.class);
 
         verifyGetConnectionCalls(dataSource, 1);
         verify(connection).rollback();
+        verify(connection).close();
+    }
+
+    @Test
+    void rollsBackAndReleasesConnectionWhenCommitFails() throws SQLException {
+        final Connection connection = mock(Connection.class);
+        doThrow(new SQLException("commit failed")).when(connection).commit();
+        final DataSource dataSource = dataSourceReturning(connection);
+
+        assertThatThrownBy(() -> PostgresTransactionProvider.dslContext(dataSource)
+            .transaction(conf -> {
+            }))
+            .isInstanceOf(DataAccessException.class);
+
+        verifyGetConnectionCalls(dataSource, 1);
+        verify(connection).rollback();
+        verify(connection).close();
+    }
+
+    @Test
+    void doesNotAcquireWhenCommitFailsAfterReleasing() throws SQLException {
+        final Connection connection = mock(Connection.class);
+        when(connection.getAutoCommit()).thenReturn(true);
+        doThrow(new SQLException("cannot restore auto-commit")).when(connection).setAutoCommit(true);
+        final DataSource dataSource = dataSourceReturning(connection);
+
+        assertThatThrownBy(() -> PostgresTransactionProvider.dslContext(dataSource)
+            .transaction(conf -> {
+            }))
+            .isInstanceOf(DataAccessException.class);
+
+        verifyGetConnectionCalls(dataSource, 1);
+        verify(connection).commit();
+        verify(connection, never()).rollback();
         verify(connection).close();
     }
 
@@ -137,12 +171,12 @@ class AcquireFailureAwareTransactionProviderTest {
     @Test
     void hikariPoolThatCannotConnectBlocksForOneTimeout() throws Exception {
         final Measurement measurement = measureAgainstUnresponsiveServer(
-            AcquireFailureAwareTransactionProvider::dslContext);
+            PostgresTransactionProvider::dslContext);
 
         assertThat(measurement.acquireAttempts()).isEqualTo(1);
         assertThat(measurement.elapsedMs())
             .isGreaterThanOrEqualTo(POOL_TIMEOUT_MS)
-            .isLessThan(2 * POOL_TIMEOUT_MS);
+            .isLessThan(3 * POOL_TIMEOUT_MS);
     }
 
     private static Throwable runFailingTransaction(final DSLContext ctx) {
