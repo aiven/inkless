@@ -222,7 +222,8 @@ public class PostgresControlPlane extends AbstractControlPlane {
         }
     }
 
-    private static HikariConfig dataSourceConfig(final String name, final PostgresConnectionConfig connectionConfig) {
+    // Visible for testing
+    static HikariConfig dataSourceConfig(final String name, final PostgresConnectionConfig connectionConfig) {
         final HikariConfig config = new HikariConfig();
         config.setPoolName(name);
         config.setJdbcUrl(connectionConfig.connectionString());
@@ -237,6 +238,7 @@ public class PostgresControlPlane extends AbstractControlPlane {
         config.addDataSourceProperty("socketTimeout", Long.toString(connectionConfig.socketTimeoutSeconds()));
         config.addDataSourceProperty("loginTimeout", Long.toString(connectionConfig.tcpConnectTimeoutSeconds()));
         config.addDataSourceProperty("tcpKeepAlive", "true");
+        config.addDataSourceProperty("socketFactory", TcpKeepAliveSocketFactory.class.getName());
 
         // We're doing interactive transactions.
         config.setAutoCommit(false);
