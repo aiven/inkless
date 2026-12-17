@@ -35,8 +35,9 @@ Under ``inkless.``
 ``storage.backend.class``
   The storage backend implementation class
 
-  * Type: class
+  * Type: string
   * Default: io.aiven.inkless.storage_backend.in_memory.InMemoryStorage
+  * Valid Values: non-empty string
   * Importance: high
 
 ``client.az.listener.map``
@@ -296,6 +297,13 @@ Under ``inkless.``
   * Type: int
   * Default: 2000
   * Valid Values: [0,...]
+  * Importance: low
+
+``storage.backend.class.path``
+  Classpath for loading the storage backend in an isolated child-first classloader. Supports path-separator-delimited entries and trailing '/*' wildcards. When unset, Inkless checks the broker classpath first and falls back to the bundled storage backend plugin directory.
+
+  * Type: string
+  * Default: null
   * Importance: low
 
 ``topic.purger.interval.ms``
