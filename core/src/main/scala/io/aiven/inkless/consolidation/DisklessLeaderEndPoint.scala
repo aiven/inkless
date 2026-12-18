@@ -176,10 +176,13 @@ class DisklessLeaderEndPoint(
               // Offsets in `[logStartOffset, disklessStartOffset)` live only in the remote tier
               // after consolidation prune. OFFSET_MOVED_TO_TIERED_STORAGE fires when RLMM has a
               // readable segment covering `disklessStartOffset - 1`, which is the offset
-              // TierStateMachine looks up. Present-false leaves OFFSET_OUT_OF_RANGE so
-              // handleOutOfRangeError truncates onto the WAL start. Empty (not ready, list failed,
-              // or a covering segment still transitional) returns NOT_LEADER_OR_FOLLOWER so the
-              // fetcher retries at debug. Fetchers start in applyLocalLeadersDelta before
+              // `TierStateMachine` looks up. Present-false leaves `OFFSET_OUT_OF_RANGE` when
+              // `requestedOffset < walStartOffset` and `crossTier` is absent so
+              // `handleOutOfRangeError` truncates onto the WAL start; otherwise it returns
+              // `NOT_LEADER_OR_FOLLOWER` so the fetcher backs off instead of spinning below
+              // `disklessStartOffset`. Empty (not ready, list failed, or a covering segment still
+              // transitional) returns `NOT_LEADER_OR_FOLLOWER` so the fetcher retries at debug.
+              // Fetchers start in applyLocalLeadersDelta before
               // rlm.onLeadershipChange, and isReady can stay false until __remote_log_metadata
               // catch-up. A switched partition's WAL starts at its classic log start until the
               // first prune moves it to the seal. The seal is the lowest diskless start.
@@ -219,14 +222,18 @@ class DisklessLeaderEndPoint(
                     replicaManager.recordConsolidationTierRebuildRequest(tp.topicPartition)
                     fetchResponseData.setErrorCode(Errors.OFFSET_MOVED_TO_TIERED_STORAGE.code)
                     fetchResponseData.setRecords(MemoryRecords.EMPTY)
-                  } else if (requestedOffset >= walStartOffset) {
-                    // Only the seal puts the offset below the diskless start. The WAL returns the first
-                    // diskless batch for it, which would hide the classic prefix. An out-of-range reset
-                    // fetches the same offset again without a backoff.
+                  } else if (requestedOffset >= walStartOffset || crossTier.isPresent) {
+                    // Either only the seal puts the offset below the diskless start, or cross-tier
+                    // earliest is still below the diskless start. Leaving `OFFSET_OUT_OF_RANGE` here
+                    // can't advance the fetcher onto the WAL: fetchEarliestOffset returns cross-tier
+                    // earliest (< disklessStartOffset), so AbstractFetcherThread resets to
+                    // max(crossTier, replicaEndOffset) < disklessStartOffset and re-fetches with no
+                    // backoff. Return `NOT_LEADER_OR_FOLLOWER` so the fetcher backs off until RLMM
+                    // reports coverage or cross-tier earliest advances past the WAL start.
                     replicaManager.markConsolidationRemotePrefixUnknown(tp.topicPartition, unknown = true, generation)
-                    logger.debug("RLMM has no readable coverage of {} for {}, below the classic-to-diskless seal; " +
-                      "returning NOT_LEADER_OR_FOLLOWER so the fetcher retries instead of consolidating below the seal at offset {}.",
-                      disklessStartOffset - 1, tp.topicPartition, requestedOffset)
+                    logger.debug("RLMM has no readable coverage of {} for {} while requestedOffset={} sits below disklessStart={} " +
+                      "(walStart={}, crossTier={}). Returning NOT_LEADER_OR_FOLLOWER so the fetcher retries with backoff.",
+                      disklessStartOffset - 1, tp.topicPartition, requestedOffset, disklessStartOffset, walStartOffset, crossTier)
                     fetchResponseData.setErrorCode(Errors.NOT_LEADER_OR_FOLLOWER.code)
                     fetchResponseData.setRecords(MemoryRecords.EMPTY)
                   } else {
@@ -246,7 +253,10 @@ class DisklessLeaderEndPoint(
   /**
    * Returns whether RLMM has a readable remote segment covering `disklessStartOffset - 1`.
    * Present-true: a `COPY_SEGMENT_FINISHED` segment covers that offset, so OFFSET_MOVED can rebuild.
-   * Present-false: RLMM is ready and has no such segment, so the fetch stays OFFSET_OUT_OF_RANGE.
+   * Present-false: when RLMM is ready and has no such segment, the fetch stays
+   * `OFFSET_OUT_OF_RANGE` if `requestedOffset < walStartOffset` and `crossTier` is absent, or
+   * returns `NOT_LEADER_OR_FOLLOWER` if `requestedOffset >= walStartOffset` or `crossTier` is
+   * still below `disklessStartOffset`.
    * Empty: RLMM is not ready, the query failed, or a covering segment is still transitional.
    */
   private def remoteConsolidatedPrefixEvidence(topicPartition: TopicPartition, disklessStartOffset: Long): Optional[java.lang.Boolean] = {

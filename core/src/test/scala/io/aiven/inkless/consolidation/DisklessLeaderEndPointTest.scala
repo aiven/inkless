@@ -1521,6 +1521,45 @@ class DisklessLeaderEndPointTest {
   }
 
   @Test
+  def testFetchReturnsNotLeaderOrFollowerWhenCrossTierBelowWalAndRemoteCoverageMissing(): Unit = {
+    // Cross-tier earliest (100) sits below the WAL start (200) while RLMM doesn't cover 199.
+    // Leaving `OFFSET_OUT_OF_RANGE` would make AbstractFetcherThread reset to
+    // max(crossTier=100, replicaEndOffset=150) = 150 and spin without backoff.
+    val replicaManager = replicaManagerMock()
+    val fetchHandler = mock(classOf[FetchHandler])
+    val fetchOffsetHandler = mock(classOf[FetchOffsetHandler])
+    val partition = mock(classOf[Partition])
+    val localLog = mock(classOf[UnifiedLog])
+    when(partition.localLogOrException).thenReturn(localLog)
+    when(localLog.logStartOffset).thenReturn(100L)
+    when(localLog.remoteLogEnabled()).thenReturn(true)
+    when(replicaManager.getPartitionOrError(topicPartition)).thenReturn(Right(partition))
+    when(replicaManager.crossTierEarliestOffset(topicPartition)).thenReturn(OptionalLong.of(100L))
+    when(replicaManager.hasReadableRemoteLogCoverage(topicPartition, 199L))
+      .thenReturn(Optional.of(java.lang.Boolean.FALSE))
+
+    val fetchData = new FetchPartitionData(
+      Errors.OFFSET_OUT_OF_RANGE,
+      300L,
+      200L,
+      MemoryRecords.EMPTY,
+      Optional.empty(),
+      OptionalLong.empty(),
+      Optional.empty(),
+      OptionalInt.empty(),
+      false
+    )
+    when(fetchHandler.handle(any(), any())).thenReturn(CompletableFuture.completedFuture(Map(topicIdPartition -> fetchData).asJava))
+
+    val endPoint = newEndPoint(fetchHandler, fetchOffsetHandler, replicaManager)
+    val pd = endPoint.fetch(fetchBuilderForOffset(requestedOffset = 150L)).get(topicPartition)
+
+    assertEquals(Errors.NOT_LEADER_OR_FOLLOWER.code, pd.errorCode)
+    assertEquals(100L, pd.logStartOffset)
+    verify(replicaManager).markConsolidationRemotePrefixUnknown(eqTo(topicPartition), eqTo(true), eqTo(0L))
+  }
+
+  @Test
   def testFetchSignalsOffsetMovedToTieredStorageForSwitchedTopicWithNonZeroEpoch(): Unit = {
     // Switched (classic -> diskless) topic: the diskless interval rides at a non-zero leader epoch
     // (diskless_epoch = last_classic_epoch + 1), so the fetcher's request carries a non-zero current

@@ -100,7 +100,9 @@ public class InklessFetchMetrics {
     private static final String PARTITION_CORRUPT_RECORD_RATE = "PartitionCorruptRecordRate";
     private static final String PARTITION_CORRUPT_RECORD_RATE_DOC = "Rate of partition responses returning CORRUPT_MESSAGE or INVALID_RECORD from FetchCompleter because a batch failed integrity validation (CRC / declared size, or a coalesced-run offset mismatch), with no valid prefix to serve.";
     private static final String PARTITION_CONTROL_PLANE_ERROR_RATE = "PartitionControlPlaneErrorRate";
-    private static final String PARTITION_CONTROL_PLANE_ERROR_RATE_DOC = "Rate of partition responses carrying a non-NONE error returned by the control-plane findBatches response (e.g. OFFSET_OUT_OF_RANGE, UNKNOWN_TOPIC_OR_PARTITION). Distinct from PartitionStorageErrorRate/PartitionCorruptRecordRate (data-plane failures in FetchCompleter); the specific error code is available from the WARN-level fetch logs.";
+    private static final String PARTITION_CONTROL_PLANE_ERROR_RATE_DOC = "Rate of partition responses carrying an unexpected non-NONE error from control-plane findBatches (such as UNKNOWN_TOPIC_OR_PARTITION or KAFKA_STORAGE_ERROR). Excludes OFFSET_OUT_OF_RANGE (PartitionOffsetOutOfRangeRate) and FetchCompleter data-plane failures.";
+    private static final String PARTITION_OFFSET_OUT_OF_RANGE_RATE = "PartitionOffsetOutOfRangeRate";
+    private static final String PARTITION_OFFSET_OUT_OF_RANGE_RATE_DOC = "Rate of partition responses carrying OFFSET_OUT_OF_RANGE from control-plane findBatches (expected during consumer resets, initial consolidation catch-up, and WAL-gap tier rebuilds).";
     private static final String RECENT_DATA_REQUEST_RATE = "RecentDataRequestRate";
     private static final String RECENT_DATA_REQUEST_RATE_DOC = "Rate of requests served via the hot path (recent data with cache) per second. "
         + "Under the consolidation metrics group (ConsolidationFetchMetrics) this counts cache-hit peeks that reuse consumer-cached data.";
@@ -167,6 +169,7 @@ public class InklessFetchMetrics {
             new MetricNameTemplate(PARTITION_STORAGE_ERROR_RATE, GROUP, PARTITION_STORAGE_ERROR_RATE_DOC),
             new MetricNameTemplate(PARTITION_CORRUPT_RECORD_RATE, GROUP, PARTITION_CORRUPT_RECORD_RATE_DOC),
             new MetricNameTemplate(PARTITION_CONTROL_PLANE_ERROR_RATE, GROUP, PARTITION_CONTROL_PLANE_ERROR_RATE_DOC),
+            new MetricNameTemplate(PARTITION_OFFSET_OUT_OF_RANGE_RATE, GROUP, PARTITION_OFFSET_OUT_OF_RANGE_RATE_DOC),
             new MetricNameTemplate(RECENT_DATA_REQUEST_RATE, GROUP, RECENT_DATA_REQUEST_RATE_DOC),
             new MetricNameTemplate(LAGGING_CONSUMER_REQUEST_RATE, GROUP, LAGGING_CONSUMER_REQUEST_RATE_DOC),
             new MetricNameTemplate(LAGGING_CONSUMER_REQUEST_REJECTED_RATE, GROUP, LAGGING_CONSUMER_REQUEST_REJECTED_RATE_DOC),
@@ -213,6 +216,7 @@ public class InklessFetchMetrics {
     private final Meter partitionStorageErrorRate;
     private final Meter partitionCorruptRecordRate;
     private final Meter partitionControlPlaneErrorRate;
+    private final Meter partitionOffsetOutOfRangeRate;
     private final Meter recentDataRequestRate;
     private final Meter laggingConsumerRequestRate;
     private final Meter laggingConsumerRejectedRate;
@@ -257,6 +261,7 @@ public class InklessFetchMetrics {
         partitionStorageErrorRate = metricsGroup.newMeter(PARTITION_STORAGE_ERROR_RATE, "errors", TimeUnit.SECONDS, Map.of());
         partitionCorruptRecordRate = metricsGroup.newMeter(PARTITION_CORRUPT_RECORD_RATE, "errors", TimeUnit.SECONDS, Map.of());
         partitionControlPlaneErrorRate = metricsGroup.newMeter(PARTITION_CONTROL_PLANE_ERROR_RATE, "errors", TimeUnit.SECONDS, Map.of());
+        partitionOffsetOutOfRangeRate = metricsGroup.newMeter(PARTITION_OFFSET_OUT_OF_RANGE_RATE, "partitions", TimeUnit.SECONDS, Map.of());
         cacheEntrySize = metricsGroup.newHistogram(CACHE_ENTRY_SIZE, true, Map.of());
         cacheSize = metricsGroup.newGauge(CACHE_SIZE, cache::size);
         recentDataRequestRate = metricsGroup.newMeter(RECENT_DATA_REQUEST_RATE, "requests", TimeUnit.SECONDS, Map.of());
@@ -369,6 +374,7 @@ public class InklessFetchMetrics {
         metricsGroup.removeMetric(PARTITION_STORAGE_ERROR_RATE);
         metricsGroup.removeMetric(PARTITION_CORRUPT_RECORD_RATE);
         metricsGroup.removeMetric(PARTITION_CONTROL_PLANE_ERROR_RATE);
+        metricsGroup.removeMetric(PARTITION_OFFSET_OUT_OF_RANGE_RATE);
         metricsGroup.removeMetric(RECENT_DATA_REQUEST_RATE);
         metricsGroup.removeMetric(LAGGING_CONSUMER_REQUEST_RATE);
         metricsGroup.removeMetric(LAGGING_CONSUMER_REQUEST_REJECTED_RATE);
@@ -430,12 +436,22 @@ public class InklessFetchMetrics {
 
     /**
      * Increments the partition-control-plane-error counter. Call once per partition whose response
-     * carries a non-NONE error returned directly by the control-plane findBatches response (e.g.
-     * OFFSET_OUT_OF_RANGE, UNKNOWN_TOPIC_OR_PARTITION), as opposed to a data-plane failure classified
-     * in FetchCompleter (those go to recordPartitionStorageError / recordPartitionCorruptRecord).
+     * has an unexpected non-NONE error from control-plane findBatches (such as
+     * {@code UNKNOWN_TOPIC_OR_PARTITION} or {@code KAFKA_STORAGE_ERROR}). Expected
+     * {@code OFFSET_OUT_OF_RANGE} responses go to {@link #recordPartitionOffsetOutOfRange()}, and
+     * data-plane failures in FetchCompleter go to recordPartitionStorageError /
+     * recordPartitionCorruptRecord.
      */
     public void recordPartitionControlPlaneError() {
         partitionControlPlaneErrorRate.mark();
+    }
+
+    /**
+     * Increments the partition-offset-out-of-range counter for partitions whose control-plane
+     * findBatches response returned {@code OFFSET_OUT_OF_RANGE}.
+     */
+    public void recordPartitionOffsetOutOfRange() {
+        partitionOffsetOutOfRangeRate.mark();
     }
 
     /**
