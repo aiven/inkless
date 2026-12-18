@@ -14,7 +14,7 @@ repository root. Each tool-specific directory (`.opencode/`, `.cursor/`,
 `.claude/`) symlinks its `agents/`, `commands/`, and `skills/` back to this
 shared `.ai-agents/` directory, ensuring consistent configuration across tools.
 Tools that read a single instructions file instead of a directory (VS Code
-Copilot via `.github/copilot-instructions.md`) point at `AGENTS.md` directly.
+Copilot via [`.github/copilot-instructions.md`]) point at [`AGENTS.md`] directly.
 
 ## Directory Structure
 
@@ -74,10 +74,10 @@ workflows that can include scripts, examples, and other resources.
 
 | Tool            | Config Directory | Main Instructions                 |
 | --------------- | ---------------- | --------------------------------- |
-| OpenCode        | `.opencode/`     | `AGENTS.md` via `opencode.json`   |
-| Cursor          | `.cursor/`       | `AGENTS.md` (auto-discovered)     |
-| VS Code Copilot | `.github/`       | `.github/copilot-instructions.md` |
-| Claude Code     | `.claude/`       | `CLAUDE.md` → `AGENTS.md`         |
+| OpenCode        | `.opencode/`     | [`AGENTS.md`] via [`opencode.json`]   |
+| Cursor          | `.cursor/`       | [`AGENTS.md`] (auto-discovered)     |
+| VS Code Copilot | `.github/`       | [`.github/copilot-instructions.md`] |
+| Claude Code     | `.claude/`       | [`CLAUDE.md`] → [`AGENTS.md`]         |
 
 ## Adding Content
 
@@ -88,3 +88,8 @@ make them available.
 For tool-specific customizations that don't apply to other tools, place them
 directly in that tool's directory (e.g., `.cursor/rules/` for Cursor-only
 rules).
+
+[`.github/copilot-instructions.md`]: ../.github/copilot-instructions.md
+[`AGENTS.md`]: ../AGENTS.md
+[`opencode.json`]: ../.opencode/opencode.json
+[`CLAUDE.md`]: ../CLAUDE.md

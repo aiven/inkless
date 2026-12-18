@@ -3,7 +3,7 @@
 ## Overview
 
 Inkless is developed as a fork of Apache Kafka. It:
-- Is proposed upstream via KIP-1150/1163, but maintains its own implementation
+- Is proposed upstream via [KIP-1150]/1163, but maintains its own implementation
 - Iterates independently on top of Kafka versions
 - Uses a special release strategy optimized for open development and progress tracking
 
@@ -515,3 +515,5 @@ But try to keep them aligned when possible.
 - Supports Aiven's development workflow
 - Baseline for commercial product
 - Not intended as long-term fork, but may evolve depending on upstream process
+
+[KIP-1150]: https://cwiki.apache.org/confluence/display/KAFKA/KIP-1150%3A+Diskless+Topics
