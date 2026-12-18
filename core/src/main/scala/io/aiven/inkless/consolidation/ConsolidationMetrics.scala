@@ -49,9 +49,11 @@ import scala.jdk.CollectionConverters._
  *   The count resets when the broker stops the replica. The WAL prune moves the WAL start without
  *   reading the fetch position of the replicas, so a replica that lags can rebuild once per remote segment.
  *   A count that keeps rising for a partition points at a fetcher that the prune outruns.
- * - ConsolidationRemotePrefixUnknown: 1 while a WAL-gap fetch is waiting on RLMM to decide OFFSET_MOVED
- *   vs never-tiered OFFSET_OUT_OF_RANGE (unregistered, not ready, list failed, or a covering segment
- *   still transitional); 0 once decided.
+ * - ConsolidationRemotePrefixUnknown: 1 while a WAL-gap fetch is waiting on RLMM to decide `OFFSET_MOVED`
+ *   vs never-tiered `OFFSET_OUT_OF_RANGE` (unregistered, not ready, list failed, a covering segment
+ *   still transitional, or no readable coverage while `requestedOffset >= walStartOffset` or
+ *   `crossTier` is still below `disklessStartOffset`, including a bounded `CrossTierLogStartCache`
+ *   TTL wait). Resets to 0 once decided.
  *   Broker aggregate is the count of waiting partitions. Alert semantics: the
  *   `ConsolidationRemotePrefixUnknown` row in `docs/inkless/DISKLESS_CONSOLIDATION.md`.
  */
