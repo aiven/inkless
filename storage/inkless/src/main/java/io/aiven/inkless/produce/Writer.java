@@ -177,8 +177,8 @@ class Writer implements Closeable {
                 // closed check so a closed writer still reports that, and before openedAt so a
                 // rejected request doesn't start the active file's rotation clock.
                 writerMetrics.backlogRejected();
-                LOGGER.debug("Rejecting diskless produce: {} files are waiting to be committed",
-                    fileCommitter.totalFilesInProgress());
+                LOGGER.debug("Rejecting diskless produce: {} uploaded files are waiting to be committed",
+                    fileCommitter.filesAwaitingCommit());
                 return CompletableFuture.completedFuture(entriesPerPartition.keySet().stream().collect(
                     Collectors.toMap(Function.identity(),
                         ignore -> new PartitionResponse(Errors.NOT_ENOUGH_REPLICAS, COMMIT_BACKLOG_FULL_MESSAGE))));
