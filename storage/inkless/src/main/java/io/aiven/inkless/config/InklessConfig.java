@@ -22,8 +22,16 @@ import org.apache.kafka.common.config.ConfigDef;
 import org.apache.kafka.common.config.ConfigException;
 import org.apache.kafka.common.metrics.Metrics;
 import org.apache.kafka.common.network.ListenerName;
+import org.apache.kafka.common.utils.internals.ChildFirstClassLoader;
 
+import java.io.File;
+import java.io.IOException;
 import java.lang.reflect.InvocationTargetException;
+import java.net.URISyntaxException;
+import java.net.URL;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.security.CodeSource;
 import java.time.Duration;
 import java.util.Collections;
 import java.util.HashMap;
@@ -34,6 +42,7 @@ import java.util.Map;
 import io.aiven.inkless.common.config.validators.Subclass;
 import io.aiven.inkless.control_plane.ControlPlane;
 import io.aiven.inkless.control_plane.InMemoryControlPlane;
+import io.aiven.inkless.storage_backend.common.ClassLoaderAwareStorageBackend;
 import io.aiven.inkless.storage_backend.common.StorageBackend;
 import io.aiven.inkless.storage_backend.in_memory.InMemoryStorage;
 
@@ -88,6 +97,20 @@ public class InklessConfig extends AbstractConfig {
     public static final String STORAGE_BACKEND_CLASS_CONFIG = STORAGE_PREFIX + "backend.class";
     private static final String STORAGE_BACKEND_CLASS_DOC = "The storage backend implementation class";
     private static final String STORAGE_BACKEND_CLASS_DEFAULT = InMemoryStorage.class.getCanonicalName();
+
+    public static final String STORAGE_BACKEND_CLASS_PATH_CONFIG = STORAGE_PREFIX + "backend.class.path";
+    private static final String STORAGE_BACKEND_CLASS_PATH_DOC =
+        "Classpath for loading the storage backend in an isolated child-first classloader. "
+            + "Supports path-separator-delimited entries and trailing '/*' wildcards. "
+            + "When unset, Inkless checks the broker classpath first and falls back to the "
+            + "bundled storage backend plugin directory.";
+
+    private static final String BUNDLED_STORAGE_BACKENDS_DIR = "inkless-storage-backends";
+    private static final Map<String, String> BUNDLED_BACKEND_DIRS = Map.of(
+        "io.aiven.inkless.storage_backend.s3.", "s3",
+        "io.aiven.inkless.storage_backend.gcs.", "gcs",
+        "io.aiven.inkless.storage_backend.azure.", "azure"
+    );
 
     public static final String CONSUME_PREFIX = "consume.";
 
@@ -403,10 +426,19 @@ public class InklessConfig extends AbstractConfig {
 
         configDef.define(
             STORAGE_BACKEND_CLASS_CONFIG,
-            ConfigDef.Type.CLASS,
+            ConfigDef.Type.STRING,
             STORAGE_BACKEND_CLASS_DEFAULT,
+            new ConfigDef.NonEmptyString(),
             ConfigDef.Importance.HIGH,
             STORAGE_BACKEND_CLASS_DOC
+        );
+
+        configDef.define(
+            STORAGE_BACKEND_CLASS_PATH_CONFIG,
+            ConfigDef.Type.STRING,
+            null,
+            ConfigDef.Importance.LOW,
+            STORAGE_BACKEND_CLASS_PATH_DOC
         );
 
         configDef.define(
@@ -846,28 +878,145 @@ public class InklessConfig extends AbstractConfig {
      * @param role one of the {@code STORAGE_ROLE_*} names, or null for the shared configuration
      */
     public StorageBackend storage(final Metrics metrics, final String role) {
+        final String className = getString(STORAGE_BACKEND_CLASS_CONFIG);
+        final String explicitClassPath = getString(STORAGE_BACKEND_CLASS_PATH_CONFIG);
+        final Map<String, Object> storageConfigs = buildStorageConfigs(role);
+
+        if (explicitClassPath != null && !explicitClassPath.isBlank()) {
+            return createIsolatedStorage(metrics, className, explicitClassPath, storageConfigs);
+        }
+
+        final ClassLoader parentLoader = InklessConfig.class.getClassLoader();
         try {
-            @SuppressWarnings("unchecked")
-            final Class<? extends StorageBackend> storageClass = (Class<? extends StorageBackend>) getClass(STORAGE_BACKEND_CLASS_CONFIG);
-            final StorageBackend storage = storageClass.getDeclaredConstructor(Metrics.class).newInstance(metrics);
-            final Map<String, Object> explicit = new HashMap<>(originalsWithPrefix(STORAGE_PREFIX));
-            if (role != null) {
-                explicit.putAll(originalsWithPrefix(STORAGE_PREFIX + role + "."));
-            }
-            final Map<String, Object> storageConfigs = new HashMap<>();
-            if (role != null) {
-                for (final Map<String, String> group : STORAGE_ROLE_DEFAULTS.getOrDefault(role, List.of())) {
-                    if (group.keySet().stream().noneMatch(explicit::containsKey)) {
-                        storageConfigs.putAll(group);
-                    }
-                }
-            }
-            storageConfigs.putAll(explicit);
+            final StorageBackend storage = instantiateStorage(parentLoader, className, metrics);
             storage.configure(storageConfigs);
             return storage;
-        } catch (NoSuchMethodException | InvocationTargetException | InstantiationException |
-                 IllegalAccessException e) {
+        } catch (final ClassNotFoundException e) {
+            final String bundledClassPath = resolveBundledBackendClassPath(className);
+            if (bundledClassPath != null) {
+                return createIsolatedStorage(metrics, className, bundledClassPath, storageConfigs);
+            }
+            throw new ConfigException(
+                STORAGE_BACKEND_CLASS_CONFIG,
+                className,
+                "Storage backend class not found on broker classpath or bundled plugin directory"
+            );
+        } catch (final NoSuchMethodException | InvocationTargetException | InstantiationException
+                     | IllegalAccessException e) {
             throw new RuntimeException(e);
+        }
+    }
+
+    private Map<String, Object> buildStorageConfigs(final String role) {
+        final Map<String, Object> explicit = new HashMap<>(originalsWithPrefix(STORAGE_PREFIX));
+        if (role != null) {
+            explicit.putAll(originalsWithPrefix(STORAGE_PREFIX + role + "."));
+        }
+        final Map<String, Object> storageConfigs = new HashMap<>();
+        if (role != null) {
+            for (final Map<String, String> group : STORAGE_ROLE_DEFAULTS.getOrDefault(role, List.of())) {
+                if (group.keySet().stream().noneMatch(explicit::containsKey)) {
+                    storageConfigs.putAll(group);
+                }
+            }
+        }
+        storageConfigs.putAll(explicit);
+        return storageConfigs;
+    }
+
+    private static StorageBackend createIsolatedStorage(
+        final Metrics metrics,
+        final String className,
+        final String classPath,
+        final Map<String, Object> storageConfigs
+    ) {
+        final ChildFirstClassLoader classLoader =
+            new ChildFirstClassLoader(classPath, InklessConfig.class.getClassLoader());
+        try {
+            final StorageBackend delegate = instantiateStorage(classLoader, className, metrics);
+            final ClassLoaderAwareStorageBackend wrapped =
+                new ClassLoaderAwareStorageBackend(metrics, delegate, classLoader);
+            wrapped.configure(storageConfigs);
+            return wrapped;
+        } catch (final RuntimeException | Error e) {
+            closeQuietly(classLoader, e);
+            throw e;
+        } catch (final ClassNotFoundException | NoSuchMethodException | InvocationTargetException
+                     | InstantiationException | IllegalAccessException e) {
+            closeQuietly(classLoader, e);
+            throw new RuntimeException(e);
+        }
+    }
+
+    private static StorageBackend instantiateStorage(
+        final ClassLoader classLoader,
+        final String className,
+        final Metrics metrics
+    ) throws ClassNotFoundException, NoSuchMethodException, InvocationTargetException,
+             InstantiationException, IllegalAccessException {
+        final Class<?> rawClass = classLoader.loadClass(className);
+        if (!StorageBackend.class.isAssignableFrom(rawClass)) {
+            throw new ConfigException(
+                STORAGE_BACKEND_CLASS_CONFIG,
+                className,
+                "Must be a subclass of " + StorageBackend.class.getName()
+            );
+        }
+        @SuppressWarnings("unchecked")
+        final Class<? extends StorageBackend> storageClass = (Class<? extends StorageBackend>) rawClass;
+        return storageClass.getDeclaredConstructor(Metrics.class).newInstance(metrics);
+    }
+
+    private static String resolveBundledBackendClassPath(final String className) {
+        String subdir = null;
+        for (final Map.Entry<String, String> entry : BUNDLED_BACKEND_DIRS.entrySet()) {
+            if (className.startsWith(entry.getKey())) {
+                subdir = entry.getValue();
+                break;
+            }
+        }
+        if (subdir == null) {
+            return null;
+        }
+        final CodeSource codeSource = InklessConfig.class.getProtectionDomain().getCodeSource();
+        if (codeSource == null) {
+            return null;
+        }
+        final URL location = codeSource.getLocation();
+        if (location == null) {
+            return null;
+        }
+        try {
+            final Path codePath = Path.of(location.toURI());
+            final Path baseDir = Files.isDirectory(codePath) ? codePath : codePath.getParent();
+            if (baseDir == null) {
+                return null;
+            }
+            // Checks sibling `../inkless-storage-backends/<backend>` (release tarball layout where
+            // JARs live under `libs/`) and `<dir>/inkless-storage-backends/<backend>`.
+            final Path parent = baseDir.getParent();
+            final Path[] candidates = parent != null
+                ? new Path[] {
+                    parent.resolve(BUNDLED_STORAGE_BACKENDS_DIR).resolve(subdir),
+                    baseDir.resolve(BUNDLED_STORAGE_BACKENDS_DIR).resolve(subdir)
+                }
+                : new Path[] {baseDir.resolve(BUNDLED_STORAGE_BACKENDS_DIR).resolve(subdir)};
+            for (final Path candidate : candidates) {
+                if (Files.isDirectory(candidate)) {
+                    return candidate.toAbsolutePath() + File.separator + "*";
+                }
+            }
+            return null;
+        } catch (final URISyntaxException e) {
+            return null;
+        }
+    }
+
+    private static void closeQuietly(final ChildFirstClassLoader classLoader, final Throwable primary) {
+        try {
+            classLoader.close();
+        } catch (final IOException suppressed) {
+            primary.addSuppressed(suppressed);
         }
     }
 

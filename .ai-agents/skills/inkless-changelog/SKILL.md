@@ -76,6 +76,6 @@ Both derive from the same sources; the summary is a filtered subset of the detai
 
 - `docs/inkless/RELEASES.md` -- release process; the "Cutting a Release" section references this skill.
 - `docs/inkless/VERSIONING-STRATEGY.md` -- what an increment is.
-- `storage/inkless/src/main/java/io/aiven/inkless/doc/MetricsDocs.java` -- the
+- `storage/inkless/src/docs/java/io/aiven/inkless/doc/MetricsDocs.java` -- the
   registry list behind `metrics.rst`; incomplete coverage here is the root cause
   of noisy metric deltas.
