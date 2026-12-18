@@ -1,7 +1,7 @@
 # Sync Session: [DATE]
 
 ## Session Info
-- **Target**: [commit SHA or tag]
+- **Target**: [upstream commit SHA or tag, linked to `apache/kafka`]
 - **Branch**: `sync/upstream-YYYYMMDD`
 - **Started**: [timestamp]
 - **Status**: [In Progress | Blocked | Complete]
@@ -149,3 +149,16 @@ git diff [previous-sync-branch]..HEAD --stat
 
 ## Notes
 [Any additional observations or learnings from this sync session]
+
+<!--
+Reference links: link commit hashes, PR numbers, tags, commit ranges, release
+branches, KIPs, upstream Jira issues, and repository files with reference-style
+links, and put the definitions here at the end of the file. Leave internal Jira
+keys (KC-) as plain text. Write file paths relative to inkless-sync/sessions/,
+where the session file is archived. For the formats, see "Reference links" in
+AGENTS.md. For example:
+
+[#NNN]: https://github.com/aiven/inkless/pull/NNN
+[abcdef1234]: https://github.com/aiven/inkless/commit/<full 40-character hash>
+[`gradle.properties`]: ../../gradle.properties
+-->

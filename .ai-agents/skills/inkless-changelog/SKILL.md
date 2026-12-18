@@ -59,10 +59,18 @@ Both derive from the same sources; the summary is a filtered subset of the detai
    git tag | grep -E "^inkless-4\.[0-9]+\.[0-9]+-<N>$"
    ```
 
+   The draft ends with the reference-link definitions for its PRs, tags, and
+   migration files. Keep that block at the end of the entry, after any curated
+   section you add, such as `### Upgrade notes`. If curated text cites another
+   PR, commit, tag, or file, give it a reference link too. Its definition goes in
+   the same block. Leave internal Jira keys (`KC-`) as plain text. For the link formats,
+   see "Reference links" in `AGENTS.md`.
+
 6. **Produce the GitHub release notes** from `--summary` output. Drop
    `chore`/`test`/`docs`/`refactor`; keep features, fixes, and config/metric/Postgres-schema
    changes an operator cares about. Tighten wording; strip PR numbers only if
-   the release UI already links them.
+   the release UI already links them. The summary has no reference links
+   because GitHub release notes link `#N` on their own.
 
 ## Constraints
 

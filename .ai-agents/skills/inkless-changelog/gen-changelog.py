@@ -13,6 +13,11 @@ list, its metrics appear as "added" in the diff even though the code shipped
 earlier (e.g. the 3->16 mbean jump at 0.39 was backfilled tooling, not 13 new
 metrics). Always curate the metrics block before publishing.
 
+The detailed entry links PRs, release tags, and migration files with
+reference-style links, and prints their definitions at the end of the entry.
+See "Reference links" in AGENTS.md. The --summary output stays plain because
+GitHub release notes link #N on their own.
+
 Usage:
   gen-changelog.py                     # latest two inkless-release tags
   gen-changelog.py --version 0.44      # 0.43 -> 0.44
@@ -42,6 +47,9 @@ BLOCKING_DDL = re.compile(
     re.IGNORECASE | re.MULTILINE,
 )
 CONCURRENTLY = re.compile(r"\bCONCURRENTLY\b", re.IGNORECASE)
+
+REPO_URL = "https://github.com/aiven/inkless"
+PR_REF = re.compile(r"(?<![\w/\[])#(\d+)\b")
 
 
 def git(*args):
@@ -199,7 +207,32 @@ def collect_commits(frm, to):
     return buckets, other
 
 
-def fmt_entry(scope, desc):
+class Links:
+    """Reference-style link definitions, in order of first use."""
+
+    def __init__(self):
+        self.defs = {}
+
+    def ref(self, text, url, label=None):
+        label = label or text
+        self.defs.setdefault(label, url)
+        return f"[{text}]" if label == text else f"[{text}][{label}]"
+
+    def tag(self, tag, text=None):
+        kind = "releases/tag" if tag.startswith("inkless-release-") else "tree"
+        return self.ref(text or tag, f"{REPO_URL}/{kind}/{tag}", label=tag if text else None)
+
+    def prs(self, text):
+        return PR_REF.sub(lambda m: self.ref(m.group(0), f"{REPO_URL}/pull/{m.group(1)}"), text)
+
+    def file(self, path):
+        # CHANGELOG.md is in docs/inkless/, two levels below the repo root.
+        return self.ref(f"`{path.rsplit('/', 1)[-1]}`", f"../../{path}")
+
+
+def fmt_entry(scope, desc, links=None):
+    if links:
+        desc = links.prs(desc)
     return f"- {'(' + scope + ') ' if scope else ''}{desc}"
 
 
@@ -247,7 +280,12 @@ def main():
     buckets, other = collect_commits(frm, to)
 
     p = print
-    header = f"## {version}"
+    links = None if args.summary else Links()
+    if links:
+        header = f"## {links.tag(to, text=version)}"
+        kafka = [links.tag(f"inkless-{k}-{version}", text=k) for k in kafka]
+    else:
+        header = f"## {version}"
     if kafka:
         header += f" (Kafka {', '.join(kafka)})"
     p(header)
@@ -285,12 +323,12 @@ def main():
         if buckets[typ]:
             p(f"### {label}")
             for scope, desc in buckets[typ]:
-                p(fmt_entry(scope, desc))
+                p(fmt_entry(scope, desc, links))
             p("")
     if other:
         p("### Other")
         for scope, desc in other:
-            p(fmt_entry(scope, desc))
+            p(fmt_entry(scope, desc, links))
         p("")
 
     p("### Config & metric changes")
@@ -318,8 +356,11 @@ def main():
     if mig_add:
         p("### Postgres schema changes")
         for m in mig_add:
-            p(f"- migration added: `{m}`{migration_note(to, m)}")
+            p(f"- migration added: {links.file(f'{MIGRATIONS_DIR}/{m}')}{migration_note(to, m)}")
         p("")
+
+    for label, url in links.defs.items():
+        p(f"[{label}]: {url}")
 
 
 if __name__ == "__main__":
