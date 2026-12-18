@@ -37,6 +37,7 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.locks.Lock;
 import java.util.concurrent.locks.ReentrantLock;
@@ -76,6 +77,11 @@ import io.aiven.inkless.storage_backend.common.StorageBackend;
 class FileCommitter implements Closeable {
     private static final Logger LOGGER = LoggerFactory.getLogger(FileCommitter.class);
     private static final long EXECUTOR_SHUTDOWN_TIMEOUT_SECONDS = 30;
+    // Healthy commits keep only a file or two uploaded and waiting, and heavier traffic makes the
+    // writer grow its files rather than rotate them more often. A backlog of several uploaded files
+    // per upload thread therefore means commits have stopped keeping up. Files still uploading don't
+    // count, so slow object storage alone never refuses writes.
+    static final int MAX_FILES_AWAITING_COMMIT_PER_UPLOAD_THREAD = 2;
 
     private final FileCommitterMetrics metrics;
 
@@ -98,6 +104,8 @@ class FileCommitter implements Closeable {
 
     private final AtomicInteger totalFilesInProgress = new AtomicInteger(0);
     private final AtomicInteger totalBytesInProgress = new AtomicInteger(0);
+    private final AtomicInteger filesAwaitingCommit = new AtomicInteger(0);
+    private final int maxFilesAwaitingCommit;
 
     @DoNotMutate
     FileCommitter(final int brokerId,
@@ -117,7 +125,8 @@ class FileCommitter implements Closeable {
             Executors.newSingleThreadExecutor(new InklessThreadFactory("inkless-file-committer-", false)),
             // Reuse the same thread pool size as uploads, as there are no more concurrency expected to handle
             Executors.newFixedThreadPool(fileUploaderThreadPoolSize, new InklessThreadFactory("inkless-file-cache-store-", false)),
-            new FileCommitterMetrics(time)
+            new FileCommitterMetrics(time),
+            MAX_FILES_AWAITING_COMMIT_PER_UPLOAD_THREAD * fileUploaderThreadPoolSize
         );
     }
 
@@ -135,7 +144,8 @@ class FileCommitter implements Closeable {
                   final ExecutorService executorServiceUpload,
                   final ExecutorService executorServiceCommit,
                   final ExecutorService executorServiceCacheStore,
-                  final FileCommitterMetrics metrics) {
+                  final FileCommitterMetrics metrics,
+                  final int maxFilesAwaitingCommit) {
         this.brokerId = brokerId;
         this.controlPlane = Objects.requireNonNull(controlPlane, "controlPlane cannot be null");
         this.objectKeyCreator = Objects.requireNonNull(objectKeyCreator, "objectKeyCreator cannot be null");
@@ -156,11 +166,16 @@ class FileCommitter implements Closeable {
             "executorServiceCommit cannot be null");
         this.executorServiceCacheStore = Objects.requireNonNull(executorServiceCacheStore,
                 "executorServiceCacheStore cannot be null");
+        if (maxFilesAwaitingCommit <= 0) {
+            throw new IllegalArgumentException("maxFilesAwaitingCommit must be positive");
+        }
+        this.maxFilesAwaitingCommit = maxFilesAwaitingCommit;
 
         this.metrics = Objects.requireNonNull(metrics, "metrics cannot be null");
         // Can't do this in the FileCommitterMetrics constructor, so initializing this way.
         this.metrics.initTotalFilesInProgressMetric(totalFilesInProgress::get);
         this.metrics.initTotalBytesInProgressMetric(totalBytesInProgress::get);
+        this.metrics.initFilesAwaitingCommitMetric(filesAwaitingCommit::get);
         try {
             this.threadPoolMonitor = new ThreadPoolMonitor("inkless-produce-uploader", executorServiceUpload);
         } catch (final Exception e) {
@@ -201,7 +216,17 @@ class FileCommitter implements Closeable {
                         file.data(),
                         metrics::fileUploadFinished
                 );
-                final Future<ObjectKey> uploadFuture = executorServiceUpload.submit(uploadJob);
+                // The file counts toward the backlog only once its object is in storage, so the count
+                // tracks commits that haven't kept up rather than uploads in flight. The increment runs
+                // before uploadFuture completes, and the commit job waits on uploadFuture, so the
+                // decrement below always follows it.
+                final AtomicBoolean uploaded = new AtomicBoolean();
+                final Future<ObjectKey> uploadFuture = executorServiceUpload.submit(() -> {
+                    final ObjectKey objectKey = uploadJob.call();
+                    uploaded.set(true);
+                    filesAwaitingCommit.incrementAndGet();
+                    return objectKey;
+                });
 
                 final FileCommitJob commitJob = new FileCommitJob(
                         brokerId,
@@ -217,6 +242,9 @@ class FileCommitter implements Closeable {
                         .whenComplete((result, error) -> {
                             totalFilesInProgress.addAndGet(-1);
                             totalBytesInProgress.addAndGet(-file.size());
+                            if (uploaded.get()) {
+                                filesAwaitingCommit.decrementAndGet();
+                            }
                             if (error != null) {
                                 // at this point the commit has failed and need to check whether it failed on upload or commit
                                 // Log a bounded summary: ClosedFile.toString() would dump every aggregated
@@ -265,6 +293,27 @@ class FileCommitter implements Closeable {
 
     int totalBytesInProgress() {
         return totalBytesInProgress.get();
+    }
+
+    /**
+     * Checks whether enough uploaded files are waiting on the commit thread that new writes should
+     * be refused.
+     *
+     * <p>The count falls only when a commit settles, so this stays true for as long as the control
+     * plane stops completing commits, whether it is down, unreachable, or blocked on replication.
+     *
+     * @return true if the files awaiting commit have reached the limit; false otherwise
+     */
+    boolean backlogExceeded() {
+        return filesAwaitingCommit.get() >= maxFilesAwaitingCommit;
+    }
+
+    int filesAwaitingCommit() {
+        return filesAwaitingCommit.get();
+    }
+
+    int maxFilesAwaitingCommit() {
+        return maxFilesAwaitingCommit;
     }
 
     @Override

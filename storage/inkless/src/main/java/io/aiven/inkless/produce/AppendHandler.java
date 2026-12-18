@@ -107,6 +107,8 @@ public class AppendHandler implements Closeable {
         if (!controlPlaneAvailability.isAvailable()) {
             // Fail before buffering or uploading: an upload here would be paid for and then thrown
             // away when the commit fails. KAFKA_STORAGE_ERROR is what a failed commit already returns.
+            // Writer.write separately refuses requests when a control plane that is available has
+            // stopped completing commits.
             controlPlaneAvailability.recordGatedCall();
             LOGGER.debug("Rejecting diskless produce: control plane is {}",
                 controlPlaneAvailability.state());
