@@ -76,6 +76,10 @@ import io.aiven.inkless.storage_backend.common.StorageBackend;
 class FileCommitter implements Closeable {
     private static final Logger LOGGER = LoggerFactory.getLogger(FileCommitter.class);
     private static final long EXECUTOR_SHUTDOWN_TIMEOUT_SECONDS = 30;
+    // Healthy commits keep only a file or two waiting, and heavier traffic makes the writer grow
+    // its files rather than rotate them more often. A backlog of several files per upload thread
+    // therefore means commits have stopped keeping up.
+    static final int MAX_FILES_IN_PROGRESS_PER_UPLOAD_THREAD = 2;
 
     private final FileCommitterMetrics metrics;
 
@@ -98,6 +102,7 @@ class FileCommitter implements Closeable {
 
     private final AtomicInteger totalFilesInProgress = new AtomicInteger(0);
     private final AtomicInteger totalBytesInProgress = new AtomicInteger(0);
+    private final int maxFilesInProgress;
 
     @DoNotMutate
     FileCommitter(final int brokerId,
@@ -117,7 +122,8 @@ class FileCommitter implements Closeable {
             Executors.newSingleThreadExecutor(new InklessThreadFactory("inkless-file-committer-", false)),
             // Reuse the same thread pool size as uploads, as there are no more concurrency expected to handle
             Executors.newFixedThreadPool(fileUploaderThreadPoolSize, new InklessThreadFactory("inkless-file-cache-store-", false)),
-            new FileCommitterMetrics(time)
+            new FileCommitterMetrics(time),
+            MAX_FILES_IN_PROGRESS_PER_UPLOAD_THREAD * fileUploaderThreadPoolSize
         );
     }
 
@@ -135,7 +141,8 @@ class FileCommitter implements Closeable {
                   final ExecutorService executorServiceUpload,
                   final ExecutorService executorServiceCommit,
                   final ExecutorService executorServiceCacheStore,
-                  final FileCommitterMetrics metrics) {
+                  final FileCommitterMetrics metrics,
+                  final int maxFilesInProgress) {
         this.brokerId = brokerId;
         this.controlPlane = Objects.requireNonNull(controlPlane, "controlPlane cannot be null");
         this.objectKeyCreator = Objects.requireNonNull(objectKeyCreator, "objectKeyCreator cannot be null");
@@ -156,6 +163,10 @@ class FileCommitter implements Closeable {
             "executorServiceCommit cannot be null");
         this.executorServiceCacheStore = Objects.requireNonNull(executorServiceCacheStore,
                 "executorServiceCacheStore cannot be null");
+        if (maxFilesInProgress <= 0) {
+            throw new IllegalArgumentException("maxFilesInProgress must be positive");
+        }
+        this.maxFilesInProgress = maxFilesInProgress;
 
         this.metrics = Objects.requireNonNull(metrics, "metrics cannot be null");
         // Can't do this in the FileCommitterMetrics constructor, so initializing this way.
@@ -265,6 +276,22 @@ class FileCommitter implements Closeable {
 
     int totalBytesInProgress() {
         return totalBytesInProgress.get();
+    }
+
+    /**
+     * Checks whether enough files are waiting on the commit thread that new writes should be refused.
+     *
+     * <p>The count falls only when a commit settles, so this stays true for as long as the control
+     * plane stops completing commits, whether it is down, unreachable, or blocked on replication.
+     *
+     * @return true if the files in progress have reached the limit; false otherwise
+     */
+    boolean backlogExceeded() {
+        return totalFilesInProgress.get() >= maxFilesInProgress;
+    }
+
+    int maxFilesInProgress() {
+        return maxFilesInProgress;
     }
 
     @Override

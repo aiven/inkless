@@ -199,13 +199,14 @@ Writer metrics
 io.aiven.inkless.produce:type=WriterMetrics
 -------------------------------------------
 
-===============  =========================================
-Attribute name   Description                              
-===============  =========================================
-RequestRate      Rate of produce requests received        
-RotationRate     Rate of file rotations performed         
-RotationTime     Time spent rotating files in milliseconds
-===============  =========================================
+=====================  ====================================================================
+Attribute name         Description                                                         
+=====================  ====================================================================
+BacklogRejectionRate   Rate of produce requests rejected because the commit backlog is full
+RequestRate            Rate of produce requests received                                   
+RotationRate           Rate of file rotations performed                                    
+RotationTime           Time spent rotating files in milliseconds                           
+=====================  ====================================================================
 
 
 FileCommitter metrics
