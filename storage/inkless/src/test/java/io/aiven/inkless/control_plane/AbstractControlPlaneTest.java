@@ -35,6 +35,7 @@ import org.junit.jupiter.params.provider.ValueSource;
 
 import java.io.IOException;
 import java.time.Instant;
+import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
@@ -51,6 +52,7 @@ import static org.apache.kafka.common.requests.ListOffsetsRequest.LATEST_TIMESTA
 import static org.apache.kafka.common.requests.ListOffsetsRequest.MAX_TIMESTAMP;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.assertj.core.api.Assertions.tuple;
 
 public abstract class AbstractControlPlaneTest {
     static final int BROKER_ID = 11;
@@ -2392,6 +2394,87 @@ public abstract class AbstractControlPlaneTest {
         assertThat(allFilesToDelete(controlPlane)).singleElement().extracting(FileToDelete::objectKey).isEqualTo(fileKey);
         assertThat(controlPlane.getLogInfo(List.of(new GetLogInfoRequest(EXISTING_TOPIC_1_ID, 0))))
             .containsExactly(GetLogInfoResponse.success(0, 0, 0, 0));
+    }
+
+    @ParameterizedTest
+    @CsvSource({
+        "0, 9", // the same sequence range as a batch of the earlier epoch
+        "0, 4"
+    })
+    void testNewEpochFromZeroOverRetainedState(final int baseSeq, final int lastSeq) {
+        final int batchSize = (int) FILE_SIZE;
+        commitEpoch3Sequences0To9();
+
+        final int recordCount = lastSeq - baseSeq + 1;
+        final CommitBatchRequest newEpochRequest = CommitBatchRequest.idempotent(0, EXISTING_TOPIC_1_ID_PARTITION_0, 1, batchSize, 0, recordCount - 1, time.milliseconds(), TimestampType.CREATE_TIME, 1L, (short) 4, baseSeq, lastSeq);
+        assertThat(controlPlane.commitFile("b", ObjectFormat.WRITE_AHEAD_MULTI_SEGMENT, BROKER_ID, FILE_SIZE, List.of(newEpochRequest)))
+            .extracting(CommitBatchResponse::errors, CommitBatchResponse::isDuplicate, CommitBatchResponse::assignedBaseOffset)
+            .containsExactly(tuple(Errors.NONE, false, 10L));
+
+        final CommitBatchRequest nextRequest = CommitBatchRequest.idempotent(0, EXISTING_TOPIC_1_ID_PARTITION_0, 1, batchSize, 0, 4, time.milliseconds(), TimestampType.CREATE_TIME, 1L, (short) 4, lastSeq + 1, lastSeq + 5);
+        assertThat(controlPlane.commitFile("c", ObjectFormat.WRITE_AHEAD_MULTI_SEGMENT, BROKER_ID, FILE_SIZE, List.of(nextRequest)))
+            .extracting(CommitBatchResponse::errors)
+            .containsExactly(Errors.NONE);
+        assertThat(controlPlane.getLogInfo(List.of(new GetLogInfoRequest(EXISTING_TOPIC_1_ID, 0))))
+            .containsExactly(GetLogInfoResponse.success(0, 10 + recordCount + 5, 0, batchSize * 3L));
+    }
+
+    @Test
+    void testNewEpochContinuingOldSequence() {
+        final int batchSize = (int) FILE_SIZE;
+        commitEpoch3Sequences0To9();
+
+        final CommitBatchRequest newEpochRequest = CommitBatchRequest.idempotent(0, EXISTING_TOPIC_1_ID_PARTITION_0, 1, batchSize, 0, 9, time.milliseconds(), TimestampType.CREATE_TIME, 1L, (short) 4, 10, 19);
+        assertThat(controlPlane.commitFile("b", ObjectFormat.WRITE_AHEAD_MULTI_SEGMENT, BROKER_ID, FILE_SIZE, List.of(newEpochRequest)))
+            .extracting(CommitBatchResponse::errors)
+            .containsExactly(Errors.OUT_OF_ORDER_SEQUENCE_NUMBER);
+        assertThat(controlPlane.getLogInfo(List.of(new GetLogInfoRequest(EXISTING_TOPIC_1_ID, 0))))
+            .containsExactly(GetLogInfoResponse.success(0, 10, 0, batchSize));
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {true, false})
+    void testRejectedNewEpochKeepsRetainedState(final boolean sameCall) {
+        final int batchSize = (int) FILE_SIZE;
+        commitEpoch3Sequences0To9();
+
+        final CommitBatchRequest rejectedRequest = CommitBatchRequest.idempotent(0, EXISTING_TOPIC_1_ID_PARTITION_0, 1, batchSize, 0, 9, time.milliseconds(), TimestampType.CREATE_TIME, 1L, (short) 4, 5, 14);
+        final CommitBatchRequest oldEpochRequest = CommitBatchRequest.idempotent(0, EXISTING_TOPIC_1_ID_PARTITION_0, 2, batchSize, 0, 9, time.milliseconds(), TimestampType.CREATE_TIME, 1L, (short) 3, 10, 19);
+        final List<CommitBatchResponse> responses;
+        if (sameCall) {
+            responses = controlPlane.commitFile("b", ObjectFormat.WRITE_AHEAD_MULTI_SEGMENT, BROKER_ID, FILE_SIZE, List.of(rejectedRequest, oldEpochRequest));
+        } else {
+            responses = new ArrayList<>(controlPlane.commitFile("b", ObjectFormat.WRITE_AHEAD_MULTI_SEGMENT, BROKER_ID, FILE_SIZE, List.of(rejectedRequest)));
+            responses.addAll(controlPlane.commitFile("c", ObjectFormat.WRITE_AHEAD_MULTI_SEGMENT, BROKER_ID, FILE_SIZE, List.of(oldEpochRequest)));
+        }
+        assertThat(responses)
+            .extracting(CommitBatchResponse::errors)
+            .containsExactly(Errors.OUT_OF_ORDER_SEQUENCE_NUMBER, Errors.NONE);
+        assertThat(controlPlane.getLogInfo(List.of(new GetLogInfoRequest(EXISTING_TOPIC_1_ID, 0))))
+            .containsExactly(GetLogInfoResponse.success(0, 20, 0, batchSize * 2L));
+    }
+
+    private void commitEpoch3Sequences0To9() {
+        final CommitBatchRequest request = CommitBatchRequest.idempotent(0, EXISTING_TOPIC_1_ID_PARTITION_0, 1, (int) FILE_SIZE, 0, 9, time.milliseconds(), TimestampType.CREATE_TIME, 1L, (short) 3, 0, 9);
+        assertThat(controlPlane.commitFile("a", ObjectFormat.WRITE_AHEAD_MULTI_SEGMENT, BROKER_ID, FILE_SIZE, List.of(request)))
+            .extracting(CommitBatchResponse::errors)
+            .containsExactly(Errors.NONE);
+    }
+
+    @Test
+    void testRejectedFirstBatchDoesNotStoreProducerState() {
+        final int batchSize = (int) FILE_SIZE;
+        final CommitBatchRequest rejectedRequest = CommitBatchRequest.idempotent(0, EXISTING_TOPIC_1_ID_PARTITION_0, 1, batchSize, 0, 9, time.milliseconds(), TimestampType.CREATE_TIME, 1L, (short) 3, 1, 10);
+        assertThat(controlPlane.commitFile("a", ObjectFormat.WRITE_AHEAD_MULTI_SEGMENT, BROKER_ID, FILE_SIZE, List.of(rejectedRequest)))
+            .extracting(CommitBatchResponse::errors)
+            .containsExactly(Errors.OUT_OF_ORDER_SEQUENCE_NUMBER);
+
+        final CommitBatchRequest olderEpochRequest = CommitBatchRequest.idempotent(0, EXISTING_TOPIC_1_ID_PARTITION_0, 1, batchSize, 0, 9, time.milliseconds(), TimestampType.CREATE_TIME, 1L, (short) 2, 0, 9);
+        assertThat(controlPlane.commitFile("b", ObjectFormat.WRITE_AHEAD_MULTI_SEGMENT, BROKER_ID, FILE_SIZE, List.of(olderEpochRequest)))
+            .extracting(CommitBatchResponse::errors)
+            .containsExactly(Errors.NONE);
+        assertThat(controlPlane.getLogInfo(List.of(new GetLogInfoRequest(EXISTING_TOPIC_1_ID, 0))))
+            .containsExactly(GetLogInfoResponse.success(0, 10, 0, batchSize));
     }
 
     @ParameterizedTest
