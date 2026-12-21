@@ -240,7 +240,10 @@ class WriterPropertyTest {
             uploaderHandler.executorService,
             committerHandler.executorService,
             cacheStoreHandler.executorService,
-            mock(FileCommitterMetrics.class)
+            mock(FileCommitterMetrics.class),
+            // The handlers above hold commits back on purpose, and the properties assume every
+            // write is accepted, so the backlog limit is off here.
+            0
         )) {
 
             final Writer writer = new Writer(
