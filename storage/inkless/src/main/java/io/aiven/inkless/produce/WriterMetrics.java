@@ -45,6 +45,9 @@ public class WriterMetrics implements Closeable {
     private static final String ROTATION_RATE_DOC = "Rate of file rotations performed";
     public static final String ROTATION_TIME = "RotationTime";
     private static final String ROTATION_TIME_DOC = "Time spent rotating files in milliseconds";
+    public static final String BACKLOG_REJECTION_RATE = "BacklogRejectionRate";
+    private static final String BACKLOG_REJECTION_RATE_DOC =
+        "Rate of produce requests rejected because the commit backlog is full";
 
     /**
      * This method returns a list of all the metric name templates for the WriterMetrics class.
@@ -54,7 +57,8 @@ public class WriterMetrics implements Closeable {
         return List.of(
             new MetricNameTemplate(REQUEST_RATE, GROUP, REQUEST_RATE_DOC),
             new MetricNameTemplate(ROTATION_RATE, GROUP, ROTATION_RATE_DOC),
-            new MetricNameTemplate(ROTATION_TIME, GROUP, ROTATION_TIME_DOC)
+            new MetricNameTemplate(ROTATION_TIME, GROUP, ROTATION_TIME_DOC),
+            new MetricNameTemplate(BACKLOG_REJECTION_RATE, GROUP, BACKLOG_REJECTION_RATE_DOC)
         );
     }
     private final KafkaMetricsGroup metricsGroup = new KafkaMetricsGroup(
@@ -64,16 +68,22 @@ public class WriterMetrics implements Closeable {
     final Time time;
     final LongAdder requests = new LongAdder();
     final LongAdder rotations = new LongAdder();
+    final LongAdder backlogRejections = new LongAdder();
     public WriterMetrics(final Time time) {
         this.time = Objects.requireNonNull(time, "time cannot be null");
 
         metricsGroup.newGauge(REQUEST_RATE, requests::intValue);
         metricsGroup.newGauge(ROTATION_RATE, rotations::intValue);
+        metricsGroup.newGauge(BACKLOG_REJECTION_RATE, backlogRejections::intValue);
         rotationTime = metricsGroup.newHistogram(ROTATION_TIME, true, Map.of());
     }
 
     public void requestAdded() {
         requests.increment();
+    }
+
+    public void backlogRejected() {
+        backlogRejections.increment();
     }
 
     public void fileRotated(Instant openedAt) {
@@ -87,5 +97,6 @@ public class WriterMetrics implements Closeable {
         metricsGroup.removeMetric(REQUEST_RATE);
         metricsGroup.removeMetric(ROTATION_RATE);
         metricsGroup.removeMetric(ROTATION_TIME);
+        metricsGroup.removeMetric(BACKLOG_REJECTION_RATE);
     }
 }

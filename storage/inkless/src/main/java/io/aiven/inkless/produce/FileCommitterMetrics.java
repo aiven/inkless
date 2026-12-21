@@ -65,9 +65,12 @@ public class FileCommitterMetrics implements Closeable {
     private static final String CACHE_STORE_TIME = "CacheStoreTime";
     private static final String CACHE_STORE_TIME_DOC = "Time spent storing file data in the cache after commit in milliseconds";
     private static final String COMMIT_QUEUE_FILES = "CommitQueueFiles";
-    private static final String COMMIT_QUEUE_FILES_DOC = "Current number of files waiting to be committed";
+    private static final String COMMIT_QUEUE_FILES_DOC = "Current number of files that are uploading or waiting for their commit";
     private static final String COMMIT_QUEUE_BYTES = "CommitQueueBytes";
-    private static final String COMMIT_QUEUE_BYTES_DOC = "Current total bytes of files waiting to be committed";
+    private static final String COMMIT_QUEUE_BYTES_DOC = "Current total bytes of files that are uploading or waiting for their commit";
+    private static final String COMMIT_BACKLOG_FILES = "CommitBacklogFiles";
+    private static final String COMMIT_BACKLOG_FILES_DOC =
+        "Current number of uploaded files waiting for their commit to finish; produce backpressure applies to this count";
     private static final String FILE_SIZE = "FileSize";
     private static final String FILE_SIZE_DOC = "Size of committed files in bytes";
     private static final String BATCHES_COUNT = "BatchesCount";
@@ -110,6 +113,7 @@ public class FileCommitterMetrics implements Closeable {
             new MetricNameTemplate(WRITE_ERROR_RATE, GROUP, WRITE_ERROR_RATE_DOC),
             new MetricNameTemplate(COMMIT_QUEUE_FILES, GROUP, COMMIT_QUEUE_FILES_DOC),
             new MetricNameTemplate(COMMIT_QUEUE_BYTES, GROUP, COMMIT_QUEUE_BYTES_DOC),
+            new MetricNameTemplate(COMMIT_BACKLOG_FILES, GROUP, COMMIT_BACKLOG_FILES_DOC),
             new MetricNameTemplate(LAST_SUCCESSFUL_FILE_COMMIT_AGE_MS, GROUP, LAST_SUCCESSFUL_FILE_COMMIT_AGE_MS_DOC)
         );
     }
@@ -171,6 +175,10 @@ public class FileCommitterMetrics implements Closeable {
 
     void initTotalBytesInProgressMetric(final Supplier<Integer> supplier) {
         metricsGroup.newGauge(COMMIT_QUEUE_BYTES, Objects.requireNonNull(supplier, "supplier cannot be null"));
+    }
+
+    void initFilesAwaitingCommitMetric(final Supplier<Integer> supplier) {
+        metricsGroup.newGauge(COMMIT_BACKLOG_FILES, Objects.requireNonNull(supplier, "supplier cannot be null"));
     }
 
     void fileAdded(final int size) {
@@ -260,6 +268,7 @@ public class FileCommitterMetrics implements Closeable {
     public void close() throws IOException {
         metricsGroup.removeMetric(COMMIT_QUEUE_FILES);
         metricsGroup.removeMetric(COMMIT_QUEUE_BYTES);
+        metricsGroup.removeMetric(COMMIT_BACKLOG_FILES);
         metricsGroup.removeMetric(FILE_TOTAL_LIFE_TIME);
         metricsGroup.removeMetric(FILE_UPLOAD_AND_COMMIT_TIME);
         metricsGroup.removeMetric(FILE_UPLOAD_TIME);

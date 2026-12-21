@@ -66,6 +66,7 @@ import static org.mockito.ArgumentMatchers.anyInt;
 import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.doNothing;
+import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.inOrder;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.times;
@@ -100,6 +101,7 @@ class FileCommitterTest {
     static final KeyAlignmentStrategy KEY_ALIGNMENT_STRATEGY = new FixedBlockAlignment(Integer.MAX_VALUE);
     static final ObjectCache OBJECT_CACHE = new NullCache();
     static final BatchCoordinateCache BATCH_COORDINATE_CACHE = new CaffeineBatchCoordinateCache(Duration.ofSeconds(30));
+    static final int MAX_FILES_AWAITING_COMMIT = 16;
 
     @Mock
     ControlPlane controlPlane;
@@ -138,7 +140,7 @@ class FileCommitterTest {
                 KEY_ALIGNMENT_STRATEGY, OBJECT_CACHE, BATCH_COORDINATE_CACHE, time,
                 3, Duration.ofMillis(100),
                 executorServiceUpload, executorServiceCommit, executorServiceCacheStore,
-                metrics);
+                metrics, MAX_FILES_AWAITING_COMMIT);
 
         verify(metrics).initTotalFilesInProgressMetric(any());
         verify(metrics).initTotalBytesInProgressMetric(any());
@@ -190,7 +192,7 @@ class FileCommitterTest {
             KEY_ALIGNMENT_STRATEGY, OBJECT_CACHE, BATCH_COORDINATE_CACHE, time,
             1, Duration.ofMillis(100),
             executorServiceUpload, executorServiceCommit, executorServiceCacheStore,
-            metrics);
+            metrics, MAX_FILES_AWAITING_COMMIT);
 
         assertThat(committer.totalFilesInProgress()).isZero();
         assertThat(committer.totalBytesInProgress()).isZero();
@@ -238,7 +240,7 @@ class FileCommitterTest {
                 KEY_ALIGNMENT_STRATEGY, OBJECT_CACHE, BATCH_COORDINATE_CACHE, time,
                 3, Duration.ofMillis(100),
                 executorServiceUpload, executorServiceCommit, executorServiceCacheStore,
-                metrics);
+                metrics, MAX_FILES_AWAITING_COMMIT);
 
         assertThat(committer.totalFilesInProgress()).isZero();
         assertThat(committer.totalBytesInProgress()).isZero();
@@ -277,7 +279,7 @@ class FileCommitterTest {
                 BROKER_ID, controlPlane, OBJECT_KEY_CREATOR, storage,
                 KEY_ALIGNMENT_STRATEGY, OBJECT_CACHE, BATCH_COORDINATE_CACHE, time,
                 3, Duration.ofMillis(100),
-                executorServiceUpload, executorServiceCommit, executorServiceCacheStore, metrics);
+                executorServiceUpload, executorServiceCommit, executorServiceCacheStore, metrics, MAX_FILES_AWAITING_COMMIT);
 
         committer.close();
 
@@ -305,7 +307,7 @@ class FileCommitterTest {
                 BROKER_ID, controlPlane, OBJECT_KEY_CREATOR, storage,
                 KEY_ALIGNMENT_STRATEGY, OBJECT_CACHE, BATCH_COORDINATE_CACHE, time,
                 3, Duration.ofMillis(100),
-                executorServiceUpload, executorServiceCommit, executorServiceCacheStore, metrics);
+                executorServiceUpload, executorServiceCommit, executorServiceCacheStore, metrics, MAX_FILES_AWAITING_COMMIT);
 
         committer.close();
 
@@ -331,7 +333,7 @@ class FileCommitterTest {
                 BROKER_ID, controlPlane, OBJECT_KEY_CREATOR, storage,
                 KEY_ALIGNMENT_STRATEGY, OBJECT_CACHE, BATCH_COORDINATE_CACHE, time,
                 3, Duration.ofMillis(100),
-                executorServiceUpload, executorServiceCommit, executorServiceCacheStore, metrics);
+                executorServiceUpload, executorServiceCommit, executorServiceCacheStore, metrics, MAX_FILES_AWAITING_COMMIT);
 
         committer.close();
 
@@ -350,7 +352,7 @@ class FileCommitterTest {
                 BROKER_ID, controlPlane, OBJECT_KEY_CREATOR, storage,
                 KEY_ALIGNMENT_STRATEGY, OBJECT_CACHE, BATCH_COORDINATE_CACHE, time,
                 3, Duration.ofMillis(100),
-                executorServiceUpload, executorServiceCommit, executorServiceCacheStore, metrics);
+                executorServiceUpload, executorServiceCommit, executorServiceCacheStore, metrics, MAX_FILES_AWAITING_COMMIT);
 
         committer.close();
 
@@ -369,63 +371,63 @@ class FileCommitterTest {
             new FileCommitter(
                     BROKER_ID, null, OBJECT_KEY_CREATOR,
                 storage, KEY_ALIGNMENT_STRATEGY, OBJECT_CACHE, BATCH_COORDINATE_CACHE, time,
-                    100, Duration.ofMillis(1), 8))
+                    100, Duration.ofMillis(1), 8, MAX_FILES_AWAITING_COMMIT))
             .isInstanceOf(NullPointerException.class)
             .hasMessage("controlPlane cannot be null");
         assertThatThrownBy(() ->
             new FileCommitter(
                     BROKER_ID, controlPlane, null, storage,
                     KEY_ALIGNMENT_STRATEGY, OBJECT_CACHE, BATCH_COORDINATE_CACHE, time,
-                    100, Duration.ofMillis(1), 8))
+                    100, Duration.ofMillis(1), 8, MAX_FILES_AWAITING_COMMIT))
             .isInstanceOf(NullPointerException.class)
             .hasMessage("objectKeyCreator cannot be null");
         assertThatThrownBy(() ->
             new FileCommitter(
                     BROKER_ID, controlPlane, OBJECT_KEY_CREATOR, null,
                     KEY_ALIGNMENT_STRATEGY, OBJECT_CACHE, BATCH_COORDINATE_CACHE, time,
-                    100, Duration.ofMillis(1), 8))
+                    100, Duration.ofMillis(1), 8, MAX_FILES_AWAITING_COMMIT))
             .isInstanceOf(NullPointerException.class)
             .hasMessage("storage cannot be null");
         assertThatThrownBy(() ->
             new FileCommitter(
                     BROKER_ID, controlPlane, OBJECT_KEY_CREATOR, storage,
                     null, OBJECT_CACHE, BATCH_COORDINATE_CACHE, time,
-                    100, Duration.ofMillis(1), 8))
+                    100, Duration.ofMillis(1), 8, MAX_FILES_AWAITING_COMMIT))
             .isInstanceOf(NullPointerException.class)
             .hasMessage("keyAlignmentStrategy cannot be null");
         assertThatThrownBy(() ->
             new FileCommitter(
                     BROKER_ID, controlPlane, OBJECT_KEY_CREATOR, storage,
                     KEY_ALIGNMENT_STRATEGY, null, BATCH_COORDINATE_CACHE, time,
-                    100, Duration.ofMillis(1), 8))
+                    100, Duration.ofMillis(1), 8, MAX_FILES_AWAITING_COMMIT))
             .isInstanceOf(NullPointerException.class)
             .hasMessage("objectCache cannot be null");
         assertThatThrownBy(() ->
             new FileCommitter(
                 BROKER_ID, controlPlane, OBJECT_KEY_CREATOR, storage,
                 KEY_ALIGNMENT_STRATEGY, OBJECT_CACHE, null, time,
-                100, Duration.ofMillis(1), 8))
+                100, Duration.ofMillis(1), 8, MAX_FILES_AWAITING_COMMIT))
             .isInstanceOf(NullPointerException.class)
             .hasMessage("batchCoordinateCache cannot be null");
         assertThatThrownBy(() ->
             new FileCommitter(
                     BROKER_ID, controlPlane, OBJECT_KEY_CREATOR, storage,
                     KEY_ALIGNMENT_STRATEGY, OBJECT_CACHE, BATCH_COORDINATE_CACHE, null,
-                    100, Duration.ofMillis(1), 8))
+                    100, Duration.ofMillis(1), 8, MAX_FILES_AWAITING_COMMIT))
             .isInstanceOf(NullPointerException.class)
             .hasMessage("time cannot be null");
         assertThatThrownBy(() ->
             new FileCommitter(
                     BROKER_ID, controlPlane, OBJECT_KEY_CREATOR, storage,
                     KEY_ALIGNMENT_STRATEGY, OBJECT_CACHE, BATCH_COORDINATE_CACHE, time,
-                    0, Duration.ofMillis(1), 8))
+                    0, Duration.ofMillis(1), 8, MAX_FILES_AWAITING_COMMIT))
             .isInstanceOf(IllegalArgumentException.class)
             .hasMessage("maxFileUploadAttempts must be positive");
         assertThatThrownBy(() ->
             new FileCommitter(
                     BROKER_ID, controlPlane, OBJECT_KEY_CREATOR, storage,
                     KEY_ALIGNMENT_STRATEGY, OBJECT_CACHE, BATCH_COORDINATE_CACHE, time,
-                    100, null, 8))
+                    100, null, 8, MAX_FILES_AWAITING_COMMIT))
             .isInstanceOf(NullPointerException.class)
             .hasMessage("fileUploadRetryBackoff cannot be null");
         assertThatThrownBy(() ->
@@ -433,7 +435,7 @@ class FileCommitterTest {
                     BROKER_ID, controlPlane, OBJECT_KEY_CREATOR, storage,
                     KEY_ALIGNMENT_STRATEGY, OBJECT_CACHE, BATCH_COORDINATE_CACHE, time,
                     3, Duration.ofMillis(100),
-                    null, executorServiceCommit, executorServiceCacheStore, metrics))
+                    null, executorServiceCommit, executorServiceCacheStore, metrics, MAX_FILES_AWAITING_COMMIT))
             .isInstanceOf(NullPointerException.class)
             .hasMessage("executorServiceUpload cannot be null");
         assertThatThrownBy(() ->
@@ -441,7 +443,7 @@ class FileCommitterTest {
                     BROKER_ID, controlPlane, OBJECT_KEY_CREATOR, storage,
                     KEY_ALIGNMENT_STRATEGY, OBJECT_CACHE, BATCH_COORDINATE_CACHE, time,
                     3, Duration.ofMillis(100),
-                    executorServiceUpload, null, executorServiceCacheStore, metrics))
+                    executorServiceUpload, null, executorServiceCacheStore, metrics, MAX_FILES_AWAITING_COMMIT))
             .isInstanceOf(NullPointerException.class)
             .hasMessage("executorServiceCommit cannot be null");
         assertThatThrownBy(() ->
@@ -449,7 +451,7 @@ class FileCommitterTest {
                     BROKER_ID, controlPlane, OBJECT_KEY_CREATOR, storage,
                     KEY_ALIGNMENT_STRATEGY, OBJECT_CACHE, BATCH_COORDINATE_CACHE, time,
                     3, Duration.ofMillis(100),
-                    executorServiceUpload, executorServiceCommit, null, metrics))
+                    executorServiceUpload, executorServiceCommit, null, metrics, MAX_FILES_AWAITING_COMMIT))
             .isInstanceOf(NullPointerException.class)
             .hasMessage("executorServiceCacheStore cannot be null");
         assertThatThrownBy(() ->
@@ -457,14 +459,14 @@ class FileCommitterTest {
                     BROKER_ID, controlPlane, OBJECT_KEY_CREATOR, storage,
                     KEY_ALIGNMENT_STRATEGY, OBJECT_CACHE, BATCH_COORDINATE_CACHE, time,
                     3, Duration.ofMillis(100),
-                    executorServiceUpload, executorServiceCommit, executorServiceCacheStore, null))
+                    executorServiceUpload, executorServiceCommit, executorServiceCacheStore, null, MAX_FILES_AWAITING_COMMIT))
             .isInstanceOf(NullPointerException.class)
             .hasMessage("metrics cannot be null");
         assertThatThrownBy(() ->
             new FileCommitter(
                 BROKER_ID, controlPlane, OBJECT_KEY_CREATOR, storage,
                 KEY_ALIGNMENT_STRATEGY, OBJECT_CACHE, BATCH_COORDINATE_CACHE, time,
-                3, Duration.ofMillis(1), 0)) // pool size has to be positive
+                3, Duration.ofMillis(1), 0, MAX_FILES_AWAITING_COMMIT)) // pool size has to be positive
             .isInstanceOf(IllegalArgumentException.class);
     }
 
@@ -474,9 +476,118 @@ class FileCommitterTest {
                 BROKER_ID, controlPlane, OBJECT_KEY_CREATOR, storage,
                 KEY_ALIGNMENT_STRATEGY, OBJECT_CACHE, BATCH_COORDINATE_CACHE,
                 time, 3, Duration.ofMillis(100),
-                executorServiceUpload, executorServiceCommit, executorServiceCacheStore, metrics);
+                executorServiceUpload, executorServiceCommit, executorServiceCacheStore, metrics, MAX_FILES_AWAITING_COMMIT);
         assertThatThrownBy(() -> committer.commit(null))
             .isInstanceOf(NullPointerException.class)
             .hasMessage("file cannot be null");
+    }
+
+    @Test
+    @SuppressWarnings("unchecked")
+    void onlyUploadedFilesCountTowardTheBacklog() throws Exception {
+        when(executorServiceUpload.submit(any(Callable.class)))
+            .thenReturn(CompletableFuture.completedFuture(OBJECT_KEY));
+
+        final FileCommitter committer = new FileCommitter(
+                BROKER_ID, controlPlane, OBJECT_KEY_CREATOR, storage,
+                KEY_ALIGNMENT_STRATEGY, OBJECT_CACHE, BATCH_COORDINATE_CACHE, time,
+                3, Duration.ofMillis(100),
+                executorServiceUpload, executorServiceCommit, executorServiceCacheStore,
+                metrics, 2);
+        verify(metrics).initFilesAwaitingCommitMetric(any());
+
+        committer.commit(FILE);
+        committer.commit(FILE);
+        committer.commit(FILE);
+
+        // Still uploading: in progress, but not part of the commit backlog.
+        assertThat(committer.totalFilesInProgress()).isEqualTo(3);
+        assertThat(committer.filesAwaitingCommit()).isZero();
+        assertThat(committer.backlogExceeded()).isFalse();
+
+        verify(executorServiceUpload, times(3)).submit(uploadCallableCaptor.capture());
+        uploadCallableCaptor.getAllValues().get(0).call();
+        uploadCallableCaptor.getAllValues().get(1).call();
+
+        assertThat(committer.filesAwaitingCommit()).isEqualTo(2);
+        assertThat(committer.backlogExceeded()).isTrue();
+
+        verify(executorServiceCommit, times(3)).execute(commitRunnableCaptor.capture());
+        commitRunnableCaptor.getAllValues().get(0).run();
+
+        assertThat(committer.filesAwaitingCommit()).isOne();
+        assertThat(committer.backlogExceeded()).isFalse();
+    }
+
+    @Test
+    @SuppressWarnings("unchecked")
+    void failedUploadNeverCountsTowardTheBacklog() throws Exception {
+        doThrow(new StorageBackendException("test"))
+            .when(storage).upload(eq(OBJECT_KEY), any(InputStream.class), eq((long) FILE.data().length));
+        when(executorServiceUpload.submit(any(Callable.class)))
+            .thenReturn(CompletableFuture.failedFuture(new StorageBackendException("test")));
+
+        final FileCommitter committer = new FileCommitter(
+                BROKER_ID, controlPlane, OBJECT_KEY_CREATOR, storage,
+                KEY_ALIGNMENT_STRATEGY, OBJECT_CACHE, BATCH_COORDINATE_CACHE, time,
+                1, Duration.ZERO,
+                executorServiceUpload, executorServiceCommit, executorServiceCacheStore,
+                metrics, 2);
+
+        committer.commit(FILE);
+        verify(executorServiceUpload).submit(uploadCallableCaptor.capture());
+        assertThatThrownBy(() -> uploadCallableCaptor.getValue().call())
+            .isInstanceOf(StorageBackendException.class);
+        assertThat(committer.filesAwaitingCommit()).isZero();
+
+        verify(executorServiceCommit).execute(commitRunnableCaptor.capture());
+        commitRunnableCaptor.getValue().run();
+
+        assertThat(committer.filesAwaitingCommit()).isZero();
+        assertThat(committer.totalFilesInProgress()).isZero();
+    }
+
+    @Test
+    void productionConstructorUsesConfiguredLimit() throws IOException {
+        try (final FileCommitter committer = new FileCommitter(
+                BROKER_ID, controlPlane, OBJECT_KEY_CREATOR, storage,
+                KEY_ALIGNMENT_STRATEGY, OBJECT_CACHE, BATCH_COORDINATE_CACHE, time,
+                3, Duration.ofMillis(100), 5, 7)) {
+            assertThat(committer.maxFilesAwaitingCommit()).isEqualTo(7);
+        }
+    }
+
+    @Test
+    void maxFilesAwaitingCommitMustNotBeNegative() {
+        assertThatThrownBy(() ->
+            new FileCommitter(
+                BROKER_ID, controlPlane, OBJECT_KEY_CREATOR, storage,
+                KEY_ALIGNMENT_STRATEGY, OBJECT_CACHE, BATCH_COORDINATE_CACHE, time,
+                3, Duration.ofMillis(100),
+                executorServiceUpload, executorServiceCommit, executorServiceCacheStore,
+                metrics, -1))
+            .isInstanceOf(IllegalArgumentException.class)
+            .hasMessage("maxFilesAwaitingCommit must not be negative");
+    }
+
+    @Test
+    @SuppressWarnings("unchecked")
+    void zeroLimitDisablesTheGate() throws Exception {
+        when(executorServiceUpload.submit(any(Callable.class)))
+            .thenReturn(CompletableFuture.completedFuture(OBJECT_KEY));
+
+        final FileCommitter committer = new FileCommitter(
+                BROKER_ID, controlPlane, OBJECT_KEY_CREATOR, storage,
+                KEY_ALIGNMENT_STRATEGY, OBJECT_CACHE, BATCH_COORDINATE_CACHE, time,
+                3, Duration.ofMillis(100),
+                executorServiceUpload, executorServiceCommit, executorServiceCacheStore,
+                metrics, 0);
+
+        committer.commit(FILE);
+        verify(executorServiceUpload).submit(uploadCallableCaptor.capture());
+        uploadCallableCaptor.getValue().call();
+
+        assertThat(committer.filesAwaitingCommit()).isOne();
+        assertThat(committer.backlogExceeded()).isFalse();
     }
 }
