@@ -68,6 +68,7 @@ public class AppendHandler implements Closeable {
                 state.config().produceMaxUploadAttempts(),
                 state.config().produceUploadBackoff(),
                 state.config().produceUploadThreadPoolSize(),
+                state.config().produceCommitBacklogMaxFiles(),
                 state.brokerTopicStats()
             ),
             state.metadata()::getTopicConfig,

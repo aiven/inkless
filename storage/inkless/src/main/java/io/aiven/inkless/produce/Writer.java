@@ -108,6 +108,7 @@ class Writer implements Closeable {
            final int maxFileUploadAttempts,
            final Duration fileUploadRetryBackoff,
            final int fileUploaderThreadPoolSize,
+           final int maxFilesAwaitingCommit,
            final BrokerTopicStats brokerTopicStats
     ) {
         this(
@@ -119,7 +120,7 @@ class Writer implements Closeable {
                 brokerId, controlPlane, objectKeyCreator, storage,
                 keyAlignmentStrategy, objectCache, batchCoordinateCache, time,
                 maxFileUploadAttempts, fileUploadRetryBackoff,
-                fileUploaderThreadPoolSize),
+                fileUploaderThreadPoolSize, maxFilesAwaitingCommit),
             new WriterMetrics(time),
             brokerTopicStats
         );
