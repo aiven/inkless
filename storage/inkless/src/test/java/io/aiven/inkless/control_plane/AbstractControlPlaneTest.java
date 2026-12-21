@@ -3075,6 +3075,23 @@ public abstract class AbstractControlPlaneTest {
             assertThat(responses.get(0).errors()).isEqualTo(Errors.NONE);
             assertThat(responses.get(0).entries()).isEmpty();
         }
+
+        @Test
+        void noProducerStateForBatchWithoutProducerEpoch() {
+            final CommitBatchRequest request = CommitBatchRequest.idempotent(
+                0, EXISTING_TOPIC_1_ID_PARTITION_0, 0, 100, 0, 9, 1000,
+                TimestampType.CREATE_TIME, 42L, RecordBatch.NO_PRODUCER_EPOCH, 5, 14);
+            final List<CommitBatchResponse> commitResponses = controlPlane.commitFile(
+                "obj1", ObjectFormat.WRITE_AHEAD_MULTI_SEGMENT, BROKER_ID, FILE_SIZE, List.of(request));
+            assertThat(commitResponses).extracting(CommitBatchResponse::errors).containsExactly(Errors.NONE);
+
+            final var responses = controlPlane.getProducerState(List.of(
+                new GetProducerStateRequest(EXISTING_TOPIC_1_ID, 0)
+            ));
+            assertThat(responses).hasSize(1);
+            assertThat(responses.get(0).errors()).isEqualTo(Errors.NONE);
+            assertThat(responses.get(0).entries()).isEmpty();
+        }
     }
 
     public record ControlPlaneAndConfigs(ControlPlane controlPlane, Map<String, ?> configs) {
