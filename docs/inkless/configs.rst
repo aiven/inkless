@@ -282,6 +282,14 @@ Under ``inkless.``
   * Valid Values: [1000,...]
   * Importance: low
 
+``produce.commit.backlog.max.files``
+  The maximum number of uploaded files that may wait for their commit to the control plane, per broker. Once the backlog reaches it, the broker refuses new diskless produce requests with NOT_ENOUGH_REPLICAS until a commit finishes, and it never writes a refused request. Commits run on one thread, so a healthy broker keeps only a file or two waiting, and reaching the limit means the control plane has stopped completing commits. 0 disables the limit.
+
+  * Type: int
+  * Default: 16
+  * Valid Values: [0,...]
+  * Importance: low
+
 ``produce.upload.thread.pool.size``
   Thread pool size to concurrently upload files to remote storage
 

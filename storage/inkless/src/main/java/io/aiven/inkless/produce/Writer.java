@@ -18,6 +18,7 @@
 package io.aiven.inkless.produce;
 
 import org.apache.kafka.common.TopicIdPartition;
+import org.apache.kafka.common.protocol.Errors;
 import org.apache.kafka.common.record.internal.MemoryRecords;
 import org.apache.kafka.common.requests.ProduceResponse.PartitionResponse;
 import org.apache.kafka.common.utils.Time;
@@ -44,6 +45,8 @@ import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.locks.Lock;
 import java.util.concurrent.locks.ReentrantLock;
+import java.util.function.Function;
+import java.util.stream.Collectors;
 
 import io.aiven.inkless.TimeUtils;
 import io.aiven.inkless.cache.BatchCoordinateCache;
@@ -76,6 +79,7 @@ import io.aiven.inkless.storage_backend.common.StorageBackend;
  */
 class Writer implements Closeable {
     private static final Logger LOGGER = LoggerFactory.getLogger(Writer.class);
+    static final String COMMIT_BACKLOG_FULL_MESSAGE = "Diskless commit backlog is full";
 
     private final Lock lock = new ReentrantLock();
     private ActiveFile activeFile;
@@ -104,6 +108,7 @@ class Writer implements Closeable {
            final int maxFileUploadAttempts,
            final Duration fileUploadRetryBackoff,
            final int fileUploaderThreadPoolSize,
+           final int maxFilesAwaitingCommit,
            final BrokerTopicStats brokerTopicStats
     ) {
         this(
@@ -115,7 +120,7 @@ class Writer implements Closeable {
                 brokerId, controlPlane, objectKeyCreator, storage,
                 keyAlignmentStrategy, objectCache, batchCoordinateCache, time,
                 maxFileUploadAttempts, fileUploadRetryBackoff,
-                fileUploaderThreadPoolSize),
+                fileUploaderThreadPoolSize, maxFilesAwaitingCommit),
             new WriterMetrics(time),
             brokerTopicStats
         );
@@ -159,12 +164,25 @@ class Writer implements Closeable {
             throw new IllegalArgumentException("Configs are not including all the topics requested");
         }
 
-        // TODO add back pressure
-
         lock.lock();
         try {
             if (closed) {
                 return CompletableFuture.failedFuture(new RuntimeException("Writer already closed"));
+            }
+
+            if (fileCommitter.backlogExceeded()) {
+                // Refuse before buffering. A request that never reaches the active file can't be
+                // committed later, so the client can retry it without creating a duplicate. The
+                // availability check in AppendHandler covers a control plane that is missing; this
+                // covers one that is present but has stopped completing commits. It sits after the
+                // closed check so a closed writer still reports that, and before openedAt so a
+                // rejected request doesn't start the active file's rotation clock.
+                writerMetrics.backlogRejected();
+                LOGGER.debug("Rejecting diskless produce: {} uploaded files are waiting to be committed",
+                    fileCommitter.filesAwaitingCommit());
+                return CompletableFuture.completedFuture(entriesPerPartition.keySet().stream().collect(
+                    Collectors.toMap(Function.identity(),
+                        ignore -> new PartitionResponse(Errors.NOT_ENOUGH_REPLICAS, COMMIT_BACKLOG_FULL_MESSAGE))));
             }
 
             if (openedAt == null) {

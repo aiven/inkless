@@ -58,6 +58,7 @@ class InklessConfigTest {
         configs.put("inkless.consume.cache.expiration.lifespan.sec", "200");
         configs.put("inkless.consume.cache.expiration.max.idle.sec", "100");
         configs.put("inkless.produce.upload.thread.pool.size", "16");
+        configs.put("inkless.produce.commit.backlog.max.files", "4");
         configs.put("inkless.fetch.data.thread.pool.size", "12");
         configs.put("inkless.fetch.metadata.thread.pool.size", "14");
         configs.put("inkless.fetch.offset.thread.pool.size", "6");
@@ -83,6 +84,7 @@ class InklessConfigTest {
         assertThat(config.cacheExpirationLifespanSec()).isEqualTo(200);
         assertThat(config.cacheExpirationMaxIdleSec()).isEqualTo(100);
         assertThat(config.produceUploadThreadPoolSize()).isEqualTo(16);
+        assertThat(config.produceCommitBacklogMaxFiles()).isEqualTo(4);
         assertThat(config.fetchDataThreadPoolSize()).isEqualTo(12);
         assertThat(config.fetchMetadataThreadPoolSize()).isEqualTo(14);
         assertThat(config.fetchOffsetThreadPoolSize()).isEqualTo(6);
@@ -118,6 +120,7 @@ class InklessConfigTest {
         assertThat(config.cacheExpirationLifespanSec()).isEqualTo(60);
         assertThat(config.cacheExpirationMaxIdleSec()).isEqualTo(-1);
         assertThat(config.produceUploadThreadPoolSize()).isEqualTo(8);
+        assertThat(config.produceCommitBacklogMaxFiles()).isEqualTo(16);
         assertThat(config.fetchDataThreadPoolSize()).isEqualTo(32);
         assertThat(config.fetchMetadataThreadPoolSize()).isEqualTo(8);
         assertThat(config.fetchOffsetThreadPoolSize()).isEqualTo(8);
@@ -183,6 +186,17 @@ class InklessConfigTest {
         assertThat(config.maxBatchesPerEnforcementRequest()).isEqualTo(10);
         assertThat(config.consolidationCleanupInterval()).isEqualTo(Duration.ofMillis(75000));
         assertThat(config.maxBatchesPerConsolidationCleanupRequest()).isEqualTo(125);
+    }
+
+    @Test
+    void produceCommitBacklogMaxFilesNegative() {
+        final Map<String, String> config = new HashMap<>();
+        config.put("control.plane.class", InMemoryControlPlane.class.getCanonicalName());
+        config.put("storage.backend.class", ConfigTestStorageBackend.class.getCanonicalName());
+        config.put("produce.commit.backlog.max.files", "-1");
+        assertThatThrownBy(() -> new InklessConfig(config))
+            .isInstanceOf(ConfigException.class)
+            .hasMessage("Invalid value -1 for configuration produce.commit.backlog.max.files: Value must be at least 0");
     }
 
     @Test
