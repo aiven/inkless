@@ -140,6 +140,7 @@ class WriterIntegrationTest {
                 1,
                 Duration.ofMillis(10),
                 8,
+                16,
                 new BrokerTopicStats()
             )
         ) {
