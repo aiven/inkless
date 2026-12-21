@@ -165,6 +165,8 @@ class FileCleanerIntegrationTest {
         config.put("object.key.prefix", "my-prefix");
         config.put("produce.commit.interval.ms", Integer.toString(Integer.MAX_VALUE));  // deterministically commit by bytes
         config.put("produce.buffer.max.bytes", Long.toString(MAX_UPLOAD_FILE_SIZE));
+        // The test sends 1200 requests in parallel and uploads more than 1000 files. On a slow runner, the backlog limit can refuse requests.
+        config.put("produce.commit.backlog.max.files", "0");
         config.put("storage.backend.class", S3Storage.class.getCanonicalName());
         config.put("storage.s3.bucket.name", BUCKET_NAME);
         config.put("storage.s3.region", MINIO.getRegion());
