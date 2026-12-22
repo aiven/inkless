@@ -46,6 +46,7 @@ import java.util.stream.Stream;
 import io.aiven.inkless.TimeUtils;
 import io.aiven.inkless.common.ObjectFormat;
 
+import static org.apache.kafka.common.record.internal.RecordBatch.NO_PRODUCER_EPOCH;
 import static org.apache.kafka.common.record.internal.RecordBatch.NO_TIMESTAMP;
 import static org.apache.kafka.storage.internals.log.ProducerStateEntry.NUM_BATCHES_TO_RETAIN;
 
@@ -188,7 +189,7 @@ public class InMemoryControlPlane extends AbstractControlPlane {
         final long firstOffset = logInfo.highWatermark;
 
         // Update the producer state
-        if (request.hasProducerId()) {
+        if (request.hasProducerId() && request.producerEpoch() > NO_PRODUCER_EPOCH) {
             final TreeMap<Long, LatestProducerState> partitionProducers = producers.computeIfAbsent(topicIdPartition, k -> new TreeMap<>());
             final LatestProducerState storedState = partitionProducers.get(request.producerId());
             if (storedState != null && storedState.epoch > request.producerEpoch()) {
