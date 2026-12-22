@@ -22,9 +22,9 @@ import io.aiven.inkless.control_plane.{ControlPlane, ControlPlaneUnavailableExce
 import io.aiven.inkless.control_plane.PruneDisklessLogsRequest
 import io.aiven.inkless.delete.ConsolidatedDisklessLogPrunerMetrics
 import kafka.cluster.Partition
-import kafka.server.ReplicaManager
+import kafka.server.{KafkaConfig, ReplicaManager}
 import kafka.server.metadata.InklessMetadataView
-import org.apache.kafka.common.protocol.Errors
+import org.apache.kafka.common.utils.MockTime
 import org.apache.kafka.common.{TopicIdPartition, TopicPartition, Uuid}
 import org.apache.kafka.metadata.PartitionRegistration
 import org.apache.kafka.storage.internals.log.UnifiedLog
@@ -35,11 +35,14 @@ import org.mockito.ArgumentMatchers.anyInt
 import org.mockito.ArgumentMatchers.anyLong
 import org.mockito.Mockito._
 
+import java.time.Duration
 import java.util
-import scala.util.{Left, Right}
+import java.util.Random
+import java.util.random.RandomGenerator
 
 class ConsolidatedDisklessLogPrunerTest {
 
+  private val brokerId = 1
   private val topicPartition = new TopicPartition("pruner-topic", 3)
   private val topicId = Uuid.randomUuid()
   private val tip = new TopicIdPartition(topicId, topicPartition)
@@ -48,6 +51,14 @@ class ConsolidatedDisklessLogPrunerTest {
   private val secondTip = new TopicIdPartition(secondTopicId, secondTopicPartition)
 
   private val defaultMaxBatchesPerRequest = 2000
+
+  private def mockReplicaManager(): ReplicaManager = {
+    val rm = mock(classOf[ReplicaManager])
+    val cfg = mock(classOf[KafkaConfig])
+    when(cfg.brokerId).thenReturn(brokerId)
+    when(rm.config).thenReturn(cfg)
+    rm
+  }
 
   private def newPruner(
     replicaManager: ReplicaManager,
@@ -61,22 +72,32 @@ class ConsolidatedDisklessLogPrunerTest {
       metadataView,
       controlPlane,
       maxBatchesPerRequest,
-      metrics
+      metrics,
+      new ConsolidationPruneScheduler(
+        new MockTime(1L, 0L, 0L),
+        metadataView,
+        brokerId,
+        Duration.ofMillis(1L),
+        new Random(0L)
+      )
     )
 
   private def readyPartition(
     highestRemote: Long,
-    safePruneOffset: Option[Long] = None
-  ): Partition = readyPartitionFor(topicPartition, topicId, highestRemote, safePruneOffset)
+    safePruneOffset: Option[Long] = None,
+    isLeader: Boolean = true
+  ): Partition = readyPartitionFor(topicPartition, topicId, highestRemote, safePruneOffset, isLeader)
 
   private def readyPartitionFor(
     partitionTopic: TopicPartition,
     partitionTopicId: Uuid,
     highestRemote: Long,
-    safePruneOffset: Option[Long]
+    safePruneOffset: Option[Long],
+    isLeader: Boolean = true
   ): Partition = {
     val partition = mock(classOf[Partition])
     val unifiedLog = mock(classOf[UnifiedLog])
+    when(partition.isLeader).thenReturn(isLeader)
     when(partition.topicPartition).thenReturn(partitionTopic)
     when(partition.topicId).thenReturn(Some(partitionTopicId))
     when(partition.log).thenReturn(Some(unifiedLog))
@@ -89,14 +110,14 @@ class ConsolidatedDisklessLogPrunerTest {
 
   @Test
   def testRunBuildsPruneRequestWhenTopicIdLogAndRemoteOffsetPresent(): Unit = {
-    val rm = mock(classOf[ReplicaManager])
+    val rm = mockReplicaManager()
     val view = mock(classOf[InklessMetadataView])
     val cp = mock(classOf[ControlPlane])
 
-    when(view.getConsolidatingDisklessTopicPartitions).thenReturn(util.Set.of(tip))
+    when(view.getConsolidatingDisklessLeaderTopicPartitions(brokerId)).thenReturn(util.Set.of(tip))
     when(view.getClassicToDisklessStartOffset(topicPartition)).thenReturn(100L)
     val partition = readyPartition(50L, Some(50L))
-    when(rm.getPartitionOrError(topicPartition)).thenReturn(Right(partition))
+    when(rm.onlinePartition(topicPartition)).thenReturn(Some(partition))
 
     var captured: util.List[PruneDisklessLogsRequest] = null
     when(cp.pruneDisklessLogs(any(), anyInt())).thenAnswer(invocation => {
@@ -114,15 +135,54 @@ class ConsolidatedDisklessLogPrunerTest {
   }
 
   @Test
+  def testRunSkipsFollowerReplicaEvenIfScheduled(): Unit = {
+    val rm = mockReplicaManager()
+    val view = mock(classOf[InklessMetadataView])
+    val cp = mock(classOf[ControlPlane])
+    val metrics = mock(classOf[ConsolidatedDisklessLogPrunerMetrics])
+
+    when(view.getConsolidatingDisklessLeaderTopicPartitions(brokerId)).thenReturn(util.Set.of(tip))
+    when(view.getClassicToDisklessStartOffset(topicPartition))
+      .thenReturn(PartitionRegistration.NO_CLASSIC_TO_DISKLESS_START_OFFSET)
+    val follower = readyPartition(50L, isLeader = false)
+    when(rm.onlinePartition(topicPartition)).thenReturn(Some(follower))
+
+    newPruner(rm, view, cp, metrics = metrics).run()
+
+    verify(cp, never()).pruneDisklessLogs(any(), anyInt())
+    verify(metrics, never()).recordConsolidationPruneFinishedSuccessfully(anyLong(), anyLong(), anyLong())
+    verify(metrics, never()).recordConsolidationPruneFinishedWithError()
+  }
+
+  @Test
+  def testRunSkipsOfflineOrNonLocalPartitionWithoutError(): Unit = {
+    val rm = mockReplicaManager()
+    val view = mock(classOf[InklessMetadataView])
+    val cp = mock(classOf[ControlPlane])
+    val metrics = mock(classOf[ConsolidatedDisklessLogPrunerMetrics])
+
+    when(view.getConsolidatingDisklessLeaderTopicPartitions(brokerId)).thenReturn(util.Set.of(tip))
+    when(view.getClassicToDisklessStartOffset(topicPartition))
+      .thenReturn(PartitionRegistration.NO_CLASSIC_TO_DISKLESS_START_OFFSET)
+    when(rm.onlinePartition(topicPartition)).thenReturn(None)
+
+    newPruner(rm, view, cp, metrics = metrics).run()
+
+    verify(cp, never()).pruneDisklessLogs(any(), anyInt())
+    verify(metrics, never()).recordConsolidationPruneFinishedSuccessfully(anyLong(), anyLong(), anyLong())
+    verify(metrics, never()).recordConsolidationPruneFinishedWithError()
+  }
+
+  @Test
   def testRunPassesConstructedCapToControlPlane(): Unit = {
-    val rm = mock(classOf[ReplicaManager])
+    val rm = mockReplicaManager()
     val view = mock(classOf[InklessMetadataView])
     val cp = mock(classOf[ControlPlane])
 
-    when(view.getConsolidatingDisklessTopicPartitions).thenReturn(util.Set.of(tip))
+    when(view.getConsolidatingDisklessLeaderTopicPartitions(brokerId)).thenReturn(util.Set.of(tip))
     when(view.getClassicToDisklessStartOffset(topicPartition)).thenReturn(100L)
     val partition = readyPartition(50L, Some(50L))
-    when(rm.getPartitionOrError(topicPartition)).thenReturn(Right(partition))
+    when(rm.onlinePartition(topicPartition)).thenReturn(Some(partition))
 
     var capturedCap = -1
     when(cp.pruneDisklessLogs(any(), anyInt())).thenAnswer(invocation => {
@@ -137,19 +197,19 @@ class ConsolidatedDisklessLogPrunerTest {
 
   @Test
   def testRunAccumulatesMetricsAcrossPartitionsAndSuccessfulRuns(): Unit = {
-    val rm = mock(classOf[ReplicaManager])
+    val rm = mockReplicaManager()
     val view = mock(classOf[InklessMetadataView])
     val cp = mock(classOf[ControlPlane])
     val metrics = mock(classOf[ConsolidatedDisklessLogPrunerMetrics])
     var recordedTotals = Seq.empty[(Long, Long)]
 
-    when(view.getConsolidatingDisklessTopicPartitions).thenReturn(util.Set.of(tip, secondTip))
+    when(view.getConsolidatingDisklessLeaderTopicPartitions(brokerId)).thenReturn(util.Set.of(tip, secondTip))
     when(view.getClassicToDisklessStartOffset(topicPartition)).thenReturn(100L)
     when(view.getClassicToDisklessStartOffset(secondTopicPartition)).thenReturn(100L)
     val partition = readyPartition(50L, Some(50L))
     val secondPartition = readyPartitionFor(secondTopicPartition, secondTopicId, 50L, Some(50L))
-    when(rm.getPartitionOrError(topicPartition)).thenReturn(Right(partition))
-    when(rm.getPartitionOrError(secondTopicPartition)).thenReturn(Right(secondPartition))
+    when(rm.onlinePartition(topicPartition)).thenReturn(Some(partition))
+    when(rm.onlinePartition(secondTopicPartition)).thenReturn(Some(secondPartition))
 
     when(cp.pruneDisklessLogs(any(), anyInt())).thenReturn(
       util.List.of(
@@ -175,45 +235,34 @@ class ConsolidatedDisklessLogPrunerTest {
   }
 
   @Test
-  def testRunRecordsZeroMetricsWhenNoPartitionsAreEligible(): Unit = {
-    val rm = mock(classOf[ReplicaManager])
+  def testRunSkipsMetricsWhenNoPartitionsAreEligible(): Unit = {
+    val rm = mockReplicaManager()
     val view = mock(classOf[InklessMetadataView])
     val cp = mock(classOf[ControlPlane])
     val metrics = mock(classOf[ConsolidatedDisklessLogPrunerMetrics])
-    var recordedMetrics: Option[(Long, Long, Long)] = None
 
-    when(view.getConsolidatingDisklessTopicPartitions).thenReturn(util.Collections.emptySet())
-    doAnswer(invocation => {
-      recordedMetrics = Some((
-        invocation.getArgument[Long](0),
-        invocation.getArgument[Long](1),
-        invocation.getArgument[Long](2)
-      ))
-      null
-    }).when(metrics).recordConsolidationPruneFinishedSuccessfully(anyLong(), anyLong(), anyLong())
+    when(view.getConsolidatingDisklessLeaderTopicPartitions(brokerId)).thenReturn(util.Collections.emptySet())
 
     newPruner(rm, view, cp, metrics = metrics).run()
 
-    assertTrue(recordedMetrics.exists { case (duration, batches, bytes) =>
-      duration >= 0 && batches == 0L && bytes == 0L
-    })
+    verify(metrics, never()).recordConsolidationPruneFinishedSuccessfully(anyLong(), anyLong(), anyLong())
     verify(metrics, never()).recordConsolidationPruneFinishedWithError()
   }
 
   @Test
   def testRunRecordsNoMetricsWhenACompletedPartitionIsFollowedByAnError(): Unit = {
-    val rm = mock(classOf[ReplicaManager])
+    val rm = mockReplicaManager()
     val view = mock(classOf[InklessMetadataView])
     val cp = mock(classOf[ControlPlane])
     val metrics = mock(classOf[ConsolidatedDisklessLogPrunerMetrics])
 
-    when(view.getConsolidatingDisklessTopicPartitions).thenReturn(util.Set.of(tip, secondTip))
+    when(view.getConsolidatingDisklessLeaderTopicPartitions(brokerId)).thenReturn(util.Set.of(tip, secondTip))
     when(view.getClassicToDisklessStartOffset(topicPartition)).thenReturn(100L)
     when(view.getClassicToDisklessStartOffset(secondTopicPartition)).thenReturn(100L)
     val partition = readyPartition(50L, Some(50L))
     val secondPartition = readyPartitionFor(secondTopicPartition, secondTopicId, 50L, Some(50L))
-    when(rm.getPartitionOrError(topicPartition)).thenReturn(Right(partition))
-    when(rm.getPartitionOrError(secondTopicPartition)).thenReturn(Right(secondPartition))
+    when(rm.onlinePartition(topicPartition)).thenReturn(Some(partition))
+    when(rm.onlinePartition(secondTopicPartition)).thenReturn(Some(secondPartition))
     doThrow(new RuntimeException("partition update failed"))
       .when(secondPartition)
       .maybeAdvanceConsolidationPruneFloor(89L)
@@ -233,18 +282,18 @@ class ConsolidatedDisklessLogPrunerTest {
 
   @Test
   def testRunAdvancesNoFloorAndRecordsNoMetricsWhenControlPlaneThrows(): Unit = {
-    val rm = mock(classOf[ReplicaManager])
+    val rm = mockReplicaManager()
     val view = mock(classOf[InklessMetadataView])
     val cp = mock(classOf[ControlPlane])
     val metrics = mock(classOf[ConsolidatedDisklessLogPrunerMetrics])
 
-    when(view.getConsolidatingDisklessTopicPartitions).thenReturn(util.Set.of(tip, secondTip))
+    when(view.getConsolidatingDisklessLeaderTopicPartitions(brokerId)).thenReturn(util.Set.of(tip, secondTip))
     when(view.getClassicToDisklessStartOffset(topicPartition)).thenReturn(100L)
     when(view.getClassicToDisklessStartOffset(secondTopicPartition)).thenReturn(100L)
     val partition = readyPartition(50L, Some(50L))
     val secondPartition = readyPartitionFor(secondTopicPartition, secondTopicId, 50L, Some(50L))
-    when(rm.getPartitionOrError(topicPartition)).thenReturn(Right(partition))
-    when(rm.getPartitionOrError(secondTopicPartition)).thenReturn(Right(secondPartition))
+    when(rm.onlinePartition(topicPartition)).thenReturn(Some(partition))
+    when(rm.onlinePartition(secondTopicPartition)).thenReturn(Some(secondPartition))
     when(cp.pruneDisklessLogs(any(), anyInt())).thenThrow(new RuntimeException("second partition failed"))
 
     assertThrows(classOf[RuntimeException], () => newPruner(rm, view, cp, metrics = metrics).run())
@@ -257,15 +306,15 @@ class ConsolidatedDisklessLogPrunerTest {
 
   @Test
   def testRunBuildsPruneRequestForBornConsolidatedPartitionWithoutSafeFloor(): Unit = {
-    val rm = mock(classOf[ReplicaManager])
+    val rm = mockReplicaManager()
     val view = mock(classOf[InklessMetadataView])
     val cp = mock(classOf[ControlPlane])
 
-    when(view.getConsolidatingDisklessTopicPartitions).thenReturn(util.Set.of(tip))
+    when(view.getConsolidatingDisklessLeaderTopicPartitions(brokerId)).thenReturn(util.Set.of(tip))
     when(view.getClassicToDisklessStartOffset(topicPartition))
       .thenReturn(PartitionRegistration.NO_CLASSIC_TO_DISKLESS_START_OFFSET)
     val partition = readyPartition(50L)
-    when(rm.getPartitionOrError(topicPartition)).thenReturn(Right(partition))
+    when(rm.onlinePartition(topicPartition)).thenReturn(Some(partition))
 
     var captured: util.List[PruneDisklessLogsRequest] = null
     when(cp.pruneDisklessLogs(any(), anyInt())).thenAnswer(invocation => {
@@ -283,14 +332,14 @@ class ConsolidatedDisklessLogPrunerTest {
 
   @Test
   def testRunOmitsSwitchedPartitionWhenSafeFloorNotReached(): Unit = {
-    val rm = mock(classOf[ReplicaManager])
+    val rm = mockReplicaManager()
     val view = mock(classOf[InklessMetadataView])
     val cp = mock(classOf[ControlPlane])
 
-    when(view.getConsolidatingDisklessTopicPartitions).thenReturn(util.Set.of(tip))
+    when(view.getConsolidatingDisklessLeaderTopicPartitions(brokerId)).thenReturn(util.Set.of(tip))
     when(view.getClassicToDisklessStartOffset(topicPartition)).thenReturn(100L)
     val partition = readyPartition(50L)
-    when(rm.getPartitionOrError(topicPartition)).thenReturn(Right(partition))
+    when(rm.onlinePartition(topicPartition)).thenReturn(Some(partition))
 
     newPruner(rm, view, cp).run()
 
@@ -300,14 +349,14 @@ class ConsolidatedDisklessLogPrunerTest {
 
   @Test
   def testRunBootstrapsSwitchedPartitionWhenRemotePrefixEndsBeforeSeal(): Unit = {
-    val rm = mock(classOf[ReplicaManager])
+    val rm = mockReplicaManager()
     val view = mock(classOf[InklessMetadataView])
     val cp = mock(classOf[ControlPlane])
 
-    when(view.getConsolidatingDisklessTopicPartitions).thenReturn(util.Set.of(tip))
+    when(view.getConsolidatingDisklessLeaderTopicPartitions(brokerId)).thenReturn(util.Set.of(tip))
     when(view.getClassicToDisklessStartOffset(topicPartition)).thenReturn(100L)
     val partition = readyPartition(99L)
-    when(rm.getPartitionOrError(topicPartition)).thenReturn(Right(partition))
+    when(rm.onlinePartition(topicPartition)).thenReturn(Some(partition))
 
     var captured: util.List[PruneDisklessLogsRequest] = null
     when(cp.pruneDisklessLogs(any(), anyInt())).thenAnswer(invocation => {
@@ -325,31 +374,31 @@ class ConsolidatedDisklessLogPrunerTest {
   // The same state as the bootstrap, before the controller commits phase 2 of the switch.
   @Test
   def testRunOmitsSwitchedPartitionInPhaseOneWhenRemotePrefixEndsBeforeSeal(): Unit = {
-    val rm = mock(classOf[ReplicaManager])
+    val rm = mockReplicaManager()
     val view = mock(classOf[InklessMetadataView])
     val cp = mock(classOf[ControlPlane])
 
-    when(view.getConsolidatingDisklessTopicPartitions).thenReturn(util.Set.of(tip))
+    when(view.getConsolidatingDisklessLeaderTopicPartitions(brokerId)).thenReturn(util.Set.of(tip))
     when(view.getClassicToDisklessStartOffset(topicPartition)).thenReturn(100L)
     when(view.isClassicPrefixOnlyOnLocalDisks(topicPartition.topic, topicPartition.partition)).thenReturn(true)
     val partition = readyPartition(99L)
-    when(rm.getPartitionOrError(topicPartition)).thenReturn(Right(partition))
+    when(rm.onlinePartition(topicPartition)).thenReturn(Some(partition))
 
     newPruner(rm, view, cp).run()
 
-    verify(rm, never()).getPartitionOrError(topicPartition)
+    verify(rm, never()).onlinePartition(topicPartition)
     verify(cp, never()).pruneDisklessLogs(any(), anyInt())
   }
 
   @Test
   def testRunOmitsPruneWhenHighestOffsetInRemoteStorageNegative(): Unit = {
-    val rm = mock(classOf[ReplicaManager])
+    val rm = mockReplicaManager()
     val view = mock(classOf[InklessMetadataView])
     val cp = mock(classOf[ControlPlane])
 
-    when(view.getConsolidatingDisklessTopicPartitions).thenReturn(util.Set.of(tip))
+    when(view.getConsolidatingDisklessLeaderTopicPartitions(brokerId)).thenReturn(util.Set.of(tip))
     val partition = readyPartition(-1L)
-    when(rm.getPartitionOrError(topicPartition)).thenReturn(Right(partition))
+    when(rm.onlinePartition(topicPartition)).thenReturn(Some(partition))
 
     newPruner(rm, view, cp).run()
 
@@ -358,30 +407,31 @@ class ConsolidatedDisklessLogPrunerTest {
 
   @Test
   def testRunOmitsPruneWhenClassicToDisklessSwitchIsPending(): Unit = {
-    val rm = mock(classOf[ReplicaManager])
+    val rm = mockReplicaManager()
     val view = mock(classOf[InklessMetadataView])
     val cp = mock(classOf[ControlPlane])
 
-    when(view.getConsolidatingDisklessTopicPartitions).thenReturn(util.Set.of(tip))
+    when(view.getConsolidatingDisklessLeaderTopicPartitions(brokerId)).thenReturn(util.Set.of(tip))
     when(view.getClassicToDisklessStartOffset(topicPartition))
       .thenReturn(PartitionRegistration.CLASSIC_TO_DISKLESS_SWITCH_PENDING)
 
     newPruner(rm, view, cp).run()
 
-    verify(rm, never()).getPartitionOrError(topicPartition)
+    verify(rm, never()).onlinePartition(topicPartition)
     verify(cp, never()).pruneDisklessLogs(any(), anyInt())
   }
 
   @Test
   def testRunOmitsPruneWhenTopicIdMissing(): Unit = {
-    val rm = mock(classOf[ReplicaManager])
+    val rm = mockReplicaManager()
     val view = mock(classOf[InklessMetadataView])
     val cp = mock(classOf[ControlPlane])
 
-    when(view.getConsolidatingDisklessTopicPartitions).thenReturn(util.Set.of(tip))
+    when(view.getConsolidatingDisklessLeaderTopicPartitions(brokerId)).thenReturn(util.Set.of(tip))
     val partition = mock(classOf[Partition])
+    when(partition.isLeader).thenReturn(true)
     when(partition.topicId).thenReturn(None)
-    when(rm.getPartitionOrError(topicPartition)).thenReturn(Right(partition))
+    when(rm.onlinePartition(topicPartition)).thenReturn(Some(partition))
 
     newPruner(rm, view, cp).run()
 
@@ -390,13 +440,13 @@ class ConsolidatedDisklessLogPrunerTest {
 
   @Test
   def testRunDoesNotSetDisklessStartWhenPruneReportsUnknownTopic(): Unit = {
-    val rm = mock(classOf[ReplicaManager])
+    val rm = mockReplicaManager()
     val view = mock(classOf[InklessMetadataView])
     val cp = mock(classOf[ControlPlane])
 
-    when(view.getConsolidatingDisklessTopicPartitions).thenReturn(util.Set.of(tip))
+    when(view.getConsolidatingDisklessLeaderTopicPartitions(brokerId)).thenReturn(util.Set.of(tip))
     val partition = readyPartition(10L, Some(10L))
-    when(rm.getPartitionOrError(topicPartition)).thenReturn(Right(partition))
+    when(rm.onlinePartition(topicPartition)).thenReturn(Some(partition))
 
     val responseTip = new TopicIdPartition(topicId, topicPartition.partition, topicPartition.topic)
     when(cp.pruneDisklessLogs(any(), anyInt())).thenReturn(
@@ -411,13 +461,13 @@ class ConsolidatedDisklessLogPrunerTest {
 
   @Test
   def testRunUpdatesDisklessStartWhenTopicNameResolved(): Unit = {
-    val rm = mock(classOf[ReplicaManager])
+    val rm = mockReplicaManager()
     val view = mock(classOf[InklessMetadataView])
     val cp = mock(classOf[ControlPlane])
 
-    when(view.getConsolidatingDisklessTopicPartitions).thenReturn(util.Set.of(tip))
+    when(view.getConsolidatingDisklessLeaderTopicPartitions(brokerId)).thenReturn(util.Set.of(tip))
     val partition = readyPartition(10L, Some(10L))
-    when(rm.getPartitionOrError(topicPartition)).thenReturn(Right(partition))
+    when(rm.onlinePartition(topicPartition)).thenReturn(Some(partition))
 
     val responseTip = new TopicIdPartition(topicId, topicPartition.partition, topicPartition.topic)
     when(cp.pruneDisklessLogs(any(), anyInt())).thenReturn(
@@ -430,16 +480,16 @@ class ConsolidatedDisklessLogPrunerTest {
   }
 
   @Test
-  def testRunDoesNotUpdatePartitionWhenGetPartitionFailsAfterPrune(): Unit = {
-    val rm = mock(classOf[ReplicaManager])
+  def testRunDoesNotUpdatePartitionWhenPartitionOfflineAfterPrune(): Unit = {
+    val rm = mockReplicaManager()
     val view = mock(classOf[InklessMetadataView])
     val cp = mock(classOf[ControlPlane])
 
-    when(view.getConsolidatingDisklessTopicPartitions).thenReturn(util.Set.of(tip))
+    when(view.getConsolidatingDisklessLeaderTopicPartitions(brokerId)).thenReturn(util.Set.of(tip))
     val partition = readyPartition(10L, Some(10L))
-    when(rm.getPartitionOrError(topicPartition))
-      .thenReturn(Right(partition))
-      .thenReturn(Left(Errors.UNKNOWN_TOPIC_OR_PARTITION))
+    when(rm.onlinePartition(topicPartition))
+      .thenReturn(Some(partition))
+      .thenReturn(None)
 
     val responseTip = new TopicIdPartition(topicId, topicPartition.partition, topicPartition.topic)
     when(cp.pruneDisklessLogs(any(), anyInt())).thenReturn(
@@ -453,14 +503,14 @@ class ConsolidatedDisklessLogPrunerTest {
 
   @Test
   def testRunPropagatesControlPlaneUnavailableException(): Unit = {
-    val rm = mock(classOf[ReplicaManager])
+    val rm = mockReplicaManager()
     val view = mock(classOf[InklessMetadataView])
     val cp = mock(classOf[ControlPlane])
 
-    when(view.getConsolidatingDisklessTopicPartitions).thenReturn(util.Set.of(tip))
+    when(view.getConsolidatingDisklessLeaderTopicPartitions(brokerId)).thenReturn(util.Set.of(tip))
     val partition = readyPartition(10L, Some(10L))
     val metrics = mock(classOf[ConsolidatedDisklessLogPrunerMetrics])
-    when(rm.getPartitionOrError(topicPartition)).thenReturn(Right(partition))
+    when(rm.onlinePartition(topicPartition)).thenReturn(Some(partition))
     when(cp.pruneDisklessLogs(any(), anyInt()))
       .thenThrow(new ControlPlaneUnavailableException("No diskless control plane is configured"))
 
@@ -469,5 +519,44 @@ class ConsolidatedDisklessLogPrunerTest {
 
     verify(metrics, never()).recordConsolidationPruneFinishedWithError()
     verify(metrics, never()).recordConsolidationPruneFinishedSuccessfully(anyLong(), anyLong(), anyLong())
+  }
+
+  @Test
+  def testRunReschedulesImmediatelyWhenBatchCapIsReached(): Unit = {
+    val rm = mockReplicaManager()
+    val view = mock(classOf[InklessMetadataView])
+    val cp = mock(classOf[ControlPlane])
+    val time = new MockTime()
+
+    when(view.getConsolidatingDisklessLeaderTopicPartitions(brokerId)).thenReturn(util.Set.of(tip))
+    when(view.getClassicToDisklessStartOffset(topicPartition))
+      .thenReturn(PartitionRegistration.NO_CLASSIC_TO_DISKLESS_START_OFFSET)
+    val partition = readyPartition(500L, Some(500L))
+    when(rm.onlinePartition(topicPartition)).thenReturn(Some(partition))
+
+    val responseTip = new TopicIdPartition(topicId, topicPartition.partition, topicPartition.topic)
+    // First call hits the batch cap (backlog remains). Second call deletes fewer batches (caught up).
+    when(cp.pruneDisklessLogs(any(), anyInt()))
+      .thenReturn(util.List.of(new PruneDisklessLogsResponse(responseTip, 200L, defaultMaxBatchesPerRequest, 1024L, PruneDisklessLogsError.NONE)))
+      .thenReturn(util.List.of(new PruneDisklessLogsResponse(responseTip, 500L, 10, 128L, PruneDisklessLogsError.NONE)))
+
+    val scheduler = new ConsolidationPruneScheduler(
+      time, view, brokerId, Duration.ofSeconds(60L), new RandomGenerator {
+        override def nextLong(): Long = 0L
+        override def nextLong(bound: Long): Long = 0L
+      })
+    val pruner = new ConsolidatedDisklessLogPruner(
+      rm, view, cp, defaultMaxBatchesPerRequest, mock(classOf[ConsolidatedDisklessLogPrunerMetrics]), scheduler)
+
+    // Tick 1: due immediately, hits batch cap -> reschedules for next tick.
+    pruner.run()
+    // Tick 2 (+500 ms): runs again immediately to drain remaining backlog.
+    time.sleep(500L)
+    pruner.run()
+    // Tick 3 (+500 ms): caught up -> waits for steady-state interval.
+    time.sleep(500L)
+    pruner.run()
+
+    verify(cp, times(2)).pruneDisklessLogs(any(), anyInt())
   }
 }

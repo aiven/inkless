@@ -211,6 +211,75 @@ class InklessMetadataViewTest {
   }
 
   @Test
+  def testGetConsolidatingDisklessLeaderTopicPartitionsFiltersByLeader(): Unit = {
+    val metadataCache = mock(classOf[KRaftMetadataCache])
+    val metadataView = new InklessMetadataView(metadataCache, null)
+    val consId = Uuid.randomUuid()
+    val pureDisklessId = Uuid.randomUuid()
+    val classicId = Uuid.randomUuid()
+
+    val delta = new MetadataDelta.Builder().setImage(MetadataImage.EMPTY).build()
+    delta.replay(new TopicRecord().setName("cons").setTopicId(consId))
+    delta.replay(new PartitionRecord()
+      .setTopicId(consId).setPartitionId(0)
+      .setReplicas(util.List.of(1, 2, 3)).setIsr(util.List.of(1, 2, 3))
+      .setDirectories(util.List.of(DirectoryId.UNASSIGNED, DirectoryId.UNASSIGNED, DirectoryId.UNASSIGNED))
+      .setLeader(1).setLeaderEpoch(1).setPartitionEpoch(1))
+    delta.replay(new PartitionRecord()
+      .setTopicId(consId).setPartitionId(1)
+      .setReplicas(util.List.of(1, 2, 3)).setIsr(util.List.of(1, 2, 3))
+      .setDirectories(util.List.of(DirectoryId.UNASSIGNED, DirectoryId.UNASSIGNED, DirectoryId.UNASSIGNED))
+      .setLeader(2).setLeaderEpoch(1).setPartitionEpoch(1))
+    delta.replay(new ConfigRecord()
+      .setResourceType(ConfigResource.Type.TOPIC.id()).setResourceName("cons")
+      .setName(TopicConfig.DISKLESS_ENABLE_CONFIG).setValue("true"))
+    delta.replay(new ConfigRecord()
+      .setResourceType(ConfigResource.Type.TOPIC.id()).setResourceName("cons")
+      .setName(TopicConfig.REMOTE_LOG_STORAGE_ENABLE_CONFIG).setValue("true"))
+
+    delta.replay(new TopicRecord().setName("pure-diskless").setTopicId(pureDisklessId))
+    delta.replay(new PartitionRecord()
+      .setTopicId(pureDisklessId).setPartitionId(0)
+      .setReplicas(util.List.of(1, 2, 3)).setIsr(util.List.of(1, 2, 3))
+      .setDirectories(util.List.of(DirectoryId.UNASSIGNED, DirectoryId.UNASSIGNED, DirectoryId.UNASSIGNED))
+      .setLeader(1).setLeaderEpoch(1).setPartitionEpoch(1))
+    delta.replay(new ConfigRecord()
+      .setResourceType(ConfigResource.Type.TOPIC.id()).setResourceName("pure-diskless")
+      .setName(TopicConfig.DISKLESS_ENABLE_CONFIG).setValue("true"))
+
+    delta.replay(new TopicRecord().setName("classic").setTopicId(classicId))
+    delta.replay(new PartitionRecord()
+      .setTopicId(classicId).setPartitionId(0)
+      .setReplicas(util.List.of(1, 2, 3)).setIsr(util.List.of(1, 2, 3))
+      .setDirectories(util.List.of(DirectoryId.UNASSIGNED, DirectoryId.UNASSIGNED, DirectoryId.UNASSIGNED))
+      .setLeader(1).setLeaderEpoch(1).setPartitionEpoch(1))
+
+    val image = delta.apply(MetadataProvenance.EMPTY)
+    when(metadataCache.currentImage()).thenReturn(image)
+
+    assertEquals(
+      util.Set.of(new TopicIdPartition(consId, 0, "cons")),
+      metadataView.getConsolidatingDisklessLeaderTopicPartitions(1))
+    assertEquals(
+      util.Set.of(new TopicIdPartition(consId, 1, "cons")),
+      metadataView.getConsolidatingDisklessLeaderTopicPartitions(2))
+    assertTrue(metadataView.getConsolidatingDisklessLeaderTopicPartitions(3).isEmpty)
+
+    // The scan skips deleted topics that still have config overrides but no entry in TopicsImage.
+    val configOnlyDelta = new MetadataDelta.Builder().setImage(image).build()
+    configOnlyDelta.replay(new ConfigRecord()
+      .setResourceType(ConfigResource.Type.TOPIC.id()).setResourceName("deleted-cons")
+      .setName(TopicConfig.DISKLESS_ENABLE_CONFIG).setValue("true"))
+    configOnlyDelta.replay(new ConfigRecord()
+      .setResourceType(ConfigResource.Type.TOPIC.id()).setResourceName("deleted-cons")
+      .setName(TopicConfig.REMOTE_LOG_STORAGE_ENABLE_CONFIG).setValue("true"))
+    when(metadataCache.currentImage()).thenReturn(configOnlyDelta.apply(MetadataProvenance.EMPTY))
+    assertEquals(
+      util.Set.of(new TopicIdPartition(consId, 0, "cons")),
+      metadataView.getConsolidatingDisklessLeaderTopicPartitions(1))
+  }
+
+  @Test
   def testGetDisklessTopicPartitionsReadOneImageForAllTopics(): Unit = {
     val metadataCache = mock(classOf[KRaftMetadataCache])
     val metadataView = new InklessMetadataView(metadataCache, null)
@@ -227,59 +296,6 @@ class InklessMetadataViewTest {
       metadataView.getDisklessTopicPartitions)
     verify(metadataCache, times(1)).currentImage()
     verifyNoMoreInteractions(metadataCache)
-  }
-
-  @Test
-  def testGetConsolidatingDisklessTopicPartitionsEmptyWhenNoTopics(): Unit = {
-    val metadataCache = mock(classOf[KRaftMetadataCache])
-    val metadataView = new InklessMetadataView(metadataCache, null)
-    stubTopicConfigs(metadataCache, configs = Map.empty)
-    assertTrue(metadataView.getConsolidatingDisklessTopicPartitions.isEmpty)
-  }
-
-  @Test
-  def testGetConsolidatingDisklessTopicPartitionsExcludesTopicsThatAreNotConsolidating(): Unit = {
-    val metadataCache = mock(classOf[KRaftMetadataCache])
-    val metadataView = new InklessMetadataView(metadataCache, null)
-    stubTopicConfigs(metadataCache,
-      configs = Map(
-        "diskless-only" -> createTopicProps(diskless = Some("true")),
-        "remote-only" -> createTopicProps(remoteStorageEnable = Some("true"))),
-      topics = Map(
-        "plain" -> (Uuid.randomUuid(), 1),
-        "diskless-only" -> (Uuid.randomUuid(), 1),
-        "remote-only" -> (Uuid.randomUuid(), 1)))
-
-    assertTrue(metadataView.getConsolidatingDisklessTopicPartitions.isEmpty)
-  }
-
-  @Test
-  def testGetConsolidatingDisklessTopicPartitionsReturnsTopicIdPartitionPerPartition(): Unit = {
-    val metadataCache = mock(classOf[KRaftMetadataCache])
-    val metadataView = new InklessMetadataView(metadataCache, null)
-    val uuidA = Uuid.randomUuid()
-    val uuidB = Uuid.randomUuid()
-    val consolidatingProps = createTopicProps(diskless = Some("true"), remoteStorageEnable = Some("true"))
-    stubTopicConfigs(metadataCache,
-      configs = Map("topic-a" -> consolidatingProps, "topic-b" -> consolidatingProps),
-      topics = Map("topic-a" -> (uuidA, 2), "topic-b" -> (uuidB, 1)))
-
-    val result = metadataView.getConsolidatingDisklessTopicPartitions
-
-    assertEquals(3, result.size)
-    assertTrue(result.contains(new TopicIdPartition(uuidA, 0, "topic-a")))
-    assertTrue(result.contains(new TopicIdPartition(uuidA, 1, "topic-a")))
-    assertTrue(result.contains(new TopicIdPartition(uuidB, 0, "topic-b")))
-  }
-
-  @Test
-  def testGetConsolidatingDisklessTopicPartitionsListsTopicsFromImageNotFromConfigs(): Unit = {
-    val metadataCache = mock(classOf[KRaftMetadataCache])
-    val metadataView = new InklessMetadataView(metadataCache, null)
-    stubTopicConfigs(metadataCache,
-      configs = Map("deleted" -> createTopicProps(diskless = Some("true"), remoteStorageEnable = Some("true"))))
-
-    assertTrue(metadataView.getConsolidatingDisklessTopicPartitions.isEmpty)
   }
 
   @Test

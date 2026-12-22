@@ -86,6 +86,7 @@ import java.io.{ByteArrayInputStream, File, IOException}
 import java.net.InetAddress
 import java.nio.ByteBuffer
 import java.nio.charset.StandardCharsets
+import java.time.Duration
 import java.util
 import java.util.{Collections, Optional, OptionalInt, OptionalLong, Properties}
 import java.util.concurrent.{CompletableFuture, ConcurrentHashMap, CountDownLatch, TimeUnit}
@@ -9486,7 +9487,7 @@ class ReplicaManagerInklessTest {
         when(replicaManager.inklessMetadataView().getClassicToDisklessStartOffset(tp)).thenReturn(sealOffset)
         when(replicaManager.inklessMetadataView().isClassicPrefixInRemoteStorage(tp)).thenReturn(true)
         when(replicaManager.inklessMetadataView().getLastClassicLeaderEpoch(tp)).thenReturn(lastClassicLeaderEpoch)
-        when(replicaManager.inklessMetadataView().getConsolidatingDisklessTopicPartitions)
+        when(replicaManager.inklessMetadataView().getConsolidatingDisklessLeaderTopicPartitions(brokerId))
           .thenReturn(util.Set.of(new TopicIdPartition(topicId, tp)))
 
         val delta = new TopicsDelta(TopicsImage.EMPTY)
@@ -9517,7 +9518,7 @@ class ReplicaManagerInklessTest {
 
         val controlPlane = mock(classOf[ControlPlane])
         new ConsolidatedDisklessLogPruner(replicaManager, replicaManager.inklessMetadataView(), controlPlane, 100,
-          mock(classOf[ConsolidatedDisklessLogPrunerMetrics])).run()
+          mock(classOf[ConsolidatedDisklessLogPrunerMetrics]), time, Duration.ofMillis(1L)).run()
         if (recreated) {
           verify(controlPlane, never()).pruneDisklessLogs(any(), anyInt())
         } else {

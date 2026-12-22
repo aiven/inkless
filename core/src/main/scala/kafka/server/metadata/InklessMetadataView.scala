@@ -81,8 +81,11 @@ class InklessMetadataView(val metadataCache: KRaftMetadataCache, val defaultConf
   override def getDisklessTopicPartitions: util.Set[TopicIdPartition] =
     topicPartitions(isDiskless)
 
-  override def getConsolidatingDisklessTopicPartitions: util.Set[TopicIdPartition] =
-    topicPartitions(isConsolidating)
+  /**
+   * Returns consolidating diskless partitions led by the given broker from one metadata snapshot.
+   */
+  def getConsolidatingDisklessLeaderTopicPartitions(brokerId: Int): util.Set[TopicIdPartition] =
+    topicPartitions(isConsolidating, _.leader == brokerId)
 
   /**
    * Returns the number of diskless partitions whose replicas include the given broker.
@@ -97,12 +100,16 @@ class InklessMetadataView(val metadataCache: KRaftMetadataCache, val defaultConf
 
   // Reads the topics, their configs, and their partitions from one image:
   // a topic that a later image deletes can't fail the scan.
-  private def topicPartitions(filter: util.Map[String, String] => Boolean): util.Set[TopicIdPartition] = {
+  private def topicPartitions(
+    topicFilter: util.Map[String, String] => Boolean,
+    partitionFilter: PartitionRegistration => Boolean = _ => true
+  ): util.Set[TopicIdPartition] = {
     val image = metadataCache.currentImage()
     image.topics().topicsByName().values().stream()
-      .filter(topic => filter(topicOverrides(image, topic.name())))
-      .flatMap(topic => topic.partitions().keySet().stream()
-        .map[TopicIdPartition](p => new TopicIdPartition(topic.id(), p.intValue(), topic.name())))
+      .filter(topic => topicFilter(topicOverrides(image, topic.name())))
+      .flatMap(topic => topic.partitions().entrySet().stream()
+        .filter(entry => partitionFilter(entry.getValue))
+        .map[TopicIdPartition](entry => new TopicIdPartition(topic.id(), entry.getKey.intValue(), topic.name())))
       .collect(Collectors.toSet[TopicIdPartition]())
   }
 
