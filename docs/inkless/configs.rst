@@ -372,6 +372,22 @@ Under ``inkless.control.plane.``
   * Default: true
   * Importance: medium
 
+``commit.circuit.breaker.failure.threshold``
+  Number of consecutive connectivity or timeout failures on file commits before the commit circuit breaker opens. While it is open, the broker refuses diskless produce requests before buffering or uploading them, so a database that is down doesn't leave uploaded objects that no commit references. 0 disables the breaker.
+
+  * Type: int
+  * Default: 3
+  * Valid Values: [0,...]
+  * Importance: medium
+
+``commit.circuit.breaker.probe.interval.ms``
+  Delay in milliseconds between background SELECT 1 probes against the write database while the commit circuit breaker is open. The first successful probe closes the breaker, so this bounds how long produce requests stay refused after the database recovers.
+
+  * Type: long
+  * Default: 1000 (1 second)
+  * Valid Values: [100,...]
+  * Importance: medium
+
 ``connection.pool.timeout.ms``
   Maximum time in milliseconds to wait for a PostgreSQL connection from the pool.
 
