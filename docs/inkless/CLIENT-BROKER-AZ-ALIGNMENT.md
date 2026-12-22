@@ -12,18 +12,18 @@ This document describes how Inkless enables **client rack awareness** to route c
 - ✅ Managed replicas support: real KRaft-managed replicas with rack-aware placement (via `diskless.managed.rf.enable`)
 - ⚠️ Non-standard approach, requires user awareness
 
-### Future State (KIP-1163)
+### Future State ([KIP-1163])
 
-- ⏳ KIP-1163: Adds `client.rack` to metadata requests (under discussion)
+- ⏳ [KIP-1163]: Adds `client.rack` to metadata requests (under discussion)
 - ⏳ Standard `client.rack` configuration for both producers and consumers
 - ⏳ Inkless will support both approaches for backward compatibility
 
 ### Migration
 
 - Phase 1: Use `client.id` pattern (now)
-- Phase 2: Support both mechanisms (when KIP-1163 is available)
+- Phase 2: Support both mechanisms (when [KIP-1163] is available)
 
-**Recommendation:** Start using `client.id=app,diskless_az=<rack>` pattern now for immediate cost savings. When KIP-1163 becomes available in Kafka clients, consider migrating to `client.rack` for a standard configuration.
+**Recommendation:** Start using `client.id=app,diskless_az=<rack>` pattern now for immediate cost savings. When [KIP-1163] becomes available in Kafka clients, consider migrating to `client.rack` for a standard configuration.
 
 ## Table of Contents
 
@@ -85,7 +85,7 @@ broker.rack=us-east-1a
 
 ### Consumer Rack Awareness (`client.rack`)
 
-Standard Kafka consumers support `client.rack` configuration for **follower fetching** (KIP-392):
+Standard Kafka consumers support `client.rack` configuration for **follower fetching** ([KIP-392]):
 
 ```properties
 # Consumer configuration
@@ -102,7 +102,7 @@ For **diskless topics**, Inkless extends rack awareness to both producers and co
 |-----------------------------|------------------------------------|---------------------------------------------------------|
 | Broker rack config          | `broker.rack`                      | `broker.rack` (same)                                   |
 | Consumer rack-aware fetch   | `client.rack` (follower fetching)  | `client.id` pattern (current) / `client.rack` (future) |
-| Producer rack-aware routing | `client.rack` (KIP-1123, approved) | `client.id` pattern (current) / `client.rack` (future) |
+| Producer rack-aware routing | `client.rack` ([KIP-1123], approved) | `client.id` pattern (current) / `client.rack` (future) |
 | Mechanism                   | Fetch from nearest replica         | Route to broker in same AZ                             |
 
 **Key difference**: In classic Kafka, rack awareness helps consumers fetch from nearby *replicas*. In Inkless, client rack awareness routes requests to nearby *brokers* since any broker can serve any diskless partition (data is in object storage).
@@ -270,13 +270,13 @@ The legacy RF=1 hashing applies only to untiered topics. A consolidating topic, 
 
 ---
 
-## Future Implementation (KIP-1163)
+## Future Implementation ([KIP-1163])
 
 [KIP-1163: Diskless Core](https://cwiki.apache.org/confluence/display/KAFKA/KIP-1163%3A+Diskless+Core) is currently **under discussion**.
 
 This KIP adds the `RackId` field to MetadataRequest and DescribeTopicPartitionsRequest, allowing clients to communicate their rack to brokers via the Kafka protocol. This enables brokers to return rack-aware metadata for diskless topics, directing clients to brokers in their local AZ.
 
-**Note**: While [KIP-1123](https://cwiki.apache.org/confluence/display/KAFKA/KIP-1123%3A+Rack-aware+partitioning+for+Kafka+Producer) adds `client.rack` to the producer configuration, it only uses this for partition selection (choosing which partition to send keyless records to). KIP-1163 is required to transmit the rack information in metadata requests, which is what Inkless needs for AZ-aware broker routing.
+**Note**: While [KIP-1123](https://cwiki.apache.org/confluence/display/KAFKA/KIP-1123%3A+Rack-aware+partitioning+for+Kafka+Producer) adds `client.rack` to the producer configuration, it only uses this for partition selection (choosing which partition to send keyless records to). [KIP-1163] is required to transmit the rack information in metadata requests, which is what Inkless needs for AZ-aware broker routing.
 
 ### Configuration
 
@@ -302,7 +302,7 @@ client.rack=us-east-1a
 
 ### Differences from Current Implementation
 
-| Aspect                 | Current (client.id pattern)            | Future (KIP-1163)                   |
+| Aspect                 | Current (client.id pattern)            | Future ([KIP-1163])                   |
 |------------------------|----------------------------------------|-------------------------------------|
 | Configuration          | `client.id=app,diskless_az=us-east-1a` | `client.rack=us-east-1a`            |
 | Protocol support       | Extracted from client.id string        | Native `RackId` in MetadataRequest  |
@@ -339,7 +339,7 @@ This approach works with any Kafka client version and requires no protocol chang
 
 ### Phase 2: Dual Support (Future)
 
-**Status:** Planned for when KIP-1163 is available in Kafka clients
+**Status:** Planned for when [KIP-1163] is available in Kafka clients
 
 **Action:** Support both mechanisms simultaneously
 
@@ -352,7 +352,7 @@ client.rack=us-east-1a
 ```
 
 **Behavior:**
-- If `client.rack` is set and transmitted via MetadataRequest (KIP-1163), use it (preferred)
+- If `client.rack` is set and transmitted via MetadataRequest ([KIP-1163]), use it (preferred)
 - If only `client.id` pattern is detected, use current mechanism
 - If both are set, `client.rack` takes precedence
 
@@ -361,7 +361,7 @@ client.rack=us-east-1a
 - Allows mixed deployments with clients on different Kafka versions
 - Provides flexibility for environments where client upgrades are constrained
 
-**Timeline:** When KIP-1163 is released in Apache Kafka
+**Timeline:** When [KIP-1163] is released in Apache Kafka
 
 ---
 
@@ -558,3 +558,7 @@ bin/kafka-console-producer.sh \
 - [Architecture](./ARCHITECTURE.md) - Caching and rack topology
 - [Performance](./PERFORMANCE.md) - Performance tuning with client rack awareness
 - [FAQ](./FAQ.md) - Common questions about client rack awareness
+
+[KIP-1163]: https://cwiki.apache.org/confluence/display/KAFKA/KIP-1163%3A+Diskless+Core
+[KIP-392]: https://cwiki.apache.org/confluence/display/KAFKA/KIP-392%3A+Allow+consumers+to+fetch+from+closest+replica
+[KIP-1123]: https://cwiki.apache.org/confluence/display/KAFKA/KIP-1123%3A+Rack-aware+partitioning+for+Kafka+Producer

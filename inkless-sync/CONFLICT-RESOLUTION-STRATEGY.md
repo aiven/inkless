@@ -22,12 +22,12 @@ Files that are 100% inkless-specific and don't exist in upstream:
 
 | File | Resolution |
 |------|------------|
-| `gradle.properties` | Keep inkless version string, accept upstream dependency versions |
-| `build.gradle` | Keep inkless module config (`:storage:inkless`), accept upstream plugin versions |
-| `gradle/dependencies.gradle` | Add inkless dependencies (assertj, testcontainers) to upstream |
-| `settings.gradle` | Verify `storage:inkless` module is included |
-| `tests/kafkatest/__init__.py` | `__version__` must be PEP 440 (https://peps.python.org/pep-0440/) compliant: use `{X.Y.Z}.dev0+inkless` for `-SNAPSHOT`, otherwise `{X.Y.Z}+inkless`; never a bare `.inkless`/`-inkless` suffix |
-| `tests/kafkatest/version.py`, `committer-tools/kafka-merge-pr.py`, `streams/quickstart/*.pom` | Must match `gradle.properties` exactly (for example `4.3.0-inkless-SNAPSHOT`); the `:verifyVersionConsistency` Gradle task enforces this |
+| [`gradle.properties`] | Keep inkless version string, accept upstream dependency versions |
+| [`build.gradle`] | Keep inkless module config (`:storage:inkless`), accept upstream plugin versions |
+| [`gradle/dependencies.gradle`] | Add inkless dependencies (assertj, testcontainers) to upstream |
+| [`settings.gradle`] | Verify `storage:inkless` module is included |
+| [`tests/kafkatest/__init__.py`] | `__version__` must be PEP 440 (https://peps.python.org/pep-0440/) compliant: use `{X.Y.Z}.dev0+inkless` for `-SNAPSHOT`, otherwise `{X.Y.Z}+inkless`; never a bare `.inkless`/`-inkless` suffix |
+| [`tests/kafkatest/version.py`], [`committer-tools/kafka-merge-pr.py`], `streams/quickstart/*.pom` | Must match [`gradle.properties`] exactly (for example `4.3.0-inkless-SNAPSHOT`); the `:verifyVersionConsistency` Gradle task enforces this |
 
 **Resolution**: Manual review required - merge both sets of changes.
 
@@ -307,3 +307,11 @@ A sync is successful when:
 - [ ] Inkless-specific tests pass
 - [ ] No regressions in existing functionality
 - [ ] Compared with previous sync branch for unexpected differences
+
+[`gradle.properties`]: ../gradle.properties
+[`build.gradle`]: ../build.gradle
+[`gradle/dependencies.gradle`]: ../gradle/dependencies.gradle
+[`settings.gradle`]: ../settings.gradle
+[`tests/kafkatest/__init__.py`]: ../tests/kafkatest/__init__.py
+[`tests/kafkatest/version.py`]: ../tests/kafkatest/version.py
+[`committer-tools/kafka-merge-pr.py`]: ../committer-tools/kafka-merge-pr.py
