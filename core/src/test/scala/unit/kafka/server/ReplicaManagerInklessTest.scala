@@ -5110,6 +5110,42 @@ class ReplicaManagerInklessTest {
     }
   }
 
+  // The offset is deleted, so the consumer must reset. A retry does not help.
+  @Test
+  def testFetchConsolidatingWithNoLocalLogBelowCrossTierEarliestStaysOutOfRange(): Unit = {
+    val fetchHandlerCtor = mockFetchHandler(Map.empty)
+    val replicaManager = spy(createReplicaManager(
+      List(disklessTopicPartition.topic()),
+      disklessManagedReplicasEnabled = true,
+      disklessRemoteStorageConsolidationEnabled = true,
+      consolidatingDisklessTopics = Set(disklessTopicPartition.topic()),
+    ))
+    try {
+      when(replicaManager.inklessMetadataView().getClassicToDisklessStartOffset(disklessTopicPartition.topicPartition()))
+        .thenReturn(100L)
+      stubConsolidatingPartitionWithoutLocalLog(replicaManager)
+      doReturn(OptionalLong.of(30L)).when(replicaManager).crossTierEarliestOffset(disklessTopicPartition.topicPartition())
+
+      val fetchParams = new FetchParams(-1, -1L, 0L, 1, 1024, FetchIsolation.HIGH_WATERMARK, Optional.empty())
+      val fetchInfos = Seq(
+        disklessTopicPartition -> new PartitionData(disklessTopicPartition.topicId(), 10L, 0L, 1024, Optional.empty())
+      )
+
+      @volatile var responseData: Map[TopicIdPartition, FetchPartitionData] = null
+      val deferredBefore = yammerMeterCount("ConsolidationDeferredPrefixFetchRate")
+      replicaManager.fetchMessages(fetchParams, fetchInfos, QuotaFactory.UNBOUNDED_QUOTA,
+        response => responseData = response.toMap)
+
+      waitForFetchResponse(responseData)
+      assertEquals(Errors.OFFSET_OUT_OF_RANGE, responseData(disklessTopicPartition).error)
+      assertEquals(deferredBefore, yammerMeterCount("ConsolidationDeferredPrefixFetchRate"))
+      verify(fetchHandlerCtor.constructed().get(0), never()).handle(any(), any())
+    } finally {
+      replicaManager.shutdown(checkpointHW = false)
+      fetchHandlerCtor.close()
+    }
+  }
+
   @Test
   def testFetchConsolidatingMetadataButConsolidationDisabledUsesClassicStartOffsetRule(): Unit = {
     val fetchHandlerCtor = mockFetchHandler(Map.empty)
