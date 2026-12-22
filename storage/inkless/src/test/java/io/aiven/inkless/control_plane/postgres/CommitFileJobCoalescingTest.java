@@ -33,11 +33,14 @@ import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.TestInfo;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.testcontainers.junit.jupiter.Container;
 import org.testcontainers.junit.jupiter.Testcontainers;
 
 import java.sql.Connection;
 import java.sql.SQLException;
+import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.List;
 import java.util.Set;
@@ -219,6 +222,33 @@ class CommitFileJobCoalescingTest {
         assertThat(producerStateCount(TOPIC_ID_1, 0)).isEqualTo(3L);
     }
 
+    @ParameterizedTest
+    @ValueSource(booleans = {true, false})
+    void newEpochDeletesFullWindowOfOlderEpochRows(final boolean coalesce) {
+        final List<CommitBatchRequest> epoch3Requests = new ArrayList<>();
+        epoch3Requests.add(CommitBatchRequest.idempotent(0, T0P1, 0, 10, 0, 4, 100, TimestampType.CREATE_TIME, 7L, (short) 2, 0, 4));
+        epoch3Requests.add(CommitBatchRequest.idempotent(0, T0P0, 10, 10, 0, 4, 100, TimestampType.CREATE_TIME, 8L, (short) 1, 0, 4));
+        for (int i = 0; i < 6; i++) {
+            epoch3Requests.add(CommitBatchRequest.idempotent(0, T0P0, 20 + i * 10, 10, 0, 4, 100, TimestampType.CREATE_TIME, 7L, (short) 3, i * 5, i * 5 + 4));
+        }
+        commit("epoch3", coalesce, epoch3Requests);
+        assertThat(producerStateEpochs(TOPIC_ID_0, 0, 7L)).containsExactly((short) 3, (short) 3, (short) 3, (short) 3, (short) 3);
+
+        final List<CommitBatchResponse> responses = commit("epoch4", coalesce, List.of(
+            CommitBatchRequest.idempotent(0, T0P0, 0, 10, 0, 4, 100, TimestampType.CREATE_TIME, 7L, (short) 4, 0, 4)
+        ));
+        assertThat(responses).extracting(CommitBatchResponse::errors).containsExactly(Errors.NONE);
+        assertThat(producerStateEpochs(TOPIC_ID_0, 0, 7L)).containsExactly((short) 4);
+        assertThat(producerStateEpochs(TOPIC_ID_0, 0, 8L)).containsExactly((short) 1);
+        assertThat(producerStateEpochs(TOPIC_ID_0, 1, 7L)).containsExactly((short) 2);
+
+        final List<CommitBatchResponse> otherResponses = commit("others", coalesce, List.of(
+            CommitBatchRequest.idempotent(0, T0P1, 0, 10, 0, 4, 100, TimestampType.CREATE_TIME, 7L, (short) 2, 5, 9),
+            CommitBatchRequest.idempotent(0, T0P0, 10, 10, 0, 4, 100, TimestampType.CREATE_TIME, 8L, (short) 1, 5, 9)
+        ));
+        assertThat(otherResponses).extracting(CommitBatchResponse::errors).containsExactly(Errors.NONE, Errors.NONE);
+    }
+
     @Test
     void duplicateBatchBreaksRunAndIsNotWritten() {
         // Seed producer 7: seq [0..4],[5..9].
@@ -373,6 +403,21 @@ class CommitFileJobCoalescingTest {
                 .where(PRODUCER_STATE.TOPIC_ID.eq(topicId))
                 .and(PRODUCER_STATE.PARTITION.eq(partition))
                 .fetchOne(0, long.class);
+        } catch (final SQLException e) {
+            throw new RuntimeException(e);
+        }
+    }
+
+    private List<Short> producerStateEpochs(final Uuid topicId, final int partition, final long producerId) {
+        try (Connection connection = pgContainer.getDataSource().getConnection()) {
+            final DSLContext ctx = DSL.using(connection, SQLDialect.POSTGRES);
+            return ctx.select(PRODUCER_STATE.PRODUCER_EPOCH)
+                .from(PRODUCER_STATE)
+                .where(PRODUCER_STATE.TOPIC_ID.eq(topicId))
+                .and(PRODUCER_STATE.PARTITION.eq(partition))
+                .and(PRODUCER_STATE.PRODUCER_ID.eq(producerId))
+                .orderBy(PRODUCER_STATE.ROW_ID)
+                .fetchInto(Short.class);
         } catch (final SQLException e) {
             throw new RuntimeException(e);
         }

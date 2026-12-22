@@ -2477,6 +2477,42 @@ public abstract class AbstractControlPlaneTest {
             .containsExactly(GetLogInfoResponse.success(0, 10, 0, batchSize));
     }
 
+    @Test
+    void testNewEpochDropsOlderEpochProducerState() {
+        final int batchSize = (int) FILE_SIZE;
+        final long timestamp = time.milliseconds();
+        commitEpoch3Sequences0To9();
+
+        final CommitBatchRequest request0 = CommitBatchRequest.idempotent(0, EXISTING_TOPIC_1_ID_PARTITION_0, 1, batchSize, 0, 4, timestamp, TimestampType.CREATE_TIME, 1L, (short) 4, 0, 4);
+        final CommitBatchRequest request1 = CommitBatchRequest.idempotent(0, EXISTING_TOPIC_1_ID_PARTITION_0, 2, batchSize, 0, 4, timestamp, TimestampType.CREATE_TIME, 1L, (short) 4, 5, 9);
+        assertThat(controlPlane.commitFile("b", ObjectFormat.WRITE_AHEAD_MULTI_SEGMENT, BROKER_ID, FILE_SIZE, List.of(request0, request1)))
+            .extracting(CommitBatchResponse::errors)
+            .containsExactly(Errors.NONE, Errors.NONE);
+
+        assertThat(controlPlane.getProducerState(List.of(new GetProducerStateRequest(EXISTING_TOPIC_1_ID, 0))))
+            .containsExactly(GetProducerStateResponse.success(List.of(
+                new GetProducerStateResponse.ProducerStateEntry(1L, (short) 4, 0, 4, 10, timestamp),
+                new GetProducerStateResponse.ProducerStateEntry(1L, (short) 4, 5, 9, 15, timestamp)
+            )));
+    }
+
+    @Test
+    void testRejectedNewEpochKeepsOlderEpochProducerState() {
+        final int batchSize = (int) FILE_SIZE;
+        final long timestamp = time.milliseconds();
+        commitEpoch3Sequences0To9();
+
+        final CommitBatchRequest rejectedRequest = CommitBatchRequest.idempotent(0, EXISTING_TOPIC_1_ID_PARTITION_0, 1, batchSize, 0, 4, timestamp, TimestampType.CREATE_TIME, 1L, (short) 4, 5, 9);
+        assertThat(controlPlane.commitFile("b", ObjectFormat.WRITE_AHEAD_MULTI_SEGMENT, BROKER_ID, FILE_SIZE, List.of(rejectedRequest)))
+            .extracting(CommitBatchResponse::errors)
+            .containsExactly(Errors.OUT_OF_ORDER_SEQUENCE_NUMBER);
+
+        assertThat(controlPlane.getProducerState(List.of(new GetProducerStateRequest(EXISTING_TOPIC_1_ID, 0))))
+            .containsExactly(GetProducerStateResponse.success(List.of(
+                new GetProducerStateResponse.ProducerStateEntry(1L, (short) 3, 0, 9, 0, timestamp)
+            )));
+    }
+
     @ParameterizedTest
     // 15 is the first sequence number for the second batch
     @CsvSource({
