@@ -277,6 +277,12 @@ public class PostgresControlPlane extends AbstractControlPlane {
         final int uploaderBrokerId,
         final long fileSize,
         final Stream<CommitBatchRequest> requests) {
+        final List<CommitBatchRequest> requestList = requests.toList();
+        // Short-circuit before the breaker: CommitFileJob skips the database for an empty list,
+        // so a success here would reset the failure count without proving the database answers.
+        if (requestList.isEmpty()) {
+            return Collections.emptyIterator();
+        }
         if (commitCircuitBreaker != null && commitCircuitBreaker.isOpen()) {
             // The request never reaches the database, so no row can reference this object. The
             // unavailable exception tells the caller that it can delete the object directly,
@@ -286,7 +292,7 @@ public class PostgresControlPlane extends AbstractControlPlane {
         }
         final CommitFileJob job = new CommitFileJob(
             time, writeJooqCtx, // use specific write context when committing files
-            objectKey, format, uploaderBrokerId, fileSize, requests.toList(),
+            objectKey, format, uploaderBrokerId, fileSize, requestList,
             controlPlaneConfig.batchCoalescingEnabled(),
             pgMetrics::onCommitFileCompleted);
         if (commitCircuitBreaker == null) {

@@ -59,6 +59,8 @@ class PostgresControlPlaneCommitCircuitBreakerTest {
     private static final String TOPIC = "commit-circuit-topic";
     private static final Uuid TOPIC_ID = new Uuid(303, 404);
     private static final TopicIdPartition TP0 = new TopicIdPartition(TOPIC_ID, 0, TOPIC);
+    // AbstractControlPlane filters out batches for the zero topic ID before they reach the database.
+    private static final TopicIdPartition UNKNOWN_TP = new TopicIdPartition(Uuid.ZERO_UUID, 0, "unknown");
 
     @Container
     static InklessPostgreSQLContainer pgContainer = PostgreSQLTestContainer.container();
@@ -102,6 +104,10 @@ class PostgresControlPlaneCommitCircuitBreakerTest {
             .isNotInstanceOf(ControlPlaneUnavailableException.class);
         assertThat(controlPlane.isCommitCircuitOpen()).isFalse();
 
+        // A file with no valid batches never reaches the database, so it must not reset the
+        // failure count: the next failure still trips the breaker.
+        assertThat(commit("obj-unknown-1", UNKNOWN_TP, 0, 9).errors()).isEqualTo(Errors.UNKNOWN_TOPIC_OR_PARTITION);
+
         assertThatThrownBy(() -> commit("obj-2", 10, 19))
             .isNotInstanceOf(ControlPlaneUnavailableException.class);
         assertThat(controlPlane.isCommitCircuitOpen()).isTrue();
@@ -112,6 +118,7 @@ class PostgresControlPlaneCommitCircuitBreakerTest {
         assertThatThrownBy(() -> commit("obj-3", 10, 19))
             .isInstanceOf(ControlPlaneUnavailableException.class)
             .hasMessageContaining("commit circuit breaker is open");
+        assertThat(commit("obj-unknown-2", UNKNOWN_TP, 0, 9).errors()).isEqualTo(Errors.UNKNOWN_TOPIC_OR_PARTITION);
 
         writeProxy.start();
         await().atMost(10, TimeUnit.SECONDS).until(() -> !controlPlane.isCommitCircuitOpen());
@@ -160,13 +167,22 @@ class PostgresControlPlaneCommitCircuitBreakerTest {
     }
 
     private CommitBatchResponse commit(final String objectKey, final long baseOffset, final long lastOffset) {
+        return commit(objectKey, TP0, baseOffset, lastOffset);
+    }
+
+    private CommitBatchResponse commit(
+        final String objectKey,
+        final TopicIdPartition topicIdPartition,
+        final long baseOffset,
+        final long lastOffset
+    ) {
         final List<CommitBatchResponse> responses = controlPlane.commitFile(
             objectKey,
             ObjectFormat.WRITE_AHEAD_MULTI_SEGMENT,
             BROKER_ID,
             1024L,
             List.of(CommitBatchRequest.of(
-                0, TP0, 0, 256, baseOffset, lastOffset, 1_000L, TimestampType.CREATE_TIME
+                0, topicIdPartition, 0, 256, baseOffset, lastOffset, 1_000L, TimestampType.CREATE_TIME
             ))
         );
         return responses.get(0);
