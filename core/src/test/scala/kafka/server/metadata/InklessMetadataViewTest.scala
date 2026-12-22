@@ -18,12 +18,15 @@
 
 package kafka.server.metadata
 
+import io.aiven.inkless.delete.{FileCleanerMetrics, TopicPurgerMetrics}
 import org.apache.kafka.common.config.{ConfigResource, TopicConfig}
 import org.apache.kafka.common.{DirectoryId, TopicIdPartition, TopicPartition, Uuid}
-import org.apache.kafka.common.utils.LogCaptureAppender
-import org.apache.kafka.common.metadata.{ConfigRecord, PartitionChangeRecord, PartitionRecord, TopicRecord}
+import org.apache.kafka.common.utils.{LogCaptureAppender, MockTime}
+import org.apache.kafka.common.metadata.{ConfigRecord, PartitionChangeRecord, PartitionRecord, RegisterBrokerRecord, TopicRecord}
 import org.apache.kafka.image.{MetadataDelta, MetadataImage, MetadataProvenance, TopicImage, TopicsDelta, TopicsImage}
 import org.apache.kafka.metadata.{InitDisklessLogFields, KRaftMetadataCache, LeaderRecoveryState, PartitionRegistration}
+import org.apache.kafka.server.metrics.{KafkaMetricsGroup, KafkaYammerMetrics}
+import com.yammer.metrics.core.Gauge
 import org.apache.logging.log4j.Level
 import org.junit.jupiter.api.{BeforeEach, Nested, Test}
 import org.junit.jupiter.api.Assertions._
@@ -208,6 +211,97 @@ class InklessMetadataViewTest {
     assertTrue(metadataView.isDisklessTopic("consolidating"))
     assertTrue(metadataView.isRemoteStorageEnabled("consolidating"))
     verify(metadataCache, never()).topicConfig(anyString())
+  }
+
+  @Test
+  def testIsClusterMaintenanceBrokerSelectsLowestActiveUnfencedBroker(): Unit = {
+    val metadataCache = mock(classOf[KRaftMetadataCache])
+    val metadataView = new InklessMetadataView(metadataCache, null)
+
+    // Empty cluster returns false.
+    when(metadataCache.currentImage()).thenReturn(MetadataImage.EMPTY)
+    assertFalse(metadataView.isClusterMaintenanceBroker(1))
+
+    // Lowest unfenced broker not in controlled shutdown wins (broker 1 fenced, broker 2 shutting down -> broker 3).
+    val delta = new MetadataDelta.Builder().setImage(MetadataImage.EMPTY).build()
+    delta.replay(new RegisterBrokerRecord()
+      .setBrokerId(1).setIncarnationId(Uuid.randomUuid()).setFenced(true).setInControlledShutdown(false))
+    delta.replay(new RegisterBrokerRecord()
+      .setBrokerId(2).setIncarnationId(Uuid.randomUuid()).setFenced(false).setInControlledShutdown(true))
+    delta.replay(new RegisterBrokerRecord()
+      .setBrokerId(3).setIncarnationId(Uuid.randomUuid()).setFenced(false).setInControlledShutdown(false))
+    delta.replay(new RegisterBrokerRecord()
+      .setBrokerId(4).setIncarnationId(Uuid.randomUuid()).setFenced(false).setInControlledShutdown(false))
+    when(metadataCache.currentImage()).thenReturn(delta.apply(MetadataProvenance.EMPTY))
+
+    assertFalse(metadataView.isClusterMaintenanceBroker(1))
+    assertFalse(metadataView.isClusterMaintenanceBroker(2))
+    assertTrue(metadataView.isClusterMaintenanceBroker(3))
+    assertFalse(metadataView.isClusterMaintenanceBroker(4))
+
+    // When every unfenced broker is in controlled shutdown, fall back to the lowest unfenced ID.
+    val allShuttingDown = new MetadataDelta.Builder().setImage(MetadataImage.EMPTY).build()
+    allShuttingDown.replay(new RegisterBrokerRecord()
+      .setBrokerId(1).setIncarnationId(Uuid.randomUuid()).setFenced(true).setInControlledShutdown(false))
+    allShuttingDown.replay(new RegisterBrokerRecord()
+      .setBrokerId(2).setIncarnationId(Uuid.randomUuid()).setFenced(false).setInControlledShutdown(true))
+    allShuttingDown.replay(new RegisterBrokerRecord()
+      .setBrokerId(3).setIncarnationId(Uuid.randomUuid()).setFenced(false).setInControlledShutdown(true))
+    when(metadataCache.currentImage()).thenReturn(allShuttingDown.apply(MetadataProvenance.EMPTY))
+
+    assertFalse(metadataView.isClusterMaintenanceBroker(1))
+    assertTrue(metadataView.isClusterMaintenanceBroker(2))
+    assertFalse(metadataView.isClusterMaintenanceBroker(3))
+  }
+
+  @Test
+  def testMaintenanceActiveGaugesTrackBrokerFailoverAndRecovery(): Unit = {
+    val metadataCache = mock(classOf[KRaftMetadataCache])
+    val metadataView = new InklessMetadataView(metadataCache, null)
+    val time = new MockTime()
+
+    val twoBrokers = new MetadataDelta.Builder().setImage(MetadataImage.EMPTY).build()
+    twoBrokers.replay(new RegisterBrokerRecord()
+      .setBrokerId(1).setIncarnationId(Uuid.randomUuid()).setFenced(false).setInControlledShutdown(false))
+    twoBrokers.replay(new RegisterBrokerRecord()
+      .setBrokerId(2).setIncarnationId(Uuid.randomUuid()).setFenced(false).setInControlledShutdown(false))
+    when(metadataCache.currentImage()).thenReturn(twoBrokers.apply(MetadataProvenance.EMPTY))
+
+    // Clear any stale gauges from earlier tests before registering broker 2's gauges.
+    new FileCleanerMetrics(time).close()
+    new TopicPurgerMetrics(time).close()
+    val cleanerMetrics = new FileCleanerMetrics(time, () => metadataView.isClusterMaintenanceBroker(2))
+    val purgerMetrics = new TopicPurgerMetrics(time, () => metadataView.isClusterMaintenanceBroker(2))
+    try {
+      def gaugeValue(typeName: String, metricName: String): Int = {
+        val group = new KafkaMetricsGroup("io.aiven.inkless.delete", typeName)
+        KafkaYammerMetrics.defaultRegistry().allMetrics().get(group.metricName(metricName, util.Map.of()))
+          .asInstanceOf[Gauge[Int]].value()
+      }
+
+      // Broker 1 is alive and lowest, so broker 2 reports 0 on both gauges.
+      assertEquals(0, gaugeValue("FileCleaner", "FileCleanerActive"))
+      assertEquals(0, gaugeValue("TopicPurger", "TopicPurgerActive"))
+
+      // Broker 1 fences (or disappears): broker 2's gauges immediately report 1.
+      val broker1Gone = new MetadataDelta.Builder().setImage(MetadataImage.EMPTY).build()
+      broker1Gone.replay(new RegisterBrokerRecord()
+        .setBrokerId(1).setIncarnationId(Uuid.randomUuid()).setFenced(true).setInControlledShutdown(false))
+      broker1Gone.replay(new RegisterBrokerRecord()
+        .setBrokerId(2).setIncarnationId(Uuid.randomUuid()).setFenced(false).setInControlledShutdown(false))
+      when(metadataCache.currentImage()).thenReturn(broker1Gone.apply(MetadataProvenance.EMPTY))
+
+      assertEquals(1, gaugeValue("FileCleaner", "FileCleanerActive"))
+      assertEquals(1, gaugeValue("TopicPurger", "TopicPurgerActive"))
+
+      // Broker 1 returns unfenced: broker 2's gauges drop back to 0.
+      when(metadataCache.currentImage()).thenReturn(twoBrokers.apply(MetadataProvenance.EMPTY))
+      assertEquals(0, gaugeValue("FileCleaner", "FileCleanerActive"))
+      assertEquals(0, gaugeValue("TopicPurger", "TopicPurgerActive"))
+    } finally {
+      cleanerMetrics.close()
+      purgerMetrics.close()
+    }
   }
 
   @Test

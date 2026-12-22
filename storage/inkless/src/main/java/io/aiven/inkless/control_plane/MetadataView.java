@@ -77,4 +77,14 @@ public interface MetadataView {
     Set<TopicIdPartition> getDisklessTopicPartitions();
 
     Set<TopicIdPartition> getConsolidatingDisklessTopicPartitions();
+
+    /**
+     * Checks whether the broker is the deterministic runner for cluster-wide background
+     * maintenance jobs (lowest unfenced broker ID, preferring brokers not in controlled shutdown).
+     *
+     * @return True if this broker is the elected maintenance runner; false otherwise.
+     */
+    default boolean isClusterMaintenanceBroker(int brokerId) {
+        return true;
+    }
 }

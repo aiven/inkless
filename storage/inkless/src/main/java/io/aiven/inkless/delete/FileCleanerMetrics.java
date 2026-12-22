@@ -21,6 +21,7 @@ import org.apache.kafka.common.MetricNameTemplate;
 import org.apache.kafka.common.utils.Time;
 import org.apache.kafka.server.metrics.KafkaMetricsGroup;
 
+import com.yammer.metrics.core.Gauge;
 import com.yammer.metrics.core.Histogram;
 
 import java.util.List;
@@ -28,6 +29,7 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.LongAdder;
+import java.util.function.BooleanSupplier;
 
 public class FileCleanerMetrics {
     private static final String GROUP = FileCleaner.class.getSimpleName();
@@ -42,14 +44,17 @@ public class FileCleanerMetrics {
     private static final String FILE_CLEANER_ERROR_RATE_DOC = "Total number of file cleaning errors";
     static final String FILE_CLEANER_FILES_FAILED_RATE = "FileCleanerFilesFailedRate";
     private static final String FILE_CLEANER_FILES_FAILED_RATE_DOC = "Total number of files the storage backend did "
-        + "not confirm deleted; they stay marked for deletion and are retried on a later cycle";
+        + "not confirm deleted; they stay marked for deletion for a later cycle";
     static final String LAST_SUCCESSFUL_FILE_CLEANUP_AGE_MS = "LastSuccessfulFileCleanupAgeMs";
     private static final String LAST_SUCCESSFUL_FILE_CLEANUP_AGE_MS_DOC = "Milliseconds since the last file cleaning "
         + "cycle completed without error, including cycles that found nothing to delete; -1 if no cycle has "
-        + "completed since startup";
+        + "completed since startup or this broker isn't the elected maintenance broker";
     static final String FILE_CLEANER_CYCLE_SATURATED_RATE = "FileCleanerCycleSaturatedRate";
     private static final String FILE_CLEANER_CYCLE_SATURATED_RATE_DOC = "Total number of file cleaning cycles that "
         + "hit file.cleaner.max.files.per.cycle, leaving files for the next cycle";
+    static final String FILE_CLEANER_ACTIVE = "FileCleanerActive";
+    private static final String FILE_CLEANER_ACTIVE_DOC = "1 if this broker is the elected maintenance broker for "
+        + "file cleaning; 0 otherwise";
 
     /**
      * This method returns a list of all the metric name templates for the FileCleanerMetrics class.
@@ -63,7 +68,8 @@ public class FileCleanerMetrics {
             new MetricNameTemplate(FILE_CLEANER_ERROR_RATE, GROUP, FILE_CLEANER_ERROR_RATE_DOC),
             new MetricNameTemplate(FILE_CLEANER_FILES_FAILED_RATE, GROUP, FILE_CLEANER_FILES_FAILED_RATE_DOC),
             new MetricNameTemplate(LAST_SUCCESSFUL_FILE_CLEANUP_AGE_MS, GROUP, LAST_SUCCESSFUL_FILE_CLEANUP_AGE_MS_DOC),
-            new MetricNameTemplate(FILE_CLEANER_CYCLE_SATURATED_RATE, GROUP, FILE_CLEANER_CYCLE_SATURATED_RATE_DOC)
+            new MetricNameTemplate(FILE_CLEANER_CYCLE_SATURATED_RATE, GROUP, FILE_CLEANER_CYCLE_SATURATED_RATE_DOC),
+            new MetricNameTemplate(FILE_CLEANER_ACTIVE, GROUP, FILE_CLEANER_ACTIVE_DOC)
         );
     }
 
@@ -79,9 +85,15 @@ public class FileCleanerMetrics {
     // package-private for tests, following FileCommitterMetrics
     final AtomicLong lastSuccessfulCleanupTimeMs = new AtomicLong(-1);
     final LongAdder fileCleanerCycleSaturated = new LongAdder();
+    final Gauge<Integer> fileCleanerActive;
 
     public FileCleanerMetrics(final Time time) {
+        this(time, () -> true);
+    }
+
+    public FileCleanerMetrics(final Time time, final BooleanSupplier activeSupplier) {
         this.time = Objects.requireNonNull(time, "time cannot be null");
+        Objects.requireNonNull(activeSupplier, "activeSupplier cannot be null");
         fileCleanerTotalTime = metricsGroup.newHistogram(FILE_CLEANER_TOTAL_TIME, true, Map.of());
         metricsGroup.newGauge(FILE_CLEANER_RATE, fileCleanerRate::intValue);
         metricsGroup.newGauge(FILE_CLEANER_FILES_RATE, fileCleanerFiles::intValue);
@@ -92,6 +104,7 @@ public class FileCleanerMetrics {
             return last == -1 ? -1L : time.milliseconds() - last;
         });
         metricsGroup.newGauge(FILE_CLEANER_CYCLE_SATURATED_RATE, fileCleanerCycleSaturated::intValue);
+        fileCleanerActive = metricsGroup.newGauge(FILE_CLEANER_ACTIVE, () -> activeSupplier.getAsBoolean() ? 1 : 0);
     }
 
     public void recordFileCleanerStart() {
@@ -122,6 +135,14 @@ public class FileCleanerMetrics {
         lastSuccessfulCleanupTimeMs.set(time.milliseconds());
     }
 
+    /**
+     * Clears the liveness timestamp when this broker yields cleaning to another broker, so a
+     * demoted broker reports -1 instead of an unbounded age.
+     */
+    public void recordFileCleanerStandby() {
+        lastSuccessfulCleanupTimeMs.set(-1);
+    }
+
     public void recordFileCleanerCycleSaturated() {
         fileCleanerCycleSaturated.increment();
     }
@@ -134,5 +155,6 @@ public class FileCleanerMetrics {
         metricsGroup.removeMetric(FILE_CLEANER_FILES_FAILED_RATE);
         metricsGroup.removeMetric(LAST_SUCCESSFUL_FILE_CLEANUP_AGE_MS);
         metricsGroup.removeMetric(FILE_CLEANER_CYCLE_SATURATED_RATE);
+        metricsGroup.removeMetric(FILE_CLEANER_ACTIVE);
     }
 }
