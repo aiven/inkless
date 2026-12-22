@@ -156,6 +156,20 @@ public interface ControlPlane extends Closeable, Configurable {
 
     boolean isSafeToDeleteFile(String objectKeyPath);
 
+    /**
+     * Checks whether {@link #commitFile} is failing fast because the database behind it stopped
+     * answering.
+     *
+     * <p>A caller that uploads an object before committing it checks this first. While it returns
+     * true, an upload can only end in a failed commit, and the caller can't always delete the
+     * object afterwards.
+     *
+     * @return True if commits fail without reaching the database; false otherwise.
+     */
+    default boolean isCommitCircuitOpen() {
+        return false;
+    }
+
     // used for testing purposes only
     List<GetLogInfoResponse> getLogInfo(List<GetLogInfoRequest> requests);
 
