@@ -2581,6 +2581,20 @@ class ReplicaManager(val config: KafkaConfig,
                   data.preferredReadReplica,
                   data.isReassignmentFetch
                 )
+              } else if (deferPrefixReads && params.isFromConsumer && data.error == Errors.NONE
+                && skipsClassicPrefix(tp, fetchOffset, data.records)) {
+                recordPrefixDeferral(tp, fetchOffset, Some(_inklessMetadataView.getClassicToDisklessStartOffset(tp.topicPartition)))
+                tp -> new FetchPartitionData(
+                  Errors.OFFSET_NOT_AVAILABLE,
+                  data.highWatermark,
+                  data.logStartOffset,
+                  MemoryRecords.EMPTY,
+                  data.divergingEpoch,
+                  data.lastStableOffset,
+                  data.abortedTransactions,
+                  data.preferredReadReplica,
+                  data.isReassignmentFetch
+                )
               } else {
                 stampDisklessLeaderEpoch(tp.topicPartition, data.records)
                 tp -> data
@@ -2634,6 +2648,20 @@ class ReplicaManager(val config: KafkaConfig,
       val earliest = inklessSharedState.flatMap(s => Option(s.crossTierLogStartCache().get(tp)))
       earliest.forall(fetchOffset >= _.longValue)
     }
+
+  /**
+   * Checks whether a diskless answer skips the classic prefix of a switched partition.
+   * True if `fetchOffset` is below the seal and the first batch starts after `fetchOffset`; false otherwise.
+   * Diskless holds no offset below the seal. Before the first prune, the control plane gives the batch at
+   * the seal for such a fetch and no error.
+   */
+  private def skipsClassicPrefix(tp: TopicIdPartition, fetchOffset: Long, records: Records): Boolean = {
+    val seal = _inklessMetadataView.getClassicToDisklessStartOffset(tp.topicPartition())
+    seal >= 0 && fetchOffset < seal && {
+      val batches = records.batches().iterator()
+      batches.hasNext && batches.next().baseOffset > fetchOffset
+    }
+  }
 
   /**
    * Checks whether `offset` of a consolidating topic is at or above the log start offset of the local log.
@@ -2868,8 +2896,8 @@ class ReplicaManager(val config: KafkaConfig,
               // lives only in the remote tier once ConsolidatedDisklessLogPruner has pruned the
               // diskless batches, and [0, classicToDisklessStartOffset) is the classic prefix the
               // control plane never held. Both switch sentinels are negative, so a partition that
-              // never switched keeps the frontier at the isolation bound. Without a local log there
-              // is nothing to read locally and diskless is authoritative for the whole range.
+              // never switched keeps the frontier at the isolation bound. Without a local log, diskless
+              // is authoritative only from the seal. The branch after the cross-tier check defers a consumer fetch below the seal.
               val readableFrontier =
                 if (localLog.isEmpty) 0L
                 else Math.max(Math.max(localReadFrontier, localLogStartOffset), classicToDisklessStartOffset)
@@ -2892,6 +2920,24 @@ class ReplicaManager(val config: KafkaConfig,
               if (crossTierEarliest.isPresent && fetchPartitionData.fetchOffset < crossTierEarliest.getAsLong) {
                 immediateFetchResponses += tp -> new FetchPartitionData(
                   Errors.OFFSET_OUT_OF_RANGE,
+                  UnifiedLog.UNKNOWN_OFFSET,
+                  UnifiedLog.UNKNOWN_OFFSET,
+                  MemoryRecords.EMPTY,
+                  Optional.empty(),
+                  OptionalLong.empty(),
+                  Optional.empty(),
+                  OptionalInt.empty(),
+                  false
+                )
+                partitionLookupFailed = true
+              } else if (localLog.isEmpty && params.isFromConsumer && classicToDisklessStartOffset >= 0 &&
+                fetchPartitionData.fetchOffset < classicToDisklessStartOffset) {
+                // Before the first prune, the control plane gives the batch at the seal and no error.
+                // The consumer then moves past the classic prefix. A new replica and a deleted replica
+                // have no log for a short time, so the consumer must retry.
+                recordPrefixDeferral(tp, fetchPartitionData.fetchOffset, Some(classicToDisklessStartOffset))
+                immediateFetchResponses += tp -> new FetchPartitionData(
+                  Errors.OFFSET_NOT_AVAILABLE,
                   UnifiedLog.UNKNOWN_OFFSET,
                   UnifiedLog.UNKNOWN_OFFSET,
                   MemoryRecords.EMPTY,
