@@ -80,6 +80,7 @@ import io.aiven.inkless.storage_backend.common.StorageBackend;
 class Writer implements Closeable {
     private static final Logger LOGGER = LoggerFactory.getLogger(Writer.class);
     static final String COMMIT_BACKLOG_FULL_MESSAGE = "Diskless commit backlog is full";
+    static final String COMMIT_CIRCUIT_OPEN_MESSAGE = "Diskless commits are failing: control plane database unreachable";
 
     private final Lock lock = new ReentrantLock();
     private ActiveFile activeFile;
@@ -168,6 +169,20 @@ class Writer implements Closeable {
         try {
             if (closed) {
                 return CompletableFuture.failedFuture(new RuntimeException("Writer already closed"));
+            }
+
+            if (fileCommitter.commitCircuitOpen()) {
+                // Refuse before buffering, for the same reason as the backlog check that follows.
+                // Commits are failing fast here, so the backlog stays short and that check never
+                // trips. Without this check, each write would be uploaded and then fail to
+                // commit, and the safe-delete check that would clean it up needs the same
+                // database, so the object would stay in storage with nothing referencing it.
+                // KAFKA_STORAGE_ERROR is what the failed commit would have returned.
+                writerMetrics.commitCircuitRejected();
+                LOGGER.debug("Rejecting diskless produce: the commit circuit breaker is open");
+                return CompletableFuture.completedFuture(entriesPerPartition.keySet().stream().collect(
+                    Collectors.toMap(Function.identity(),
+                        ignore -> new PartitionResponse(Errors.KAFKA_STORAGE_ERROR, COMMIT_CIRCUIT_OPEN_MESSAGE))));
             }
 
             if (fileCommitter.backlogExceeded()) {

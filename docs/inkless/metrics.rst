@@ -200,14 +200,15 @@ Writer metrics
 io.aiven.inkless.produce:type=WriterMetrics
 -------------------------------------------
 
-=====================  ====================================================================
-Attribute name         Description                                                         
-=====================  ====================================================================
-BacklogRejectionRate   Rate of produce requests rejected because the commit backlog is full
-RequestRate            Rate of produce requests received                                   
-RotationRate           Rate of file rotations performed                                    
-RotationTime           Time spent rotating files in milliseconds                           
-=====================  ====================================================================
+===========================  ============================================================================
+Attribute name               Description                                                                 
+===========================  ============================================================================
+BacklogRejectionRate         Rate of produce requests rejected because the commit backlog is full        
+CommitCircuitRejectionRate   Rate of produce requests rejected because the commit circuit breaker is open
+RequestRate                  Rate of produce requests received                                           
+RotationRate                 Rate of file rotations performed                                            
+RotationTime                 Time spent rotating files in milliseconds                                   
+===========================  ============================================================================
 
 
 FileCommitter metrics
@@ -384,6 +385,7 @@ Attribute name                                     Description
 AdvanceCrossTierLogStartLastSuccessfulQueryAgeMs   Milliseconds since the last successful AdvanceCrossTierLogStart query completed; -1 if no query has succeeded since startup
 AdvanceCrossTierLogStartQueryRate                  Total number of AdvanceCrossTierLogStart queries executed                                                                  
 AdvanceCrossTierLogStartQueryTime                  Time spent executing the AdvanceCrossTierLogStart query in milliseconds                                                    
+CommitCircuitOpen                                  1 when the commit circuit breaker is open and the broker refuses diskless produce requests; 0 otherwise                    
 CommitFileLastSuccessfulQueryAgeMs                 Milliseconds since the last successful CommitFile query completed; -1 if no query has succeeded since startup              
 CommitFileQueryRate                                Total number of CommitFile queries executed                                                                                
 CommitFileQueryTime                                Time spent executing the CommitFile query in milliseconds                                                                  

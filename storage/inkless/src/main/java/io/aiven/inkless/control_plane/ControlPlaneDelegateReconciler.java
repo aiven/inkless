@@ -203,6 +203,21 @@ class ControlPlaneDelegateReconciler implements Closeable {
     }
 
     /**
+     * Returns the delegate for the current generation, or null if none is ready or this has been
+     * closed.
+     *
+     * <p>Unlike {@link #current()}, this neither nudges the reconciler nor records a gated call, so
+     * a status check doesn't change what the availability metrics report.
+     */
+    ControlPlane readyOrNull() {
+        if (closed) {
+            return null;
+        }
+        final Actual current = actual;
+        return current.generation() == desiredGeneration.get() ? current.delegate() : null;
+    }
+
+    /**
      * Retires the current delegate so the reconciler rebuilds one from the current configuration.
      * Marks the availability {@link ControlPlaneAvailability.State#UNKNOWN}, not
      * {@code UNAVAILABLE}, because the new configuration might work. Returns without doing I/O:
