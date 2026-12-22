@@ -31,6 +31,9 @@ Entries are generated from git and the auto-generated docs, then curated:
 - **Upstream syncs** are detected from `apache/kafka` merge commits in the range
   and a `gradle.properties` version delta; when `main`'s Kafka development base
   moves, it is noted as a blockquote under the increment heading.
+- **Links**: the release heading links its tags, and PR numbers and migration
+  files link to GitHub. The link definitions are at the end of each increment.
+  Internal Jira keys stay plain text.
 
 Regenerate a draft with the `inkless-changelog` skill (or run it directly):
 

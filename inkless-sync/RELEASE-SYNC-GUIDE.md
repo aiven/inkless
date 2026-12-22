@@ -124,7 +124,7 @@ git fetch apache --tags
    make test
    ```
 
-8. **Archive session file**:
+8. **Archive session file**. A session file needs reference-style links for its commit hashes, PR numbers, tags, release branches, and repository files before you archive it. For the formats, see "Reference links" in [AGENTS.md](../AGENTS.md).
    ```bash
    mv .inkless-sync/RELEASE-SESSION-*.md inkless-sync/sessions/
    ```
@@ -311,7 +311,7 @@ mkdir -p .inkless-sync
 cp inkless-sync/RELEASE-SYNC-SESSION-TEMPLATE.md .inkless-sync/RELEASE-SESSION-inkless-4.0-$(date +%Y-%m-%d).md
 ```
 
-After sync completes, archive the session file to committed history:
+After sync completes, archive the session file to committed history. A session file needs reference-style links for its commit hashes, PR numbers, tags, release branches, and repository files before you archive it. For the formats, see "Reference links" in [AGENTS.md](../AGENTS.md).
 
 ```bash
 mv .inkless-sync/RELEASE-SESSION-*.md inkless-sync/sessions/

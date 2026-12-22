@@ -147,6 +147,57 @@ Follow these formatting rules:
   use an acronym as a verb ("Use SSH to log in," not "ssh into").
 - MUST NOT use `&` as a substitute for `and`.
 
+#### Reference links
+
+Commit hashes, PR numbers, and similar references in Inkless-owned Markdown
+MUST link to what they name, so a reader can follow them from the rendered
+file. This applies to `docs/inkless/CHANGELOG.md` and the session files under
+`inkless-sync/sessions/`, and to any other doc that cites one.
+
+Use reference-style links. Keep the reference in the text short and put the
+definitions at the end of the section that uses them. In `CHANGELOG.md`, that
+is the end of each release section. In a session file, that is the end of the
+file. A label resolves to its first definition in the file, so a label MUST
+point to the same target everywhere in that file.
+
+| Reference | In the text | Definition target |
+| --------- | ----------- | ----------------- |
+| Inkless PR | `[#910]` | `https://github.com/aiven/inkless/pull/910` |
+| Inkless commit | `[124717430b]` | `https://github.com/aiven/inkless/commit/124717430b44db37993bc4058d8d63c497ea1f81` |
+| Upstream PR | `[apache/kafka#22814]` | `https://github.com/apache/kafka/pull/22814` |
+| Upstream commit | `[3afec2a52d][apache/kafka@3afec2a52d]` | `https://github.com/apache/kafka/commit/3afec2a52d6086f7b34fc2dc8c86531c569cd786` |
+| Inkless release | `[inkless-release-0.53]` | `https://github.com/aiven/inkless/releases/tag/inkless-release-0.53` |
+| Other tag | `[inkless-4.1.2-0.52]` | `https://github.com/aiven/inkless/tree/inkless-4.1.2-0.52` |
+| Commit range | `[inkless-release-0.52..124717430b]` | `https://github.com/aiven/inkless/compare/inkless-release-0.52...124717430b44db37993bc4058d8d63c497ea1f81` |
+| Release branch | `[inkless-4.4]` | `https://github.com/aiven/inkless/tree/inkless-4.4` |
+| KIP | `[KIP-1150]` | The KIP page on `cwiki.apache.org` |
+| Upstream Jira | `[KAFKA-19851]` | `https://issues.apache.org/jira/browse/KAFKA-19851` |
+| Repository file | ``[`gradle.properties`]`` | The path relative to the doc, such as `../gradle.properties` |
+
+Follow these rules when you add the links:
+
+- A link inside a code span doesn't render. If a hash, PR number, tag, range,
+  or branch is in backticks, link the plain text without the backticks. A
+  repository file keeps its backticks inside the link text, as in the table.
+- Write a commit as a 10-character short hash in the text and in its label.
+  The definition uses the full 40-character hash, which stays unique as the
+  repository grows. In a range, the compare URL uses the full hash too.
+- The source of a `#N` decides which repository it names. A `#N` in an
+  upstream commit subject or message is an upstream PR: link it as
+  `[#20937][apache/kafka#20937]`. Any other `#N` is an Inkless PR. The number
+  of digits doesn't tell them apart.
+- If the commit is upstream, link it to `apache/kafka` even though the fork
+  also has it.
+- MUST NOT link internal Jira keys such as `KC-`, `POD-`, or `TSU-`. The
+  tracker is internal and this repository is public.
+- Link a branch only if it's long lived: the `inkless-X.Y` release branches.
+  Leave `main`, release-prep branches (`inkless-4.1-0.53`), sync branches, and
+  feature branches as plain text.
+- Link a repository file only if it exists. Don't link a file that the text
+  reports as removed or renamed.
+- Don't link inside fenced code blocks, placeholders, or illustrative values,
+  such as an example version in a guide.
+
 #### Word choices
 
 Prefer the precise word. If a term is established Kafka vocabulary (`replica`,
