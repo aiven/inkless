@@ -62,6 +62,23 @@ public class PostgresControlPlaneConfig extends PostgresConnectionConfig {
             + "circuit breaker is open.";
     private static final long STANDBY_CIRCUIT_BREAKER_PROBE_INTERVAL_MS_DEFAULT = 10_000;
 
+    public static final String COMMIT_CIRCUIT_BREAKER_FAILURE_THRESHOLD_CONFIG =
+        "commit.circuit.breaker.failure.threshold";
+    private static final String COMMIT_CIRCUIT_BREAKER_FAILURE_THRESHOLD_DOC =
+        "Number of consecutive connectivity or timeout failures on file commits before the commit circuit breaker "
+            + "opens. While it is open, the broker refuses diskless produce requests before buffering or uploading "
+            + "them, so a database that is down doesn't leave uploaded objects that no commit references. "
+            + "0 disables the breaker.";
+    private static final int COMMIT_CIRCUIT_BREAKER_FAILURE_THRESHOLD_DEFAULT = 3;
+
+    public static final String COMMIT_CIRCUIT_BREAKER_PROBE_INTERVAL_MS_CONFIG =
+        "commit.circuit.breaker.probe.interval.ms";
+    private static final String COMMIT_CIRCUIT_BREAKER_PROBE_INTERVAL_MS_DOC =
+        "Delay in milliseconds between background SELECT 1 probes against the write database while the commit "
+            + "circuit breaker is open. The first successful probe closes the breaker, so this bounds how long "
+            + "produce requests stay refused after the database recovers.";
+    private static final long COMMIT_CIRCUIT_BREAKER_PROBE_INTERVAL_MS_DEFAULT = 1_000;
+
     private PostgresConnectionConfig readConfig;
     private PostgresConnectionConfig readPrimaryConfig;
     private PostgresConnectionConfig writeConfig;
@@ -113,6 +130,22 @@ public class PostgresControlPlaneConfig extends PostgresConnectionConfig {
                 ConfigDef.Range.atLeast(1_000),
                 ConfigDef.Importance.MEDIUM,
                 STANDBY_CIRCUIT_BREAKER_PROBE_INTERVAL_MS_DOC
+            )
+            .define(
+                COMMIT_CIRCUIT_BREAKER_FAILURE_THRESHOLD_CONFIG,
+                ConfigDef.Type.INT,
+                COMMIT_CIRCUIT_BREAKER_FAILURE_THRESHOLD_DEFAULT,
+                ConfigDef.Range.atLeast(0),
+                ConfigDef.Importance.MEDIUM,
+                COMMIT_CIRCUIT_BREAKER_FAILURE_THRESHOLD_DOC
+            )
+            .define(
+                COMMIT_CIRCUIT_BREAKER_PROBE_INTERVAL_MS_CONFIG,
+                ConfigDef.Type.LONG,
+                COMMIT_CIRCUIT_BREAKER_PROBE_INTERVAL_MS_DEFAULT,
+                ConfigDef.Range.atLeast(100),
+                ConfigDef.Importance.MEDIUM,
+                COMMIT_CIRCUIT_BREAKER_PROBE_INTERVAL_MS_DOC
             );
     }
 
@@ -147,6 +180,14 @@ public class PostgresControlPlaneConfig extends PostgresConnectionConfig {
 
     public long standbyCircuitBreakerProbeIntervalMs() {
         return getLong(STANDBY_CIRCUIT_BREAKER_PROBE_INTERVAL_MS_CONFIG);
+    }
+
+    public int commitCircuitBreakerFailureThreshold() {
+        return getInt(COMMIT_CIRCUIT_BREAKER_FAILURE_THRESHOLD_CONFIG);
+    }
+
+    public long commitCircuitBreakerProbeIntervalMs() {
+        return getLong(COMMIT_CIRCUIT_BREAKER_PROBE_INTERVAL_MS_CONFIG);
     }
 
     public void initializeReadWriteConfigs() {

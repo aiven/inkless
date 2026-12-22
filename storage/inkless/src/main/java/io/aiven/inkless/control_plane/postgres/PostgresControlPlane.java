@@ -49,6 +49,7 @@ import io.aiven.inkless.control_plane.CommitBatchRequest;
 import io.aiven.inkless.control_plane.CommitBatchResponse;
 import io.aiven.inkless.control_plane.ControlPlaneException;
 import io.aiven.inkless.control_plane.ControlPlaneNotConfiguredException;
+import io.aiven.inkless.control_plane.ControlPlaneUnavailableException;
 import io.aiven.inkless.control_plane.CreateTopicAndPartitionsRequest;
 import io.aiven.inkless.control_plane.DeleteFilesRequest;
 import io.aiven.inkless.control_plane.DeleteRecordsRequest;
@@ -93,7 +94,9 @@ public class PostgresControlPlane extends AbstractControlPlane {
     // bursts don't saturate `readPrimaryDataSource` and block `listOffsets`, `getCrossTierLogStart`,
     // and `getProducerState`.
     private Semaphore primaryReadLimiter;
-    private StandbyCircuitBreaker standbyCircuitBreaker;
+    private ConnectivityCircuitBreaker standbyCircuitBreaker;
+    // Null when `commit.circuit.breaker.failure.threshold` is 0.
+    private ConnectivityCircuitBreaker commitCircuitBreaker;
 
     public PostgresControlPlane(final Time time) {
         super(time);
@@ -136,6 +139,16 @@ public class PostgresControlPlane extends AbstractControlPlane {
             LOGGER.info("No separate write configuration found, using jobs context for writes");
             writeJooqCtx = jobsJooqCtx;
         }
+        if (controlPlaneConfig.commitCircuitBreakerFailureThreshold() > 0) {
+            commitCircuitBreaker = new ConnectivityCircuitBreaker(
+                "commit",
+                controlPlaneConfig.commitCircuitBreakerFailureThreshold(),
+                controlPlaneConfig.commitCircuitBreakerProbeIntervalMs(),
+                writeDataSource != null ? writeDataSource : jobsDataSource,
+                pgMetrics::registerCommitCircuitBreaker,
+                pgMetrics::unregisterCommitCircuitBreaker
+            );
+        }
         if (controlPlaneConfig.readConfig() != null) {
             LOGGER.info("Using separate read configuration");
             readDataSource = new HikariDataSource(dataSourceConfig(POOL_NAME + "-read", controlPlaneConfig.readConfig()));
@@ -156,11 +169,13 @@ public class PostgresControlPlane extends AbstractControlPlane {
                 : PostgresControlPlaneConfig.defaultStandbyFallbackMaxConcurrent(
                     controlPlaneConfig.readPrimaryConfig().maxConnections());
             primaryReadLimiter = new Semaphore(maxConcurrentPermits);
-            standbyCircuitBreaker = new StandbyCircuitBreaker(
+            standbyCircuitBreaker = new ConnectivityCircuitBreaker(
+                "standby",
                 controlPlaneConfig.standbyCircuitBreakerFailureThreshold(),
                 controlPlaneConfig.standbyCircuitBreakerProbeIntervalMs(),
                 readDataSource,
-                pgMetrics
+                pgMetrics::registerStandbyCircuitBreaker,
+                pgMetrics::unregisterStandbyCircuitBreaker
             );
         } else if (readDataSource != null) {
             // Keep `jobsDataSource` isolated for background and controller jobs instead of borrowing
@@ -262,12 +277,45 @@ public class PostgresControlPlane extends AbstractControlPlane {
         final int uploaderBrokerId,
         final long fileSize,
         final Stream<CommitBatchRequest> requests) {
+        final List<CommitBatchRequest> requestList = requests.toList();
+        // Short-circuit before the breaker: CommitFileJob skips the database for an empty list,
+        // so a success here would reset the failure count without proving the database answers.
+        if (requestList.isEmpty()) {
+            return Collections.emptyIterator();
+        }
+        if (commitCircuitBreaker != null && commitCircuitBreaker.isOpen()) {
+            // The request never reaches the database, so no row can reference this object. The
+            // unavailable exception tells the caller that it can delete the object directly,
+            // without the isSafeToDeleteFile check that would fail against the same database.
+            throw new ControlPlaneUnavailableException(
+                "Not committing " + objectKey + ": the commit circuit breaker is open");
+        }
         final CommitFileJob job = new CommitFileJob(
             time, writeJooqCtx, // use specific write context when committing files
-            objectKey, format, uploaderBrokerId, fileSize, requests.toList(),
+            objectKey, format, uploaderBrokerId, fileSize, requestList,
             controlPlaneConfig.batchCoalescingEnabled(),
             pgMetrics::onCommitFileCompleted);
-        return job.call().iterator();
+        if (commitCircuitBreaker == null) {
+            return job.call().iterator();
+        }
+        final long generation = commitCircuitBreaker.generation();
+        final List<CommitBatchResponse> responses;
+        try {
+            responses = job.call();
+        } catch (final RuntimeException e) {
+            if (ConnectivityCircuitBreaker.isConnectivityOrTimeoutFailure(e)
+                && commitCircuitBreaker.recordFailure(generation, e)) {
+                LOGGER.warn("Refusing diskless produce requests while the commit circuit breaker is open");
+            }
+            throw e;
+        }
+        commitCircuitBreaker.recordSuccess(generation);
+        return responses.iterator();
+    }
+
+    @Override
+    public boolean isCommitCircuitOpen() {
+        return commitCircuitBreaker != null && commitCircuitBreaker.isOpen();
     }
 
     @Override
@@ -303,10 +351,12 @@ public class PostgresControlPlane extends AbstractControlPlane {
                 pgMetrics::onFindBatchesCompleted).call();
             standbyCircuitBreaker.recordSuccess(generation);
         } catch (final RuntimeException e) {
-            if (!StandbyCircuitBreaker.isConnectivityOrTimeoutFailure(e)) {
+            if (!ConnectivityCircuitBreaker.isConnectivityOrTimeoutFailure(e)) {
                 throw e;
             }
-            standbyCircuitBreaker.recordFailure(generation, e);
+            if (standbyCircuitBreaker.recordFailure(generation, e)) {
+                LOGGER.warn("Routing findBatches to the primary read pool while the standby circuit breaker is open");
+            }
             // Fall back immediately even before reaching the trip threshold so a brief failure on
             // the standby doesn't surface `UNKNOWN_SERVER_ERROR` to callers.
             return fallbackFindBatchesOnPrimary(requestList, fetchMaxBytes, maxBatchesPerPartition).iterator();
@@ -577,8 +627,13 @@ public class PostgresControlPlane extends AbstractControlPlane {
     }
 
     // Visible for testing.
-    StandbyCircuitBreaker standbyCircuitBreaker() {
+    ConnectivityCircuitBreaker standbyCircuitBreaker() {
         return standbyCircuitBreaker;
+    }
+
+    // Visible for testing.
+    ConnectivityCircuitBreaker commitCircuitBreaker() {
+        return commitCircuitBreaker;
     }
 
     /**
@@ -598,6 +653,9 @@ public class PostgresControlPlane extends AbstractControlPlane {
         // closing pool.
         if (standbyCircuitBreaker != null) {
             standbyCircuitBreaker.close();
+        }
+        if (commitCircuitBreaker != null) {
+            commitCircuitBreaker.close();
         }
         if (jobsDataSource != null) {
             jobsDataSource.close();

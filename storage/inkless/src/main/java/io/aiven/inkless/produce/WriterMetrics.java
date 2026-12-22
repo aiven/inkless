@@ -48,6 +48,9 @@ public class WriterMetrics implements Closeable {
     public static final String BACKLOG_REJECTION_RATE = "BacklogRejectionRate";
     private static final String BACKLOG_REJECTION_RATE_DOC =
         "Rate of produce requests rejected because the commit backlog is full";
+    public static final String COMMIT_CIRCUIT_REJECTION_RATE = "CommitCircuitRejectionRate";
+    private static final String COMMIT_CIRCUIT_REJECTION_RATE_DOC =
+        "Rate of produce requests rejected because the commit circuit breaker is open";
 
     /**
      * This method returns a list of all the metric name templates for the WriterMetrics class.
@@ -58,7 +61,8 @@ public class WriterMetrics implements Closeable {
             new MetricNameTemplate(REQUEST_RATE, GROUP, REQUEST_RATE_DOC),
             new MetricNameTemplate(ROTATION_RATE, GROUP, ROTATION_RATE_DOC),
             new MetricNameTemplate(ROTATION_TIME, GROUP, ROTATION_TIME_DOC),
-            new MetricNameTemplate(BACKLOG_REJECTION_RATE, GROUP, BACKLOG_REJECTION_RATE_DOC)
+            new MetricNameTemplate(BACKLOG_REJECTION_RATE, GROUP, BACKLOG_REJECTION_RATE_DOC),
+            new MetricNameTemplate(COMMIT_CIRCUIT_REJECTION_RATE, GROUP, COMMIT_CIRCUIT_REJECTION_RATE_DOC)
         );
     }
     private final KafkaMetricsGroup metricsGroup = new KafkaMetricsGroup(
@@ -69,12 +73,14 @@ public class WriterMetrics implements Closeable {
     final LongAdder requests = new LongAdder();
     final LongAdder rotations = new LongAdder();
     final LongAdder backlogRejections = new LongAdder();
+    final LongAdder commitCircuitRejections = new LongAdder();
     public WriterMetrics(final Time time) {
         this.time = Objects.requireNonNull(time, "time cannot be null");
 
         metricsGroup.newGauge(REQUEST_RATE, requests::intValue);
         metricsGroup.newGauge(ROTATION_RATE, rotations::intValue);
         metricsGroup.newGauge(BACKLOG_REJECTION_RATE, backlogRejections::intValue);
+        metricsGroup.newGauge(COMMIT_CIRCUIT_REJECTION_RATE, commitCircuitRejections::intValue);
         rotationTime = metricsGroup.newHistogram(ROTATION_TIME, true, Map.of());
     }
 
@@ -84,6 +90,10 @@ public class WriterMetrics implements Closeable {
 
     public void backlogRejected() {
         backlogRejections.increment();
+    }
+
+    public void commitCircuitRejected() {
+        commitCircuitRejections.increment();
     }
 
     public void fileRotated(Instant openedAt) {
@@ -98,5 +108,6 @@ public class WriterMetrics implements Closeable {
         metricsGroup.removeMetric(ROTATION_RATE);
         metricsGroup.removeMetric(ROTATION_TIME);
         metricsGroup.removeMetric(BACKLOG_REJECTION_RATE);
+        metricsGroup.removeMetric(COMMIT_CIRCUIT_REJECTION_RATE);
     }
 }

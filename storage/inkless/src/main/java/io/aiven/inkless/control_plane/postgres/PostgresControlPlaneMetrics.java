@@ -70,6 +70,9 @@ public final class PostgresControlPlaneMetrics {
     private static final String STANDBY_CIRCUIT_OPEN = "StandbyCircuitOpen";
     private static final String STANDBY_CIRCUIT_OPEN_DOC =
         "1 when the standby circuit breaker is open and findBatches traffic routes to the primary read pool; 0 otherwise";
+    private static final String COMMIT_CIRCUIT_OPEN = "CommitCircuitOpen";
+    private static final String COMMIT_CIRCUIT_OPEN_DOC =
+        "1 when the commit circuit breaker is open and the broker refuses diskless produce requests; 0 otherwise";
     private static final String STANDBY_FALLBACK_RATE = "StandbyFallbackRate";
     private static final String STANDBY_FALLBACK_RATE_DOC =
         "Rate of findBatches calls routed to the primary read pool when the standby fails or the circuit breaker is open per second";
@@ -97,6 +100,7 @@ public final class PostgresControlPlaneMetrics {
         templates.add(new MetricNameTemplate(FIND_BATCHES_PRIMARY_CONFIRM_FAILURE_RATE, GROUP, FIND_BATCHES_PRIMARY_CONFIRM_FAILURE_RATE_DOC));
         templates.add(new MetricNameTemplate(PRIMARY_READ_LIMIT_REJECTED_RATE, GROUP, PRIMARY_READ_LIMIT_REJECTED_RATE_DOC));
         templates.add(new MetricNameTemplate(STANDBY_CIRCUIT_OPEN, GROUP, STANDBY_CIRCUIT_OPEN_DOC));
+        templates.add(new MetricNameTemplate(COMMIT_CIRCUIT_OPEN, GROUP, COMMIT_CIRCUIT_OPEN_DOC));
         templates.add(new MetricNameTemplate(STANDBY_FALLBACK_RATE, GROUP, STANDBY_FALLBACK_RATE_DOC));
         templates.add(new MetricNameTemplate(STANDBY_FALLBACK_FAILURE_RATE, GROUP, STANDBY_FALLBACK_FAILURE_RATE_DOC));
         return templates;
@@ -142,6 +146,7 @@ public final class PostgresControlPlaneMetrics {
     private final Meter primaryReadLimitRejectedRate =
         metricsGroup.newMeter(PRIMARY_READ_LIMIT_REJECTED_RATE, "rejections", TimeUnit.SECONDS, Map.of());
     private final AtomicReference<BooleanSupplier> standbyCircuitOpenSupplier = new AtomicReference<>();
+    private final AtomicReference<BooleanSupplier> commitCircuitOpenSupplier = new AtomicReference<>();
     private final Meter standbyFallbackRate =
         metricsGroup.newMeter(STANDBY_FALLBACK_RATE, "requests", TimeUnit.SECONDS, Map.of());
     private final Meter standbyFallbackFailureRate =
@@ -150,6 +155,10 @@ public final class PostgresControlPlaneMetrics {
     private PostgresControlPlaneMetrics() {
         metricsGroup.newGauge(STANDBY_CIRCUIT_OPEN, () -> {
             final BooleanSupplier supplier = standbyCircuitOpenSupplier.get();
+            return supplier != null && supplier.getAsBoolean() ? 1 : 0;
+        });
+        metricsGroup.newGauge(COMMIT_CIRCUIT_OPEN, () -> {
+            final BooleanSupplier supplier = commitCircuitOpenSupplier.get();
             return supplier != null && supplier.getAsBoolean() ? 1 : 0;
         });
     }
@@ -266,6 +275,15 @@ public final class PostgresControlPlaneMetrics {
         // Detach via CAS so a retiring control plane closing after a rebuild doesn't zero out the
         // replacement control plane's live gauge.
         standbyCircuitOpenSupplier.compareAndSet(openSupplier, null);
+    }
+
+    void registerCommitCircuitBreaker(final BooleanSupplier openSupplier) {
+        commitCircuitOpenSupplier.set(openSupplier);
+    }
+
+    void unregisterCommitCircuitBreaker(final BooleanSupplier openSupplier) {
+        // Same CAS detach as the standby gauge, for the same reason.
+        commitCircuitOpenSupplier.compareAndSet(openSupplier, null);
     }
 
     // Visible for testing.

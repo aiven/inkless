@@ -40,37 +40,40 @@ import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.ScheduledThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
 import java.util.function.BooleanSupplier;
+import java.util.function.Consumer;
 
 import io.aiven.inkless.common.InklessThreadFactory;
 
 /**
- * Tracks standby database reachability for {@link PostgresControlPlane} read traffic.
+ * Tracks the reachability of the database behind one {@link PostgresControlPlane} connection pool.
  *
  * <p>Starts {@code CLOSED}. After {@code failureThreshold} consecutive connectivity or timeout
- * failures on the standby read pool, transitions to {@code OPEN} and evicts idle standby
- * connections so recovery resolves fresh DNS. While {@code OPEN}, a daemon thread probes the
- * standby with {@code SELECT 1} until a probe succeeds.
+ * failures on the pool, transitions to {@code OPEN} and evicts idle connections so recovery
+ * resolves fresh DNS. While {@code OPEN}, a daemon thread probes the database with
+ * {@code SELECT 1} until a probe succeeds. The caller decides what an open circuit means: the
+ * standby breaker routes reads to the primary, and the commit breaker refuses new writes.
  *
  * <p>Each {@code CLOSED -> OPEN -> CLOSED} cycle increments a generation counter so slow in-flight
  * calls that started before a recovery can't re-trip the newly closed circuit.
  */
-final class StandbyCircuitBreaker implements Closeable {
-    private static final Logger LOGGER = LoggerFactory.getLogger(StandbyCircuitBreaker.class);
+final class ConnectivityCircuitBreaker implements Closeable {
+    private static final Logger LOGGER = LoggerFactory.getLogger(ConnectivityCircuitBreaker.class);
 
     // PostgreSQL server-shutdown and startup SQLStates (`57P01` administrator shutdown, `57P02`
     // crash shutdown, `57P03` startup refusal). Query-level transient codes (`40001`, `40P01`)
-    // stay excluded because `JobUtils` retries them and they don't indicate an unreachable standby.
-    private static final Set<String> STANDBY_UNAVAILABLE_SQL_STATES = Set.of("57P01", "57P02", "57P03");
+    // stay excluded because `JobUtils` retries them and they don't indicate an unreachable database.
+    private static final Set<String> DATABASE_UNAVAILABLE_SQL_STATES = Set.of("57P01", "57P02", "57P03");
 
     private record State(boolean open, int consecutiveFailures, long generation) {
     }
 
+    private final String name;
     private final int failureThreshold;
     private final long probeIntervalMs;
     private final BooleanSupplier probeAction;
     private final Runnable evictConnectionsAction;
     private final ScheduledExecutorService probeScheduler;
-    private final PostgresControlPlaneMetrics metrics;
+    private final Consumer<BooleanSupplier> unregisterOpenGauge;
     private final BooleanSupplier openSupplier;
 
     private final Object stateLock = new Object();
@@ -78,39 +81,46 @@ final class StandbyCircuitBreaker implements Closeable {
     private ScheduledFuture<?> probeFuture;
     private boolean closed;
 
-    StandbyCircuitBreaker(
+    ConnectivityCircuitBreaker(
+        final String name,
         final int failureThreshold,
         final long probeIntervalMs,
-        final HikariDataSource readDataSource,
-        final PostgresControlPlaneMetrics metrics
+        final HikariDataSource dataSource,
+        final Consumer<BooleanSupplier> registerOpenGauge,
+        final Consumer<BooleanSupplier> unregisterOpenGauge
     ) {
         this(
+            name,
             failureThreshold,
             probeIntervalMs,
-            () -> probeStandby(readDataSource),
-            () -> softEvictConnections(readDataSource),
-            createProbeScheduler(),
-            metrics
+            () -> probe(name, dataSource),
+            () -> softEvictConnections(dataSource),
+            createProbeScheduler(name),
+            registerOpenGauge,
+            unregisterOpenGauge
         );
     }
 
     // Visible for testing.
-    StandbyCircuitBreaker(
+    ConnectivityCircuitBreaker(
+        final String name,
         final int failureThreshold,
         final long probeIntervalMs,
         final BooleanSupplier probeAction,
         final Runnable evictConnectionsAction,
         final ScheduledExecutorService probeScheduler,
-        final PostgresControlPlaneMetrics metrics
+        final Consumer<BooleanSupplier> registerOpenGauge,
+        final Consumer<BooleanSupplier> unregisterOpenGauge
     ) {
+        this.name = name;
         this.failureThreshold = failureThreshold;
         this.probeIntervalMs = probeIntervalMs;
         this.probeAction = probeAction;
         this.evictConnectionsAction = evictConnectionsAction;
         this.probeScheduler = probeScheduler;
-        this.metrics = metrics;
+        this.unregisterOpenGauge = unregisterOpenGauge;
         this.openSupplier = this::isOpen;
-        this.metrics.registerStandbyCircuitBreaker(this.openSupplier);
+        registerOpenGauge.accept(this.openSupplier);
     }
 
     boolean isOpen() {
@@ -135,7 +145,7 @@ final class StandbyCircuitBreaker implements Closeable {
     }
 
     /**
-     * Records a connectivity or timeout failure from a standby call that started at
+     * Records a connectivity or timeout failure from a call that started at
      * {@code callGeneration}.
      *
      * @return True if this failure tripped the circuit from {@code CLOSED} to {@code OPEN}; false otherwise.
@@ -159,13 +169,13 @@ final class StandbyCircuitBreaker implements Closeable {
         // then schedule the probe so eviction always completes before the first probe runs.
         if (tripped) {
             LOGGER.warn(
-                "Standby circuit breaker tripped open after {} consecutive connectivity/timeout failures; "
-                    + "evicting standby connections and routing findBatches to primary",
-                failureThreshold, cause);
+                "The {} circuit breaker tripped open after {} consecutive connectivity or timeout failures; "
+                    + "evicting idle connections and probing until the database answers",
+                name, failureThreshold, cause);
             try {
                 evictConnectionsAction.run();
             } catch (final RuntimeException e) {
-                LOGGER.warn("Failed to soft-evict standby pool connections on circuit open", e);
+                LOGGER.warn("Failed to soft-evict {} pool connections on circuit open", name, e);
             }
             synchronized (stateLock) {
                 if (!closed && state.open() && state.generation() == callGeneration) {
@@ -191,7 +201,7 @@ final class StandbyCircuitBreaker implements Closeable {
                 TimeUnit.MILLISECONDS
             );
         } catch (final RejectedExecutionException e) {
-            LOGGER.debug("Standby probe scheduler already shut down", e);
+            LOGGER.debug("The {} probe scheduler is already shut down", name, e);
         }
     }
 
@@ -204,7 +214,7 @@ final class StandbyCircuitBreaker implements Closeable {
         try {
             healthy = probeAction.getAsBoolean();
         } catch (final RuntimeException e) {
-            LOGGER.debug("Standby health probe failed", e);
+            LOGGER.debug("The {} health probe failed", name, e);
             return;
         }
         if (!healthy) {
@@ -223,15 +233,15 @@ final class StandbyCircuitBreaker implements Closeable {
             recovered = true;
         }
         if (recovered) {
-            LOGGER.info("Standby health probe succeeded; closing standby circuit breaker and resuming standby reads");
+            LOGGER.info("The {} health probe succeeded; closing the circuit breaker", name);
         }
     }
 
     /**
      * Checks whether any throwable in the cause, JDBC {@code nextException}, or suppressed graph
-     * indicates a standby connectivity or timeout failure rather than a query or serialization error.
+     * indicates a database connectivity or timeout failure rather than a query or serialization error.
      *
-     * @return True if the failure indicates an unreachable or timed-out standby; false otherwise.
+     * @return True if the failure indicates an unreachable or timed-out database; false otherwise.
      */
     static boolean isConnectivityOrTimeoutFailure(final Throwable throwable) {
         return hasConnectivityOrTimeoutCause(throwable, Collections.newSetFromMap(new IdentityHashMap<>()));
@@ -250,7 +260,7 @@ final class StandbyCircuitBreaker implements Closeable {
         if (throwable instanceof SQLException sqlException) {
             final String sqlState = sqlException.getSQLState();
             if (sqlState != null
-                && (sqlState.startsWith("08") || STANDBY_UNAVAILABLE_SQL_STATES.contains(sqlState))) {
+                && (sqlState.startsWith("08") || DATABASE_UNAVAILABLE_SQL_STATES.contains(sqlState))) {
                 return true;
             }
             if (hasConnectivityOrTimeoutCause(sqlException.getNextException(), seen)) {
@@ -268,8 +278,8 @@ final class StandbyCircuitBreaker implements Closeable {
         return false;
     }
 
-    private static boolean probeStandby(final HikariDataSource readDataSource) {
-        try (Connection connection = readDataSource.getConnection();
+    private static boolean probe(final String name, final HikariDataSource dataSource) {
+        try (Connection connection = dataSource.getConnection();
              Statement statement = connection.createStatement()) {
             statement.execute("SELECT 1");
             // `PostgresControlPlane.dataSourceConfig` disables auto-commit, so `SELECT 1` opens a
@@ -279,22 +289,22 @@ final class StandbyCircuitBreaker implements Closeable {
             }
             return true;
         } catch (final Exception e) {
-            LOGGER.debug("Standby SELECT 1 probe failed", e);
+            LOGGER.debug("The {} SELECT 1 probe failed", name, e);
             return false;
         }
     }
 
-    private static void softEvictConnections(final HikariDataSource readDataSource) {
-        final HikariPoolMXBean poolMXBean = readDataSource.getHikariPoolMXBean();
+    private static void softEvictConnections(final HikariDataSource dataSource) {
+        final HikariPoolMXBean poolMXBean = dataSource.getHikariPoolMXBean();
         if (poolMXBean != null) {
             poolMXBean.softEvictConnections();
         }
     }
 
-    private static ScheduledExecutorService createProbeScheduler() {
+    private static ScheduledExecutorService createProbeScheduler(final String name) {
         final ScheduledThreadPoolExecutor executor = new ScheduledThreadPoolExecutor(
             1,
-            new InklessThreadFactory("inkless-pg-standby-probe-", true)
+            new InklessThreadFactory("inkless-pg-" + name + "-probe-", true)
         );
         executor.setRemoveOnCancelPolicy(true);
         return executor;
@@ -314,6 +324,6 @@ final class StandbyCircuitBreaker implements Closeable {
             }
         }
         probeScheduler.shutdownNow();
-        metrics.unregisterStandbyCircuitBreaker(openSupplier);
+        unregisterOpenGauge.accept(openSupplier);
     }
 }

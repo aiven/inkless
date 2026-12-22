@@ -520,6 +520,20 @@ class FileCommitterTest {
     }
 
     @Test
+    void commitCircuitStatusComesFromTheControlPlane() {
+        final FileCommitter committer = new FileCommitter(
+                BROKER_ID, controlPlane, OBJECT_KEY_CREATOR, storage,
+                KEY_ALIGNMENT_STRATEGY, OBJECT_CACHE, BATCH_COORDINATE_CACHE, time,
+                3, Duration.ofMillis(100),
+                executorServiceUpload, executorServiceCommit, executorServiceCacheStore,
+                metrics, 2);
+        when(controlPlane.isCommitCircuitOpen()).thenReturn(false, true);
+
+        assertThat(committer.commitCircuitOpen()).isFalse();
+        assertThat(committer.commitCircuitOpen()).isTrue();
+    }
+
+    @Test
     @SuppressWarnings("unchecked")
     void failedUploadNeverCountsTowardTheBacklog() throws Exception {
         doThrow(new StorageBackendException("test"))
