@@ -672,15 +672,19 @@ class ReplicaManager(val config: KafkaConfig,
           inklessRetentionEnforcer.foreach(_.run())
         }, config.logInitialTaskDelayMs, 500L)  // the real interval is inside
 
+      val fileCleanerIntervalMs = sharedState.config().fileCleanerInterval().toMillis
+      val fileCleanerTickMs = math.min(500L, math.max(1L, fileCleanerIntervalMs))
       scheduler.schedule("inkless-file-cleaner",
         () => ReplicaManager.runIfControlPlaneAvailable(availability, "inkless-file-cleaner") {
           inklessFileCleaner.foreach(_.run())
-        }, sharedState.config().fileCleanerInterval().toMillis, sharedState.config().fileCleanerInterval().toMillis)
+        }, fileCleanerIntervalMs, fileCleanerTickMs)  // steady-state interval lives inside FileCleaner
 
+      val topicPurgerIntervalMs = sharedState.config().topicPurgerInterval().toMillis
+      val topicPurgerTickMs = math.min(500L, math.max(1L, topicPurgerIntervalMs))
       scheduler.schedule("inkless-topic-purger",
         () => ReplicaManager.runIfControlPlaneAvailable(availability, "inkless-topic-purger") {
           inklessTopicPurger.foreach(_.run())
-        }, sharedState.config().topicPurgerInterval().toMillis, sharedState.config().topicPurgerInterval().toMillis)
+        }, topicPurgerIntervalMs, topicPurgerTickMs)  // steady-state interval lives inside TopicPurger
 
       // Drains reports buffered through `CrossTierLogStartReporter.enqueue`. The leader reports synchronously
       // through `report`, so this task only matters for callers that use `enqueue`.

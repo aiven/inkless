@@ -84,6 +84,12 @@ class InklessMetadataView(val metadataCache: KRaftMetadataCache, val defaultConf
   override def getConsolidatingDisklessTopicPartitions: util.Set[TopicIdPartition] =
     topicPartitions(isConsolidating)
 
+  override def isClusterMaintenanceBroker(brokerId: Int): Boolean =
+    metadataCache.currentImage().cluster().brokers().values().asScala
+      .filterNot(_.fenced())
+      .minByOption(b => (b.inControlledShutdown(), b.id()))
+      .exists(_.id() == brokerId)
+
   /**
    * Returns the number of diskless partitions whose replicas include the given broker.
    */

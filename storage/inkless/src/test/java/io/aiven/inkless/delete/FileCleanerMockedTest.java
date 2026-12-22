@@ -20,6 +20,8 @@ package io.aiven.inkless.delete;
 import org.apache.kafka.common.utils.MockTime;
 import org.apache.kafka.common.utils.Time;
 
+import org.junit.jupiter.api.AfterEach;
+import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;
 import org.mockito.Mock;
@@ -32,6 +34,7 @@ import java.util.ArrayList;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Set;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.stream.Collectors;
 
 import io.aiven.inkless.TimeUtils;
@@ -48,10 +51,12 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyInt;
+import static org.mockito.ArgumentMatchers.anySet;
 import static org.mockito.ArgumentMatchers.argThat;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
 
 @ExtendWith(MockitoExtension.class)
@@ -68,9 +73,17 @@ class FileCleanerMockedTest {
 
     static final ObjectKeyCreator OBJECT_KEY_CREATOR = ObjectKey.creator("", false);
 
+    @BeforeEach
+    @AfterEach
+    void clearMetrics() {
+        // Earlier tests construct FileCleaner without closing it; clear the shared Yammer registry
+        // so newGauge registers each test's own FileCleanerActive supplier.
+        new FileCleanerMetrics(time, () -> true).close();
+    }
+
     @Test
     void empty() throws Exception {
-        final var cleaner = new FileCleaner(time, controlPlane, storageBackend, OBJECT_KEY_CREATOR, RETENTION_PERIOD, MAX_FILES_PER_CYCLE);
+        final var cleaner = new FileCleaner(time, controlPlane, storageBackend, OBJECT_KEY_CREATOR, RETENTION_PERIOD, MAX_FILES_PER_CYCLE, Duration.ZERO, () -> true);
         when(controlPlane.getFilesToDelete(any(), anyInt())).thenReturn(List.of());
 
         final long beforeMs = time.milliseconds();
@@ -82,7 +95,7 @@ class FileCleanerMockedTest {
 
     @Test
     void passesGracePeriodAndMaxFilesPerCycleToControlPlane() throws Exception {
-        final var cleaner = new FileCleaner(time, controlPlane, storageBackend, OBJECT_KEY_CREATOR, RETENTION_PERIOD, MAX_FILES_PER_CYCLE);
+        final var cleaner = new FileCleaner(time, controlPlane, storageBackend, OBJECT_KEY_CREATOR, RETENTION_PERIOD, MAX_FILES_PER_CYCLE, Duration.ZERO, () -> true);
         final var now = TimeUtils.now(time);
         when(controlPlane.getFilesToDelete(any(), anyInt())).thenReturn(List.of());
 
@@ -95,7 +108,7 @@ class FileCleanerMockedTest {
 
     @Test
     void single() throws Exception {
-        final var cleaner = new FileCleaner(time, controlPlane, storageBackend, OBJECT_KEY_CREATOR, RETENTION_PERIOD, MAX_FILES_PER_CYCLE);
+        final var cleaner = new FileCleaner(time, controlPlane, storageBackend, OBJECT_KEY_CREATOR, RETENTION_PERIOD, MAX_FILES_PER_CYCLE, Duration.ZERO, () -> true);
         final var objectKey = OBJECT_KEY_CREATOR.from("key");
         final var now = TimeUtils.now(time);
         when(controlPlane.getFilesToDelete(any(), anyInt()))
@@ -111,7 +124,7 @@ class FileCleanerMockedTest {
 
     @Test
     void multiple() throws Exception {
-        final var cleaner = new FileCleaner(time, controlPlane, storageBackend, OBJECT_KEY_CREATOR, RETENTION_PERIOD, MAX_FILES_PER_CYCLE);
+        final var cleaner = new FileCleaner(time, controlPlane, storageBackend, OBJECT_KEY_CREATOR, RETENTION_PERIOD, MAX_FILES_PER_CYCLE, Duration.ZERO, () -> true);
         final var objectKeys = List.of(OBJECT_KEY_CREATOR.from("key1"), OBJECT_KEY_CREATOR.create("key3"));
         when(controlPlane.getFilesToDelete(any(), anyInt()))
             .thenReturn(List.of(
@@ -128,7 +141,7 @@ class FileCleanerMockedTest {
 
     @Test
     void dereferencesOnlyKeysConfirmedDeleted() throws Exception {
-        final var cleaner = new FileCleaner(time, controlPlane, storageBackend, OBJECT_KEY_CREATOR, RETENTION_PERIOD, MAX_FILES_PER_CYCLE);
+        final var cleaner = new FileCleaner(time, controlPlane, storageBackend, OBJECT_KEY_CREATOR, RETENTION_PERIOD, MAX_FILES_PER_CYCLE, Duration.ZERO, () -> true);
         final var deleted = OBJECT_KEY_CREATOR.from("deleted");
         final var throttled = OBJECT_KEY_CREATOR.from("throttled");
         final var now = TimeUtils.now(time);
@@ -149,7 +162,7 @@ class FileCleanerMockedTest {
 
     @Test
     void skipsControlPlaneWhenNothingDeleted() throws Exception {
-        final var cleaner = new FileCleaner(time, controlPlane, storageBackend, OBJECT_KEY_CREATOR, RETENTION_PERIOD, MAX_FILES_PER_CYCLE);
+        final var cleaner = new FileCleaner(time, controlPlane, storageBackend, OBJECT_KEY_CREATOR, RETENTION_PERIOD, MAX_FILES_PER_CYCLE, Duration.ZERO, () -> true);
         final var objectKey = OBJECT_KEY_CREATOR.from("key");
         final var now = TimeUtils.now(time);
         when(controlPlane.getFilesToDelete(any(), anyInt()))
@@ -165,7 +178,7 @@ class FileCleanerMockedTest {
 
     @Test
     void swallowsStorageFailureWithoutTouchingControlPlane() throws Exception {
-        final var cleaner = new FileCleaner(time, controlPlane, storageBackend, OBJECT_KEY_CREATOR, RETENTION_PERIOD, MAX_FILES_PER_CYCLE);
+        final var cleaner = new FileCleaner(time, controlPlane, storageBackend, OBJECT_KEY_CREATOR, RETENTION_PERIOD, MAX_FILES_PER_CYCLE, Duration.ZERO, () -> true);
         final var objectKey = OBJECT_KEY_CREATOR.from("key");
         final var now = TimeUtils.now(time);
         when(controlPlane.getFilesToDelete(any(), anyInt()))
@@ -180,7 +193,7 @@ class FileCleanerMockedTest {
 
     @Test
     void tracksLastSuccessfulCycle() throws Exception {
-        final var cleaner = new FileCleaner(time, controlPlane, storageBackend, OBJECT_KEY_CREATOR, RETENTION_PERIOD, MAX_FILES_PER_CYCLE);
+        final var cleaner = new FileCleaner(time, controlPlane, storageBackend, OBJECT_KEY_CREATOR, RETENTION_PERIOD, MAX_FILES_PER_CYCLE, Duration.ZERO, () -> true);
         when(controlPlane.getFilesToDelete(any(), anyInt())).thenReturn(List.of());
 
         assertEquals(-1, cleaner.metrics.lastSuccessfulCleanupTimeMs.get());
@@ -195,7 +208,7 @@ class FileCleanerMockedTest {
 
     @Test
     void errorBackoffSkipsTicksUntilEligible() throws Exception {
-        final var cleaner = new FileCleaner(time, controlPlane, storageBackend, OBJECT_KEY_CREATOR, RETENTION_PERIOD, MAX_FILES_PER_CYCLE);
+        final var cleaner = new FileCleaner(time, controlPlane, storageBackend, OBJECT_KEY_CREATOR, RETENTION_PERIOD, MAX_FILES_PER_CYCLE, Duration.ZERO, () -> true);
         when(controlPlane.getFilesToDelete(any(), anyInt()))
             .thenThrow(new RuntimeException("boom"))
             .thenReturn(List.of());
@@ -216,7 +229,7 @@ class FileCleanerMockedTest {
 
     @Test
     void propagatesControlPlaneUnavailableExceptionWithoutTouchingStorage() throws Exception {
-        final var cleaner = new FileCleaner(time, controlPlane, storageBackend, OBJECT_KEY_CREATOR, RETENTION_PERIOD, MAX_FILES_PER_CYCLE);
+        final var cleaner = new FileCleaner(time, controlPlane, storageBackend, OBJECT_KEY_CREATOR, RETENTION_PERIOD, MAX_FILES_PER_CYCLE, Duration.ZERO, () -> true);
         when(controlPlane.getFilesToDelete(any(), anyInt()))
             .thenThrow(new ControlPlaneUnavailableException("No diskless control plane is configured"));
 
@@ -230,7 +243,7 @@ class FileCleanerMockedTest {
 
     @Test
     void doesNotRecordSaturatedCycleWhenMaxFilesPerCycleReached() throws Exception {
-        final var cleaner = new FileCleaner(time, controlPlane, storageBackend, OBJECT_KEY_CREATOR, RETENTION_PERIOD, MAX_FILES_PER_CYCLE);
+        final var cleaner = new FileCleaner(time, controlPlane, storageBackend, OBJECT_KEY_CREATOR, RETENTION_PERIOD, MAX_FILES_PER_CYCLE, Duration.ZERO, () -> true);
         final var now = TimeUtils.now(time);
         final List<FileToDelete> returned = new ArrayList<>();
         for (int i = 0; i < MAX_FILES_PER_CYCLE; i++) {
@@ -246,7 +259,7 @@ class FileCleanerMockedTest {
 
     @Test
     void recordsSaturatedCycleWhenMaxFilesPlusOnePerCycleReached() throws Exception {
-        final var cleaner = new FileCleaner(time, controlPlane, storageBackend, OBJECT_KEY_CREATOR, RETENTION_PERIOD, MAX_FILES_PER_CYCLE);
+        final var cleaner = new FileCleaner(time, controlPlane, storageBackend, OBJECT_KEY_CREATOR, RETENTION_PERIOD, MAX_FILES_PER_CYCLE, Duration.ZERO, () -> true);
         final var now = TimeUtils.now(time);
         final List<FileToDelete> returned = new ArrayList<>();
         // max + 1 to calculate saturation
@@ -263,7 +276,7 @@ class FileCleanerMockedTest {
 
     @Test
     void doesNotOverflowTheProbeAtMaxFilesPerCycleLimit() throws Exception {
-        final var cleaner = new FileCleaner(time, controlPlane, storageBackend, OBJECT_KEY_CREATOR, RETENTION_PERIOD, Integer.MAX_VALUE);
+        final var cleaner = new FileCleaner(time, controlPlane, storageBackend, OBJECT_KEY_CREATOR, RETENTION_PERIOD, Integer.MAX_VALUE, Duration.ZERO, () -> true);
         final var now = TimeUtils.now(time);
         when(controlPlane.getFilesToDelete(any(), anyInt()))
             .thenReturn(List.of(new FileToDelete(OBJECT_KEY_CREATOR.from("key").value(), now.minus(Duration.ofMinutes(15)))));
@@ -277,7 +290,7 @@ class FileCleanerMockedTest {
 
     @Test
     void doesNotRecordSaturatedCycleBelowMaxFilesPerCycle() throws Exception {
-        final var cleaner = new FileCleaner(time, controlPlane, storageBackend, OBJECT_KEY_CREATOR, RETENTION_PERIOD, MAX_FILES_PER_CYCLE);
+        final var cleaner = new FileCleaner(time, controlPlane, storageBackend, OBJECT_KEY_CREATOR, RETENTION_PERIOD, MAX_FILES_PER_CYCLE, Duration.ZERO, () -> true);
         final var now = TimeUtils.now(time);
         when(controlPlane.getFilesToDelete(any(), anyInt()))
             .thenReturn(List.of(new FileToDelete(OBJECT_KEY_CREATOR.from("key").value(), now.minus(Duration.ofMinutes(15)))));
@@ -285,5 +298,92 @@ class FileCleanerMockedTest {
         cleaner.run();
 
         assertEquals(0, cleaner.metrics.fileCleanerCycleSaturated.sum());
+    }
+
+    @Test
+    void skipsControlPlaneAndStorageWhenStandby() throws Exception {
+        try (final var cleaner = new FileCleaner(
+            time, controlPlane, storageBackend, OBJECT_KEY_CREATOR, RETENTION_PERIOD, MAX_FILES_PER_CYCLE, Duration.ZERO, () -> false)) {
+            assertEquals(0, cleaner.metrics.fileCleanerActive.value());
+
+            cleaner.run();
+
+            verifyNoInteractions(controlPlane, storageBackend);
+            assertEquals(-1, cleaner.metrics.lastSuccessfulCleanupTimeMs.get());
+        }
+    }
+
+    @Test
+    void resetsAgeGaugeAndBackoffOnDemotionAndResumesOnPromotion() throws Exception {
+        final AtomicBoolean designated = new AtomicBoolean(true);
+        try (final var cleaner = new FileCleaner(
+            time, controlPlane, storageBackend, OBJECT_KEY_CREATOR, RETENTION_PERIOD, MAX_FILES_PER_CYCLE, Duration.ZERO, designated::get)) {
+            assertEquals(1, cleaner.metrics.fileCleanerActive.value());
+
+            when(controlPlane.getFilesToDelete(any(), anyInt()))
+                .thenReturn(List.of())
+                .thenThrow(new RuntimeException("transient failure"))
+                .thenReturn(List.of());
+
+            // Active run succeeds and stamps liveness timestamp.
+            cleaner.run();
+            assertEquals(time.milliseconds(), cleaner.metrics.lastSuccessfulCleanupTimeMs.get());
+
+            // Arm error backoff while active and confirm the cleaner skips the next active tick.
+            cleaner.run();
+            cleaner.run();
+            verify(controlPlane, times(2)).getFilesToDelete(any(), anyInt());
+
+            designated.set(false);
+            assertEquals(0, cleaner.metrics.fileCleanerActive.value());
+            // Gauge lambda gates immediately on standby even before run() executes the reset.
+            assertEquals(-1L, cleaner.metrics.lastSuccessfulCleanupAgeMs.value());
+            cleaner.run();
+            assertEquals(-1, cleaner.metrics.lastSuccessfulCleanupTimeMs.get());
+
+            // Re-promote immediately without advancing time: cleared backoff lets the next tick run at once.
+            designated.set(true);
+            assertEquals(1, cleaner.metrics.fileCleanerActive.value());
+            cleaner.run();
+            assertEquals(time.milliseconds(), cleaner.metrics.lastSuccessfulCleanupTimeMs.get());
+            verify(controlPlane, times(3)).getFilesToDelete(any(), anyInt());
+        }
+    }
+
+    @Test
+    void continuesNextTickWhenSaturatedWithProgressAndPacesOtherwise() throws Exception {
+        final Duration interval = Duration.ofMinutes(2);
+        final int cap = 2;
+        final var now = TimeUtils.now(time);
+        final var f1 = new FileToDelete(OBJECT_KEY_CREATOR.from("k1").value(), now.minus(Duration.ofMinutes(5)));
+        final var f2 = new FileToDelete(OBJECT_KEY_CREATOR.from("k2").value(), now.minus(Duration.ofMinutes(5)));
+        final var f3 = new FileToDelete(OBJECT_KEY_CREATOR.from("k3").value(), now.minus(Duration.ofMinutes(5)));
+
+        try (final var cleaner = new FileCleaner(
+            time, controlPlane, storageBackend, OBJECT_KEY_CREATOR, RETENTION_PERIOD, cap, interval, () -> true)) {
+            when(controlPlane.getFilesToDelete(any(), anyInt()))
+                .thenReturn(List.of(f1, f2, f3))  // saturated (3 > cap 2), deletes succeed -> run next tick
+                .thenReturn(List.of(f1, f2, f3))  // saturated, storage confirms 0 -> wait full interval
+                .thenReturn(List.of());           // caught up -> wait full interval
+            when(storageBackend.delete(anySet()))
+                .thenReturn(Set.of(OBJECT_KEY_CREATOR.from("k1"), OBJECT_KEY_CREATOR.from("k2")))
+                .thenReturn(Set.of());
+
+            // Tick 1: saturated with confirmed deletes -> eligible immediately on next tick.
+            cleaner.run();
+            time.sleep(500L);
+            // Tick 2: runs immediately, saturated with 0 confirmed deletes -> waits full interval.
+            cleaner.run();
+            time.sleep(500L);
+            cleaner.run();
+            verify(controlPlane, times(2)).getFilesToDelete(any(), anyInt());
+
+            // After full interval elapses, tick 3 runs and finds nothing -> waits full interval again.
+            time.sleep(interval.toMillis());
+            cleaner.run();
+            time.sleep(500L);
+            cleaner.run();
+            verify(controlPlane, times(3)).getFilesToDelete(any(), anyInt());
+        }
     }
 }

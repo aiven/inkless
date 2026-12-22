@@ -244,7 +244,7 @@ Under ``inkless.``
   * Importance: low
 
 ``file.cleaner.interval.ms``
-  The interval with which to clean up files marked for deletion. Together with file.cleaner.max.files.per.cycle, this interval sets the rate at which files marked for deletion drain.
+  The steady-state interval with which the elected maintenance broker cleans up files marked for deletion. When a cycle hits file.cleaner.max.files.per.cycle and deletes files, the cleaner continues on the next scheduler tick until the backlog drains.
 
   * Type: int
   * Default: 120000 (2 minutes)
@@ -252,7 +252,7 @@ Under ``inkless.``
   * Importance: low
 
 ``file.cleaner.max.files.per.cycle``
-  The maximum number of files a single file cleaning cycle may delete, per broker. Bounds both the control-plane query and the object-storage delete volume, so it also paces deletes: the per-broker delete rate is at most this value divided by file.cleaner.interval.ms, and every broker runs its own cleaner. Keep it above the number of files that can be marked between two cycles, otherwise the backlog grows; 0 means unbounded.
+  The maximum number of files one file cleaning cycle may delete on the elected maintenance broker. Bounds both the control-plane query and the object-storage delete volume. When a cycle hits this cap and confirms deletes, the cleaner continues on the next scheduler tick so backlogs drain in bounded batches. 0 means unbounded.
 
   * Type: int
   * Default: 20000
@@ -315,7 +315,7 @@ Under ``inkless.``
   * Importance: low
 
 ``topic.purger.interval.ms``
-  The interval with which to drain batches from soft-deleted diskless logs. DELETE_TOPICS returns after the controller stamps the logs. This interval and topic.purger.max.batches.per.cycle set how fast brokers reclaim those rows. Every broker runs its own purger.
+  The steady-state interval with which the elected maintenance broker drains batches from soft-deleted diskless logs. DELETE_TOPICS returns after the controller stamps the logs. When a purge cycle makes progress and more work remains, the purger continues on the next scheduler tick until caught up.
 
   * Type: int
   * Default: 60000 (1 minute)
@@ -323,7 +323,7 @@ Under ``inkless.``
   * Importance: low
 
 ``topic.purger.max.batches.per.cycle``
-  The maximum number of batches a single topic purge cycle may delete, per broker. The same bound applies to empty soft-deleted logs dropped in that cycle. The per-broker drain rate is at most this value divided by topic.purger.interval.ms, and every broker runs its own purger. With the defaults that is 20000 batches per broker per minute. A deleted topic's objects stay until the purger marks the files and FileCleaner passes file.cleaner.retention.period.ms. Each cycle is one transaction. 0 drains every remaining batch in that transaction and holds back autovacuum on the control-plane database until it commits. Use 0 only in tests or a maintenance window.
+  The maximum number of batches one topic purge cycle may delete on the elected maintenance broker. The same bound applies to empty soft-deleted logs dropped in that cycle. A deleted topic's objects stay until the purger marks the files and FileCleaner passes file.cleaner.retention.period.ms. Each cycle is one transaction, and the purger continues on the next scheduler tick while more deleted work remains so deep backlogs drain without oversized transactions. 0 drains every remaining batch in one transaction and holds back autovacuum on the control-plane database until it commits. Use 0 only in tests or a maintenance window.
 
   * Type: int
   * Default: 20000

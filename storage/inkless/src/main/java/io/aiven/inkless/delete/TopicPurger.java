@@ -26,7 +26,9 @@ import org.slf4j.LoggerFactory;
 import java.io.Closeable;
 import java.io.IOException;
 import java.time.Duration;
+import java.util.Objects;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.function.BooleanSupplier;
 
 import io.aiven.inkless.TimeUtils;
 import io.aiven.inkless.common.SharedState;
@@ -42,33 +44,58 @@ public class TopicPurger implements Runnable, Closeable {
     final Time time;
     final ControlPlane controlPlane;
     final int maxBatchesPerCycle;
+    final Duration interval;
     final TopicPurgerMetrics metrics;
+    private final BooleanSupplier isDesignatedRunner;
     private final ExponentialBackoff errorBackoff = new ExponentialBackoff(100, 2, 60 * 1000, 0.2);
     private final AtomicInteger attempts = new AtomicInteger();
-    // A sleep in `run()` holds a thread of the shared `KafkaScheduler`. If a run outlasts the interval,
-    // `scheduleAtFixedRate` fires the missed ticks back to back past `topic.purger.max.batches.per.cycle`.
+    // A sleep in `run()` holds a thread of the shared `KafkaScheduler`. Use a timestamp gate for
+    // steady-state pacing, error backoff, and next-tick continuation while deleted work remains.
     private volatile long nextEligibleMs;
+    private boolean wasActive;
 
     public TopicPurger(SharedState sharedState) {
         this(
             sharedState.time(),
             sharedState.controlPlane(),
-            sharedState.config().topicPurgerMaxBatchesPerCycle()
+            sharedState.config().topicPurgerMaxBatchesPerCycle(),
+            sharedState.config().topicPurgerInterval(),
+            () -> sharedState.metadata().isClusterMaintenanceBroker(sharedState.brokerId())
         );
     }
 
     // package-private constructor for testing
     TopicPurger(Time time,
                 ControlPlane controlPlane,
-                int maxBatchesPerCycle) {
+                int maxBatchesPerCycle,
+                Duration interval,
+                BooleanSupplier isDesignatedRunner) {
         this.time = time;
         this.controlPlane = controlPlane;
         this.maxBatchesPerCycle = maxBatchesPerCycle;
-        this.metrics = new TopicPurgerMetrics(time);
+        this.interval = Objects.requireNonNull(interval, "interval cannot be null");
+        this.isDesignatedRunner = Objects.requireNonNull(isDesignatedRunner, "isDesignatedRunner cannot be null");
+        this.metrics = new TopicPurgerMetrics(time, this.isDesignatedRunner);
     }
 
     @Override
     public void run() {
+        // Gate before pacing and backoff so a demoted broker clears stale state immediately
+        // instead of holding frozen values across leadership changes.
+        if (!isDesignatedRunner.getAsBoolean()) {
+            if (wasActive) {
+                LOGGER.info("Yielded cluster maintenance role for topic purging");
+                wasActive = false;
+            }
+            attempts.set(0);
+            nextEligibleMs = 0;
+            metrics.recordTopicPurgerStandby();
+            return;
+        }
+        if (!wasActive) {
+            LOGGER.info("Assumed cluster maintenance role for topic purging");
+            wasActive = true;
+        }
         if (time.milliseconds() < nextEligibleMs) {
             return;
         }
@@ -98,6 +125,9 @@ public class TopicPurger implements Runnable, Closeable {
 
             attempts.set(0);
             metrics.recordTopicPurgerCycleSucceeded();
+            // Continue draining on the next scheduler tick when work remains and this cycle made
+            // progress. If `isEmpty()` is true, wait the full interval to avoid spinning.
+            nextEligibleMs = (result.moreRemain() && !result.isEmpty()) ? 0 : time.milliseconds() + interval.toMillis();
         } catch (final ControlPlaneUnavailableException e) {
             // Let the caller (ReplicaManager.runIfControlPlaneAvailable) catch this and skip quietly.
             // Arming the error backoff here would also delay the first tick after the control plane

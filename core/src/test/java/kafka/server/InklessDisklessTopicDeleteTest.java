@@ -93,7 +93,7 @@ public class InklessDisklessTopicDeleteTest {
     private static final String TOPIC_NAME = "async-delete-topic";
     private static final int NUM_BROKERS = 2;
     private static final int NUM_PARTITIONS = 2;
-    // One record per commit so TopicPurger has more batch rows than one parallel cycle can drain.
+    // One record per commit so TopicPurger needs multiple cycles to drain the deleted topic.
     private static final int NUM_RECORDS = 12;
     private static final int RECORD_VALUE_SIZE = 2048;
     private static final int PRODUCE_BUFFER_MAX_BYTES = 1024;
@@ -180,7 +180,7 @@ public class InklessDisklessTopicDeleteTest {
             final ControlPlaneSnapshot beforeDelete = readControlPlaneSnapshot(topicId);
             log.info("Control plane snapshot before delete: {}", beforeDelete);
             assertTrue(beforeDelete.batchCount() >= MIN_BATCHES_FOR_MULTI_CYCLE,
-                "Produce must leave more batches than one parallel purger cycle can drain, got "
+                "Produce must leave more batches than one purger cycle can drain, got "
                     + beforeDelete.batchCount());
             assertEquals(NUM_PARTITIONS, beforeDelete.logCount(), "Every partition must have a log row");
             assertEquals(0, beforeDelete.deletedLogCount(), "Live logs must not be stamped deleted");
@@ -211,6 +211,58 @@ public class InklessDisklessTopicDeleteTest {
                 return snapshot.fileCount() == 0
                     && countObjectsWithPrefix(s3, bucket, OBJECT_KEY_PREFIX) == 0;
             }, 90_000, () -> "FileCleaner must remove WAL objects after retention; files="
+                + readControlPlaneSnapshot(topicId).fileCount()
+                + " objects=" + countObjectsWithPrefix(s3, bucket, OBJECT_KEY_PREFIX));
+        }
+    }
+
+    @Test
+    public void testMaintenanceFailoverWhenLowestBrokerShutsDown() throws Exception {
+        final BrokerServer broker0 = cluster.brokers().get(0);
+        final BrokerServer broker1 = cluster.brokers().get(1);
+
+        // Broker 0 holds the maintenance role initially. Broker 1 stays standby.
+        TestUtils.waitForCondition(
+            () -> broker0.replicaManager().inklessMetadataView().isClusterMaintenanceBroker(0)
+                && !broker1.replicaManager().inklessMetadataView().isClusterMaintenanceBroker(1),
+            30_000,
+            () -> "Expected broker 0 to be the elected maintenance broker initially");
+
+        final Map<String, Object> clientConfigs = new HashMap<>();
+        clientConfigs.put(CommonClientConfigs.BOOTSTRAP_SERVERS_CONFIG, cluster.bootstrapServers());
+
+        final Uuid topicId;
+        try (Admin admin = AdminClient.create(clientConfigs)) {
+            topicId = createDisklessTopic(admin);
+            produceRecords(clientConfigs);
+
+            TestUtils.waitForCondition(() -> {
+                ControlPlaneSnapshot snapshot = readControlPlaneSnapshot(topicId);
+                return snapshot.batchCount() > 0 && snapshot.fileCount() > 0;
+            }, 60_000, () -> "Expected committed batches and files before shutting down broker 0");
+
+            // Shut down the elected maintenance broker; broker 1 must assume the role and drain
+            // both soft-deleted rows (TopicPurger) and S3 WAL objects (FileCleaner).
+            broker0.shutdown();
+            broker0.awaitShutdown();
+
+            TestUtils.waitForCondition(
+                () -> broker1.replicaManager().inklessMetadataView().isClusterMaintenanceBroker(1),
+                60_000,
+                () -> "Expected broker 1 to take over as maintenance broker after broker 0 shut down");
+
+            admin.deleteTopics(Collections.singletonList(TOPIC_NAME)).all().get(30, TimeUnit.SECONDS);
+            waitUntilPurged(topicId);
+            waitUntilTopicGone(admin);
+        }
+
+        try (S3Client s3 = s3Container.getS3Client()) {
+            final String bucket = s3Container.getBucketName();
+            TestUtils.waitForCondition(() -> {
+                ControlPlaneSnapshot snapshot = readControlPlaneSnapshot(topicId);
+                return snapshot.fileCount() == 0
+                    && countObjectsWithPrefix(s3, bucket, OBJECT_KEY_PREFIX) == 0;
+            }, 90_000, () -> "Broker 1 must take over FileCleaner and delete WAL objects; files="
                 + readControlPlaneSnapshot(topicId).fileCount()
                 + " objects=" + countObjectsWithPrefix(s3, bucket, OBJECT_KEY_PREFIX));
         }
@@ -292,10 +344,8 @@ public class InklessDisklessTopicDeleteTest {
 
     /**
      * With one batch per cycle, every deleting cycle hits the cap except the one that removes the
-     * last deleted log: {@code capReached} requires {@code moreRemain}. Both brokers can finish
-     * concurrently, but each probes {@code moreRemain} before it commits, so at most one of them
-     * finds every deleted log gone. That gives a floor of {@code batchesAtDelete - 1} saturated
-     * lines.
+     * last deleted log because {@code capReached} requires {@code moreRemain}. That gives a floor
+     * of {@code batchesAtDelete - 1} saturated lines.
      */
     private static void assertSaturatedAcrossMultipleCycles(LogCaptureAppender appender, long batchesAtDelete)
             throws InterruptedException {
