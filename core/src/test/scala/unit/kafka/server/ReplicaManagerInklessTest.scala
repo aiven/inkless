@@ -9486,7 +9486,7 @@ class ReplicaManagerInklessTest {
         when(replicaManager.inklessMetadataView().getClassicToDisklessStartOffset(tp)).thenReturn(sealOffset)
         when(replicaManager.inklessMetadataView().isClassicPrefixInRemoteStorage(tp)).thenReturn(true)
         when(replicaManager.inklessMetadataView().getLastClassicLeaderEpoch(tp)).thenReturn(lastClassicLeaderEpoch)
-        when(replicaManager.inklessMetadataView().getConsolidatingDisklessTopicPartitions)
+        when(replicaManager.inklessMetadataView().getConsolidatingDisklessLeaderTopicPartitions(brokerId))
           .thenReturn(util.Set.of(new TopicIdPartition(topicId, tp)))
 
         val delta = new TopicsDelta(TopicsImage.EMPTY)
