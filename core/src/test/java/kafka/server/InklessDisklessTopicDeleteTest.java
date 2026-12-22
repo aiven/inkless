@@ -75,6 +75,7 @@ import software.amazon.awssdk.services.s3.model.ListObjectsV2Request;
 import software.amazon.awssdk.services.s3.model.ListObjectsV2Response;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 /**
@@ -211,6 +212,60 @@ public class InklessDisklessTopicDeleteTest {
                 return snapshot.fileCount() == 0
                     && countObjectsWithPrefix(s3, bucket, OBJECT_KEY_PREFIX) == 0;
             }, 90_000, () -> "FileCleaner must remove WAL objects after retention; files="
+                + readControlPlaneSnapshot(topicId).fileCount()
+                + " objects=" + countObjectsWithPrefix(s3, bucket, OBJECT_KEY_PREFIX));
+        }
+    }
+
+    @Test
+    public void testMaintenanceFailoverWhenLowestBrokerShutsDown() throws Exception {
+        final BrokerServer broker0 = cluster.brokers().get(0);
+        final BrokerServer broker1 = cluster.brokers().get(1);
+
+        // Broker 0 holds the maintenance role initially. Broker 1 stays standby.
+        TestUtils.waitForCondition(
+            () -> broker0.replicaManager().inklessMetadataView().isClusterMaintenanceBroker(0)
+                && !broker1.replicaManager().inklessMetadataView().isClusterMaintenanceBroker(1),
+            30_000,
+            () -> "Expected broker 0 to be the elected maintenance broker initially");
+        assertTrue(broker0.replicaManager().inklessMetadataView().isClusterMaintenanceBroker(0));
+        assertFalse(broker1.replicaManager().inklessMetadataView().isClusterMaintenanceBroker(1));
+
+        final Map<String, Object> clientConfigs = new HashMap<>();
+        clientConfigs.put(CommonClientConfigs.BOOTSTRAP_SERVERS_CONFIG, cluster.bootstrapServers());
+
+        final Uuid topicId;
+        try (Admin admin = AdminClient.create(clientConfigs)) {
+            topicId = createDisklessTopic(admin);
+            produceRecords(clientConfigs);
+
+            TestUtils.waitForCondition(() -> {
+                ControlPlaneSnapshot snapshot = readControlPlaneSnapshot(topicId);
+                return snapshot.batchCount() > 0 && snapshot.fileCount() > 0;
+            }, 60_000, () -> "Expected committed batches and files before shutting down broker 0");
+
+            // Shut down the elected maintenance broker; broker 1 must assume the role and drain
+            // both soft-deleted rows (TopicPurger) and S3 WAL objects (FileCleaner).
+            broker0.shutdown();
+            broker0.awaitShutdown();
+
+            TestUtils.waitForCondition(
+                () -> broker1.replicaManager().inklessMetadataView().isClusterMaintenanceBroker(1),
+                60_000,
+                () -> "Expected broker 1 to take over as maintenance broker after broker 0 shut down");
+
+            admin.deleteTopics(Collections.singletonList(TOPIC_NAME)).all().get(30, TimeUnit.SECONDS);
+            waitUntilPurged(topicId);
+            waitUntilTopicGone(admin);
+        }
+
+        try (S3Client s3 = s3Container.getS3Client()) {
+            final String bucket = s3Container.getBucketName();
+            TestUtils.waitForCondition(() -> {
+                ControlPlaneSnapshot snapshot = readControlPlaneSnapshot(topicId);
+                return snapshot.fileCount() == 0
+                    && countObjectsWithPrefix(s3, bucket, OBJECT_KEY_PREFIX) == 0;
+            }, 90_000, () -> "Broker 1 must take over FileCleaner and delete WAL objects; files="
                 + readControlPlaneSnapshot(topicId).fileCount()
                 + " objects=" + countObjectsWithPrefix(s3, bucket, OBJECT_KEY_PREFIX));
         }

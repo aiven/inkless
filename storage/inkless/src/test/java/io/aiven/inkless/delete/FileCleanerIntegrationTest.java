@@ -156,6 +156,7 @@ class FileCleanerIntegrationTest {
     @BeforeEach
     void setup() {
         when(metadataView.getTopicConfig(anyString())).thenReturn(new LogConfig(Map.of()));
+        when(metadataView.isClusterMaintenanceBroker(BROKER_ID)).thenReturn(true);
 
         controlPlane = new InMemoryControlPlane(time);
         controlPlane.configure(Map.of());

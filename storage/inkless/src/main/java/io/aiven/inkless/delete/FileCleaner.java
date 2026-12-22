@@ -28,8 +28,10 @@ import java.io.IOException;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.List;
+import java.util.Objects;
 import java.util.Set;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.function.BooleanSupplier;
 import java.util.stream.Collectors;
 
 import io.aiven.inkless.TimeUtils;
@@ -53,6 +55,7 @@ public class FileCleaner implements Runnable, Closeable {
     final Duration retentionPeriod;
     final int maxFilesPerCycle;
     final FileCleanerMetrics metrics;
+    private final BooleanSupplier isDesignatedRunner;
     private final ExponentialBackoff errorBackoff = new ExponentialBackoff(100, 2, 60 * 1000, 0.2);
 
     /**
@@ -71,7 +74,8 @@ public class FileCleaner implements Runnable, Closeable {
             sharedState.backgroundStorage(),
             sharedState.objectKeyCreator(),
             sharedState.config().fileCleanerRetentionPeriod(),
-            sharedState.config().fileCleanerMaxFilesPerCycle()
+            sharedState.config().fileCleanerMaxFilesPerCycle(),
+            () -> sharedState.metadata().isClusterMaintenanceBroker(sharedState.brokerId())
         );
     }
 
@@ -82,18 +86,38 @@ public class FileCleaner implements Runnable, Closeable {
                 ObjectKeyCreator objectKeyCreator,
                 Duration retentionPeriod,
                 int maxFilesPerCycle) {
+        this(time, controlPlane, storage, objectKeyCreator, retentionPeriod, maxFilesPerCycle, () -> true);
+    }
+
+    // package-private constructor for testing
+    FileCleaner(Time time,
+                ControlPlane controlPlane,
+                StorageBackend storage,
+                ObjectKeyCreator objectKeyCreator,
+                Duration retentionPeriod,
+                int maxFilesPerCycle,
+                BooleanSupplier isDesignatedRunner) {
         this.time = time;
         this.controlPlane = controlPlane;
         this.storage = storage;
         this.objectKeyCreator = objectKeyCreator;
         this.retentionPeriod = retentionPeriod;
         this.maxFilesPerCycle = maxFilesPerCycle;
-        this.metrics = new FileCleanerMetrics(time);
+        this.isDesignatedRunner = Objects.requireNonNull(isDesignatedRunner, "isDesignatedRunner cannot be null");
+        this.metrics = new FileCleanerMetrics(time, this.isDesignatedRunner);
     }
 
 
     @Override
     public void run() {
+        // Gate before backoff so a demoted broker clears stale backoff and age gauges immediately
+        // instead of holding a frozen timestamp across leadership changes.
+        if (!isDesignatedRunner.getAsBoolean()) {
+            attempts.set(0);
+            nextEligibleMs = 0;
+            metrics.recordFileCleanerStandby();
+            return;
+        }
         if (time.milliseconds() < nextEligibleMs) {
             return;
         }

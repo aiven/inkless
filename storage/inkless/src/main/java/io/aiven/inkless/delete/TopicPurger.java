@@ -26,7 +26,9 @@ import org.slf4j.LoggerFactory;
 import java.io.Closeable;
 import java.io.IOException;
 import java.time.Duration;
+import java.util.Objects;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.function.BooleanSupplier;
 
 import io.aiven.inkless.TimeUtils;
 import io.aiven.inkless.common.SharedState;
@@ -43,6 +45,7 @@ public class TopicPurger implements Runnable, Closeable {
     final ControlPlane controlPlane;
     final int maxBatchesPerCycle;
     final TopicPurgerMetrics metrics;
+    private final BooleanSupplier isDesignatedRunner;
     private final ExponentialBackoff errorBackoff = new ExponentialBackoff(100, 2, 60 * 1000, 0.2);
     private final AtomicInteger attempts = new AtomicInteger();
     // A sleep in `run()` holds a thread of the shared `KafkaScheduler`. If a run outlasts the interval,
@@ -53,7 +56,8 @@ public class TopicPurger implements Runnable, Closeable {
         this(
             sharedState.time(),
             sharedState.controlPlane(),
-            sharedState.config().topicPurgerMaxBatchesPerCycle()
+            sharedState.config().topicPurgerMaxBatchesPerCycle(),
+            () -> sharedState.metadata().isClusterMaintenanceBroker(sharedState.brokerId())
         );
     }
 
@@ -61,14 +65,31 @@ public class TopicPurger implements Runnable, Closeable {
     TopicPurger(Time time,
                 ControlPlane controlPlane,
                 int maxBatchesPerCycle) {
+        this(time, controlPlane, maxBatchesPerCycle, () -> true);
+    }
+
+    // package-private constructor for testing
+    TopicPurger(Time time,
+                ControlPlane controlPlane,
+                int maxBatchesPerCycle,
+                BooleanSupplier isDesignatedRunner) {
         this.time = time;
         this.controlPlane = controlPlane;
         this.maxBatchesPerCycle = maxBatchesPerCycle;
-        this.metrics = new TopicPurgerMetrics(time);
+        this.isDesignatedRunner = Objects.requireNonNull(isDesignatedRunner, "isDesignatedRunner cannot be null");
+        this.metrics = new TopicPurgerMetrics(time, this.isDesignatedRunner);
     }
 
     @Override
     public void run() {
+        // Gate before backoff so a demoted broker clears stale backoff, age, and remaining-work
+        // gauges immediately instead of holding frozen values across leadership changes.
+        if (!isDesignatedRunner.getAsBoolean()) {
+            attempts.set(0);
+            nextEligibleMs = 0;
+            metrics.recordTopicPurgerStandby();
+            return;
+        }
         if (time.milliseconds() < nextEligibleMs) {
             return;
         }

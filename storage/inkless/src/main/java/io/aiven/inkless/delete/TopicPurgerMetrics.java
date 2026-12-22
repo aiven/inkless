@@ -21,6 +21,7 @@ import org.apache.kafka.common.MetricNameTemplate;
 import org.apache.kafka.common.utils.Time;
 import org.apache.kafka.server.metrics.KafkaMetricsGroup;
 
+import com.yammer.metrics.core.Gauge;
 import com.yammer.metrics.core.Histogram;
 
 import java.util.List;
@@ -29,6 +30,7 @@ import java.util.Objects;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.LongAdder;
+import java.util.function.BooleanSupplier;
 
 public class TopicPurgerMetrics {
     private static final String GROUP = TopicPurger.class.getSimpleName();
@@ -48,14 +50,17 @@ public class TopicPurgerMetrics {
     static final String LAST_SUCCESSFUL_TOPIC_PURGE_AGE_MS = "LastSuccessfulTopicPurgeAgeMs";
     private static final String LAST_SUCCESSFUL_TOPIC_PURGE_AGE_MS_DOC = "Milliseconds since the last topic purge "
         + "cycle completed without error, including cycles that found nothing to purge; -1 if no cycle has "
-        + "completed since startup. This stays fresh while a backlog remains, so pair it with "
-        + "TopicPurgerWorkRemain and TopicPurgerBatchesRate.";
+        + "completed since startup or this broker isn't the elected maintenance broker. This stays fresh while a "
+        + "backlog remains, so pair it with TopicPurgerWorkRemain and TopicPurgerBatchesRate.";
     static final String TOPIC_PURGER_CYCLE_SATURATED_RATE = "TopicPurgerCycleSaturatedRate";
     private static final String TOPIC_PURGER_CYCLE_SATURATED_RATE_DOC = "Total number of topic purge cycles that "
         + "hit topic.purger.max.batches.per.cycle, leaving work for the next cycle";
     static final String TOPIC_PURGER_WORK_REMAIN = "TopicPurgerWorkRemain";
     private static final String TOPIC_PURGER_WORK_REMAIN_DOC = "1 if the last successful topic purge cycle left "
-        + "soft-deleted logs, including rows another broker holds; 0 otherwise";
+        + "soft-deleted logs, including rows another broker holds; 0 otherwise or when this broker is standby";
+    static final String TOPIC_PURGER_ACTIVE = "TopicPurgerActive";
+    private static final String TOPIC_PURGER_ACTIVE_DOC = "1 if this broker is the elected maintenance broker for "
+        + "topic purging; 0 otherwise";
 
     public static List<MetricNameTemplate> all() {
         return List.of(
@@ -67,7 +72,8 @@ public class TopicPurgerMetrics {
             new MetricNameTemplate(TOPIC_PURGER_ERROR_RATE, GROUP, TOPIC_PURGER_ERROR_RATE_DOC),
             new MetricNameTemplate(LAST_SUCCESSFUL_TOPIC_PURGE_AGE_MS, GROUP, LAST_SUCCESSFUL_TOPIC_PURGE_AGE_MS_DOC),
             new MetricNameTemplate(TOPIC_PURGER_CYCLE_SATURATED_RATE, GROUP, TOPIC_PURGER_CYCLE_SATURATED_RATE_DOC),
-            new MetricNameTemplate(TOPIC_PURGER_WORK_REMAIN, GROUP, TOPIC_PURGER_WORK_REMAIN_DOC)
+            new MetricNameTemplate(TOPIC_PURGER_WORK_REMAIN, GROUP, TOPIC_PURGER_WORK_REMAIN_DOC),
+            new MetricNameTemplate(TOPIC_PURGER_ACTIVE, GROUP, TOPIC_PURGER_ACTIVE_DOC)
         );
     }
 
@@ -83,9 +89,15 @@ public class TopicPurgerMetrics {
     final AtomicLong lastSuccessfulPurgeTimeMs = new AtomicLong(-1);
     final LongAdder topicPurgerCycleSaturated = new LongAdder();
     final AtomicInteger topicPurgerWorkRemain = new AtomicInteger();
+    final Gauge<Integer> topicPurgerActive;
 
     public TopicPurgerMetrics(final Time time) {
+        this(time, () -> true);
+    }
+
+    public TopicPurgerMetrics(final Time time, final BooleanSupplier activeSupplier) {
         this.time = Objects.requireNonNull(time, "time cannot be null");
+        Objects.requireNonNull(activeSupplier, "activeSupplier cannot be null");
         topicPurgerTotalTime = metricsGroup.newHistogram(TOPIC_PURGER_TOTAL_TIME, true, Map.of());
         metricsGroup.newGauge(TOPIC_PURGER_RATE, topicPurgerRate::sum);
         metricsGroup.newGauge(TOPIC_PURGER_BATCHES_RATE, topicPurgerBatches::sum);
@@ -98,6 +110,7 @@ public class TopicPurgerMetrics {
         });
         metricsGroup.newGauge(TOPIC_PURGER_CYCLE_SATURATED_RATE, topicPurgerCycleSaturated::sum);
         metricsGroup.newGauge(TOPIC_PURGER_WORK_REMAIN, topicPurgerWorkRemain::intValue);
+        topicPurgerActive = metricsGroup.newGauge(TOPIC_PURGER_ACTIVE, () -> activeSupplier.getAsBoolean() ? 1 : 0);
     }
 
     public void recordTopicPurgerStart() {
@@ -130,6 +143,15 @@ public class TopicPurgerMetrics {
         topicPurgerWorkRemain.set(moreRemain ? 1 : 0);
     }
 
+    /**
+     * Clears liveness and backlog gauges when this broker yields purging to another broker, so a
+     * demoted broker reports -1 for age and 0 for remaining work instead of stale values.
+     */
+    public void recordTopicPurgerStandby() {
+        lastSuccessfulPurgeTimeMs.set(-1);
+        topicPurgerWorkRemain.set(0);
+    }
+
     public void close() {
         metricsGroup.removeMetric(TOPIC_PURGER_TOTAL_TIME);
         metricsGroup.removeMetric(TOPIC_PURGER_RATE);
@@ -140,5 +162,6 @@ public class TopicPurgerMetrics {
         metricsGroup.removeMetric(LAST_SUCCESSFUL_TOPIC_PURGE_AGE_MS);
         metricsGroup.removeMetric(TOPIC_PURGER_CYCLE_SATURATED_RATE);
         metricsGroup.removeMetric(TOPIC_PURGER_WORK_REMAIN);
+        metricsGroup.removeMetric(TOPIC_PURGER_ACTIVE);
     }
 }
