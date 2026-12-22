@@ -35,6 +35,7 @@ import org.junit.jupiter.params.provider.ValueSource;
 
 import java.io.IOException;
 import java.time.Instant;
+import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
@@ -51,6 +52,7 @@ import static org.apache.kafka.common.requests.ListOffsetsRequest.LATEST_TIMESTA
 import static org.apache.kafka.common.requests.ListOffsetsRequest.MAX_TIMESTAMP;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.assertj.core.api.Assertions.tuple;
 
 public abstract class AbstractControlPlaneTest {
     static final int BROKER_ID = 11;
@@ -2400,6 +2402,7 @@ public abstract class AbstractControlPlaneTest {
         "14, 13", // lower than 15
         "14, 14", // lower than 15
         "14, 16", // larger than 15
+        "14, 0", // zero, but the last sequence isn't `Integer.MAX_VALUE`
         "2147483647, 1" // not zero
     })
     void testOutOfOrderSequenceSameCall(final int lastSeq, final int nextSeq) {
@@ -2421,6 +2424,7 @@ public abstract class AbstractControlPlaneTest {
         "14, 13", // lower than 15
         "14, 14", // lower than 15
         "14, 16", // larger than 15
+        "14, 0", // zero, but the last sequence isn't `Integer.MAX_VALUE`
         "2147483647, 1" // not zero
     })
     void testOutOfOrderSequenceDifferentCalls(final int lastSeq, final int nextSeq) {
@@ -2447,6 +2451,113 @@ public abstract class AbstractControlPlaneTest {
         assertThat(allFilesToDelete(controlPlane)).singleElement().extracting(FileToDelete::objectKey).isEqualTo(file1Key);
         assertThat(controlPlane.getLogInfo(List.of(new GetLogInfoRequest(EXISTING_TOPIC_1_ID, 0))))
             .containsExactly(GetLogInfoResponse.success(0, 11, 0, batchSize));
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {true, false})
+    void testSequenceWraparoundAtMax(final boolean sameCall) {
+        final long producerId = 1L;
+        final short producerEpoch = 3;
+        final int max = Integer.MAX_VALUE;
+        final TopicIdPartition tip = initLogWithProducerState(2, List.of(
+            new InitDisklessLogProducerState(producerId, producerEpoch, max - 2, max - 2, 0, 1000),
+            new InitDisklessLogProducerState(producerId, producerEpoch, max - 1, max - 1, 1, 1000)));
+
+        assertSequencesAccepted(tip, producerId, producerEpoch, sameCall, 2, List.of(
+            new int[] {max, max}, new int[] {0, 0}, new int[] {1, 1}));
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {true, false})
+    void testSequenceWraparoundStraddle(final boolean sameCall) {
+        final long producerId = 1L;
+        final short producerEpoch = 3;
+        final int max = Integer.MAX_VALUE;
+        final TopicIdPartition tip = initLogWithProducerState(4, List.of(
+            new InitDisklessLogProducerState(producerId, producerEpoch, max - 5, max - 4, 0, 1000),
+            new InitDisklessLogProducerState(producerId, producerEpoch, max - 3, max - 2, 2, 1000)));
+
+        assertSequencesAccepted(tip, producerId, producerEpoch, sameCall, 4, List.of(
+            new int[] {max - 1, 0}, new int[] {1, 1}, new int[] {2, 2}));
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {true, false})
+    void testSequenceWraparoundBeforeSwitch(final boolean sameCall) {
+        final long producerId = 1L;
+        final short producerEpoch = 3;
+        final int max = Integer.MAX_VALUE;
+        final TopicIdPartition tip = initLogWithProducerState(5, List.of(
+            new InitDisklessLogProducerState(producerId, producerEpoch, max - 3, max - 2, 0, 1000),
+            new InitDisklessLogProducerState(producerId, producerEpoch, max - 1, 0, 2, 1000)));
+
+        assertSequencesAccepted(tip, producerId, producerEpoch, sameCall, 5, List.of(
+            new int[] {1, 1}, new int[] {2, 2}));
+    }
+
+    @Test
+    void testDuplicateAfterSequenceWraparound() {
+        final long producerId = 1L;
+        final short producerEpoch = 3;
+        final int max = Integer.MAX_VALUE;
+        final TopicIdPartition tip = initLogWithProducerState(1, List.of(
+            new InitDisklessLogProducerState(producerId, producerEpoch, max - 1, max - 1, 0, 1000)));
+        assertSequencesAccepted(tip, producerId, producerEpoch, true, 1, List.of(
+            new int[] {max, max}, new int[] {0, 0}));
+
+        final CommitBatchRequest resent = CommitBatchRequest.idempotent(0, tip, 0, 10, 0, 0, time.milliseconds(),
+            TimestampType.CREATE_TIME, producerId, producerEpoch, max, max);
+        assertThat(controlPlane.commitFile("b", ObjectFormat.WRITE_AHEAD_MULTI_SEGMENT, BROKER_ID, FILE_SIZE, List.of(resent)))
+            .extracting(CommitBatchResponse::errors, CommitBatchResponse::isDuplicate, CommitBatchResponse::assignedBaseOffset)
+            .containsExactly(tuple(Errors.NONE, true, 1L));
+    }
+
+    private TopicIdPartition initLogWithProducerState(final long highWatermark, final List<InitDisklessLogProducerState> producerStates) {
+        final TopicIdPartition tip = new TopicIdPartition(new Uuid(50, 50), 0, "wraparound");
+        assertThat(controlPlane.initDisklessLog(List.of(
+            new InitDisklessLogRequest(tip.topicId(), tip.topic(), tip.partition(), 0, highWatermark, producerStates)
+        ))).containsExactly(InitDisklessLogResponse.success());
+        return tip;
+    }
+
+    private void assertSequencesAccepted(final TopicIdPartition tip,
+                                         final long producerId,
+                                         final short producerEpoch,
+                                         final boolean sameCall,
+                                         final long initialHighWatermark,
+                                         final List<int[]> sequences) {
+        final int batchSize = 10;
+        final List<CommitBatchRequest> requests = new ArrayList<>();
+        final List<Long> expectedBaseOffsets = new ArrayList<>();
+        long nextOffset = initialHighWatermark;
+        for (int i = 0; i < sequences.size(); i++) {
+            final long offsetDelta = sequenceOffsetDelta(sequences.get(i)[0], sequences.get(i)[1]);
+            requests.add(CommitBatchRequest.idempotent(i, tip, i * batchSize, batchSize, 0, offsetDelta, time.milliseconds(),
+                TimestampType.CREATE_TIME, producerId, producerEpoch, sequences.get(i)[0], sequences.get(i)[1]));
+            expectedBaseOffsets.add(nextOffset);
+            nextOffset += offsetDelta + 1;
+        }
+
+        final List<CommitBatchResponse> responses = new ArrayList<>();
+        if (sameCall) {
+            responses.addAll(controlPlane.commitFile("a", ObjectFormat.WRITE_AHEAD_MULTI_SEGMENT, BROKER_ID, FILE_SIZE, requests));
+        } else {
+            for (int i = 0; i < requests.size(); i++) {
+                responses.addAll(controlPlane.commitFile("a" + i, ObjectFormat.WRITE_AHEAD_MULTI_SEGMENT, BROKER_ID, FILE_SIZE, List.of(requests.get(i))));
+            }
+        }
+
+        assertThat(responses).extracting(CommitBatchResponse::errors).containsOnly(Errors.NONE);
+        assertThat(responses).extracting(CommitBatchResponse::assignedBaseOffset).containsExactlyElementsOf(expectedBaseOffsets);
+        assertThat(controlPlane.getLogInfo(List.of(new GetLogInfoRequest(tip.topicId(), tip.partition()))))
+            .extracting(GetLogInfoResponse::highWatermark)
+            .containsExactly(nextOffset);
+    }
+
+    static long sequenceOffsetDelta(final int baseSequence, final int lastSequence) {
+        return lastSequence >= baseSequence
+            ? (long) lastSequence - baseSequence
+            : (long) Integer.MAX_VALUE - baseSequence + lastSequence + 1;
     }
 
     @Test

@@ -216,7 +216,7 @@ public class InMemoryControlPlane extends AbstractControlPlane {
                 }
 
                 final int lastSeq = latestProducerState.lastEntries.getLast().lastSequence();
-                if (request.baseSequence() - 1 != lastSeq || (lastSeq == Integer.MAX_VALUE && request.baseSequence() != 0)) {
+                if (request.baseSequence() != lastSeq + 1L && !(request.baseSequence() == 0 && lastSeq == Integer.MAX_VALUE)) {
                     LOGGER.warn("Producer request with base sequence {} is not the next sequence after the last sequence {}. Rejecting request",
                         request.baseSequence(), lastSeq);
                     return CommitBatchResponse.sequenceOutOfOrder(request);
