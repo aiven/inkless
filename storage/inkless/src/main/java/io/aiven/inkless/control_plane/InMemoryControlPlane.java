@@ -189,15 +189,18 @@ public class InMemoryControlPlane extends AbstractControlPlane {
 
         // Update the producer state
         if (request.hasProducerId()) {
-            final LatestProducerState latestProducerState = producers
-                .computeIfAbsent(topicIdPartition, k -> new TreeMap<>())
-                .computeIfAbsent(request.producerId(), k -> LatestProducerState.empty(request.producerEpoch()));
-
-            if (latestProducerState.epoch > request.producerEpoch()) {
+            final TreeMap<Long, LatestProducerState> partitionProducers = producers.computeIfAbsent(topicIdPartition, k -> new TreeMap<>());
+            final LatestProducerState storedState = partitionProducers.get(request.producerId());
+            if (storedState != null && storedState.epoch > request.producerEpoch()) {
                 LOGGER.warn("Producer request with epoch {} is less than the latest epoch {}. Rejecting request",
-                    request.producerEpoch(), latestProducerState.epoch);
+                    request.producerEpoch(), storedState.epoch);
                 return CommitBatchResponse.invalidProducerEpoch();
             }
+
+            // A new epoch starts its sequence at 0. Entries of earlier epochs have no effect on the new sequence.
+            final LatestProducerState latestProducerState = storedState == null || storedState.epoch < request.producerEpoch()
+                ? LatestProducerState.empty(request.producerEpoch())
+                : storedState;
 
             if (latestProducerState.lastEntries.isEmpty()) {
                 if (request.baseSequence() != 0) {
@@ -223,15 +226,8 @@ public class InMemoryControlPlane extends AbstractControlPlane {
                 }
             }
 
-            final LatestProducerState current;
-            if (latestProducerState.epoch < request.producerEpoch()) {
-                current = LatestProducerState.empty(request.producerEpoch());
-            } else {
-                current = latestProducerState;
-            }
-            current.addElement(request.baseSequence(), request.lastSequence(), firstOffset, request.batchMaxTimestamp());
-
-            producers.get(topicIdPartition).put(request.producerId(), current);
+            latestProducerState.addElement(request.baseSequence(), request.lastSequence(), firstOffset, request.batchMaxTimestamp());
+            partitionProducers.put(request.producerId(), latestProducerState);
         }
 
         final long lastOffset = firstOffset + request.offsetDelta();
