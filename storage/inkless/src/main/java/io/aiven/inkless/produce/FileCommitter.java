@@ -304,6 +304,16 @@ class FileCommitter implements Closeable {
         return maxFilesAwaitingCommit > 0 && filesAwaitingCommit.get() >= maxFilesAwaitingCommit;
     }
 
+    /**
+     * Checks whether the control plane is failing commits without reaching its database, so a new
+     * write would only be uploaded to fail.
+     *
+     * @return True if the control plane's commit circuit breaker is open; false otherwise.
+     */
+    boolean commitCircuitOpen() {
+        return controlPlane.isCommitCircuitOpen();
+    }
+
     int filesAwaitingCommit() {
         return filesAwaitingCommit.get();
     }

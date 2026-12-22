@@ -39,8 +39,9 @@ import io.aiven.inkless.config.InklessConfig;
  * for a connection to time out.
  *
  * <p>Every method forwards to whatever delegate {@link ControlPlaneDelegateReconciler} currently
- * has ready, and raises {@link ControlPlaneUnavailableException} when it has none. That is the
- * whole of this class. The reconciler builds the delegate, replaces it after a reconfiguration,
+ * has ready, and raises {@link ControlPlaneUnavailableException} when it has none. The one
+ * exception is {@link #isCommitCircuitOpen()}, a status check that reports false instead. That is
+ * the whole of this class. The reconciler builds the delegate, replaces it after a reconfiguration,
  * closes the old one, and decides whether the control plane counts as available. Read its documentation for how that works and what the states mean.
  *
  * <p>Most callers can skip a pre-check of their own and just try the call, catching
@@ -195,6 +196,14 @@ public class AvailabilityGatedControlPlane implements ControlPlane {
     @Override
     public boolean isSafeToDeleteFile(final String objectKeyPath) {
         return delegate().isSafeToDeleteFile(objectKeyPath);
+    }
+
+    @Override
+    public boolean isCommitCircuitOpen() {
+        // With no delegate ready, the availability check already refuses produce requests. Asking
+        // through current() here would count each produce request as a second gated call.
+        final ControlPlane ready = reconciler.readyOrNull();
+        return ready != null && ready.isCommitCircuitOpen();
     }
 
     @Override

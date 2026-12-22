@@ -463,6 +463,48 @@ class WriterMockedTest {
     }
 
     @Test
+    void rejectsWithoutBufferingWhileCommitCircuitIsOpen() throws Exception {
+        when(fileCommitter.commitCircuitOpen()).thenReturn(true);
+        final Writer writer = new Writer(
+            time, Duration.ofMillis(1), 8 * 1024, commitTickScheduler, fileCommitter, writerMetrics, brokerTopicStats);
+
+        final Map<TopicIdPartition, MemoryRecords> writeRequest = Map.of(
+            T0P0, recordCreator.create(T0P0.topicPartition(), 100),
+            T1P0, recordCreator.create(T1P0.topicPartition(), 100)
+        );
+        final var result = writer.write(writeRequest, TOPIC_CONFIGS, REQUEST_LOCAL);
+
+        assertThat(result).isCompleted();
+        assertThat(result.get()).containsOnlyKeys(T0P0, T1P0);
+        assertThat(result.get().values()).allSatisfy(response -> {
+            assertThat(response.error).isEqualTo(Errors.KAFKA_STORAGE_ERROR);
+            assertThat(response.errorMessage).isEqualTo(Writer.COMMIT_CIRCUIT_OPEN_MESSAGE);
+        });
+        verify(writerMetrics).commitCircuitRejected();
+        verify(writerMetrics, never()).backlogRejected();
+        verify(writerMetrics, never()).requestAdded();
+        verify(fileCommitter, never()).commit(any());
+        verifyNoInteractions(commitTickScheduler);
+    }
+
+    @Test
+    void acceptsAgainOnceCommitCircuitCloses() {
+        when(fileCommitter.commitCircuitOpen()).thenReturn(true, false);
+        final Writer writer = new Writer(
+            time, Duration.ofMillis(1), 8 * 1024, commitTickScheduler, fileCommitter, writerMetrics, brokerTopicStats);
+
+        final var rejected = writer.write(
+            Map.of(T0P0, recordCreator.create(T0P0.topicPartition(), 100)), TOPIC_CONFIGS, REQUEST_LOCAL);
+        final var accepted = writer.write(
+            Map.of(T0P0, recordCreator.create(T0P0.topicPartition(), 100)), TOPIC_CONFIGS, REQUEST_LOCAL);
+
+        assertThat(rejected).isCompleted();
+        assertThat(accepted).isNotDone();
+        verify(writerMetrics).commitCircuitRejected();
+        verify(writerMetrics).requestAdded();
+    }
+
+    @Test
     void acceptsAgainOnceCommitBacklogDrains() {
         when(fileCommitter.backlogExceeded()).thenReturn(true, false);
         final Writer writer = new Writer(

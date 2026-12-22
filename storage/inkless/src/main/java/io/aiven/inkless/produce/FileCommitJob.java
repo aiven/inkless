@@ -123,8 +123,9 @@ class FileCommitJob implements Supplier<List<CommitBatchResponse>> {
 
     private void tryDeleteFile(ObjectKey objectKey, Exception e) {
         if (e instanceof ControlPlaneUnavailableException) {
-            // commitFile() never passed the request to a delegate, so no control-plane row can reference this
-            // object: it is orphaned for certain. isSafeToDeleteFile() would ask the same
+            // commitFile() never passed the request to a delegate, or the delegate refused it before reaching
+            // its database because its commit circuit breaker is open. Either way, no control-plane row can
+            // reference this object: it is orphaned for certain. isSafeToDeleteFile() would ask the same
             // unavailable gate and get the same rejection. The object would stay forever,
             // since FileCleaner only discovers files a control-plane row once referenced.
             LOGGER.error("Control plane was unavailable, removing the uploaded file {} directly", objectKey, e);
