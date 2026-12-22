@@ -16,6 +16,44 @@ to narrow the suite; a scheduled run uses `tests/kafkatest/tests/inkless/`.
 No other workflow covers these tests. `inkless.yml` and `ci.yml` run JUnit suites only, so a
 failure here is the sole signal that multi-broker behavior regressed.
 
+### Upstream system tests
+
+The `Inkless Upstream System Tests` workflow runs the Apache Kafka ducktape suite under
+`tests/kafkatest/tests/` (everything except `inkless/`) against this fork. It runs on Fridays at
+22:00 UTC and on demand from **Actions > Inkless Upstream System Tests > Run workflow**.
+
+The suite is far larger than one GitHub Actions job can run, so
+[`upstream-system-test-shards.py`](../../.github/scripts/upstream-system-test-shards.py) splits it
+into shards of whole test files. A file with many parametrized tests, such as
+`transactions_test.py`, splits further with the ducktape `--subsets` option into jobs named
+`core-transactions-1of4` and so on. Each job runs with its own ducker cluster, and the jobs run
+in parallel. The dispatch inputs are:
+
+- `ref`: the branch, tag, or SHA to test. A scheduled run tests the default branch, so dispatch
+  the workflow with `ref` set to test a release branch such as `inkless-4.1`.
+- `shards`: a comma-separated list of shard or job names, such as `core-transactions` for every
+  subset or `core-transactions-2of4` for one. If empty, every shard runs.
+- `max-parallel`: the number of jobs that run at once. Set it to `1` to run the shards one
+  after another.
+
+To list the jobs and the nodes each one needs, run:
+
+```shell
+python3 .github/scripts/upstream-system-test-shards.py --matrix
+```
+
+When an upstream sync adds a test file, the workflow's `Prepare shards` job fails until you add
+the file to a shard. To check locally, run `python3 .github/scripts/upstream-system-test-shards.py --check`.
+
+Shards pass whole files to `ducker-ak test`, because its `bash -c` wrapper strips the quotes
+from parametrized targets such as `file.py::Class.test@{...}`. To run one parametrized test
+locally, call `ducktape` in the `ducker01` container with `docker exec`.
+
+`transactions_test.py` copies the broker data directories into `results/`, about 2.5 GB per test.
+While the tests run, the job deletes each `kafka-data-logs-*` directory a few minutes after
+ducktape finishes writing it, and keeps the broker logs. If you run that file locally, delete
+the data directories yourself or the `results/` directory grows to tens of gigabytes.
+
 ## Prerequisites
 
 - Docker installed and running
