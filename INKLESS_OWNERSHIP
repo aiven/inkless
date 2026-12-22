@@ -77,3 +77,5 @@ storage/src/main/java/org/apache/kafka/server/log/remote/storage/RemoteLogManage
 storage/src/main/java/org/apache/kafka/storage/internals/log/RemoteStorageFetchInfo.java @aiven/inkless @apache/kafka  # upper bound offset that ends a tiered read at the classic-to-diskless seal
 core/src/main/scala/kafka/cluster/Partition.scala          @aiven/inkless @apache/kafka  # classic-to-diskless seal; ISR checks capped at the seal in phase 1; no new epoch entry for a consolidating leader
 checkstyle/import-control-core.xml                         @aiven/inkless @apache/kafka  # kafka.server allows io.aiven.inkless, Testcontainers, and the AWS SDK
+.github/workflows/build.yml                                @aiven/inkless @apache/kafka  # Inkless Env continue-on-error, JOOQ check, flaky test handling, and checks-complete cancel guard
+.github/workflows/ci.yml                                   @aiven/inkless @apache/kafka  # main and inkless-X.Y triggers, event-keyed cancel-in-progress concurrency
