@@ -30,13 +30,36 @@ import org.apache.kafka.common.utils.Time
 import org.apache.kafka.metadata.PartitionRegistration
 
 import java.time.Duration
+import java.util.Random
 import scala.jdk.CollectionConverters.{CollectionHasAsScala, SeqHasAsJava}
 
 class ConsolidatedDisklessLogPruner(replicaManager: ReplicaManager,
                                     inklessMetadataView: InklessMetadataView,
                                     controlPlane: ControlPlane,
                                     maxBatchesPerRequest: Int,
-                                    metrics: ConsolidatedDisklessLogPrunerMetrics) extends Runnable with Logging {
+                                    metrics: ConsolidatedDisklessLogPrunerMetrics,
+                                    pruneScheduler: ConsolidationPruneScheduler) extends Runnable with Logging {
+
+  // Convenience constructor for tests that trigger an immediate single-pass prune of local leaders.
+  def this(replicaManager: ReplicaManager,
+                          inklessMetadataView: InklessMetadataView,
+                          controlPlane: ControlPlane,
+                          maxBatchesPerRequest: Int,
+                          metrics: ConsolidatedDisklessLogPrunerMetrics) = this(
+    replicaManager,
+    inklessMetadataView,
+    controlPlane,
+    maxBatchesPerRequest,
+    metrics,
+    new ConsolidationPruneScheduler(
+      Time.SYSTEM,
+      inklessMetadataView,
+      replicaManager.config.brokerId,
+      Duration.ZERO,
+      new Random(),
+      0L
+    )
+  )
 
   override def run(): Unit = {
     try {
@@ -52,6 +75,10 @@ class ConsolidatedDisklessLogPruner(replicaManager: ReplicaManager,
   }
 
   private def prune(): Unit = {
+    val readyPartitions = pruneScheduler.getReadyPartitions()
+    if (readyPartitions.isEmpty) {
+      return
+    }
     val start = TimeUtils.durationMeasurementNow(Time.SYSTEM)
     // Read the classic-to-diskless start offset once per partition and thread it through, so the
     // eligibility check and the per-partition prune decision always see the same value (no TOCTOU
@@ -61,18 +88,20 @@ class ConsolidatedDisklessLogPruner(replicaManager: ReplicaManager,
     // for that value. If the controller commits phase 2 late, retention then moves the log start of the
     // leader, while the followers stopped fetching at the seal and keep serving the prefix from their local
     // logs.
-    val eligiblePartitionsWithSeal = inklessMetadataView.getConsolidatingDisklessTopicPartitions.asScala
+    val eligiblePartitionsWithSeal = readyPartitions.asScala
       .map(tip => (tip, inklessMetadataView.getClassicToDisklessStartOffset(tip.topicPartition)))
       .filter { case (tip, seal) =>
         seal != PartitionRegistration.CLASSIC_TO_DISKLESS_SWITCH_PENDING &&
           !inklessMetadataView.isClassicPrefixOnlyOnLocalDisks(tip.topic, tip.partition)
       }
-      .map { case (tip, seal) => (replicaManager.getPartitionOrError(tip.topicPartition), seal) }
-    eligiblePartitionsWithSeal
-      .collect { case (Left(error), _) => error }
-      .foreach(error => logger.warn("Got error during pruning consolidated diskless logs: {}", error.message))
+      .flatMap { case (tip, seal) =>
+        // Only the partition leader uploads remote segments via RemoteLogManager. Re-check online
+        // leadership here in case leadership moved away between scheduling and execution.
+        replicaManager.onlinePartition(tip.topicPartition)
+          .filter(_.isLeader)
+          .map(partition => (partition, seal))
+      }
     val requests = eligiblePartitionsWithSeal
-      .collect { case (Right(partition), seal) => (partition, seal) }
       .flatMap { case (partition, seal) =>
         partition.topicId.flatMap { topicId =>
           partition.log.flatMap { log =>
@@ -88,26 +117,27 @@ class ConsolidatedDisklessLogPruner(replicaManager: ReplicaManager,
           }
         }
       }.toSeq.asJava
+    // Skip histogram recording on idle ticks so 500 ms scheduling doesn't dilute ConsolidationPruneTotalTime.
+    if (requests.isEmpty) {
+      return
+    }
     var totalBatchesDeleted = 0L
     var totalBytesDeleted = 0L
-    if (!requests.isEmpty) {
-      controlPlane.pruneDisklessLogs(requests, maxBatchesPerRequest).asScala.foreach { pruneDisklessLogsResponse =>
-        if (pruneDisklessLogsResponse.error != PruneDisklessLogsError.NONE) {
-          logger.warn("Prune diskless logs did not apply for {} (control plane reported {})",
-            pruneDisklessLogsResponse.topicIdPartition,
-            pruneDisklessLogsResponse.error)
-        } else {
-          totalBatchesDeleted += pruneDisklessLogsResponse.batchesDeleted
-          totalBytesDeleted += pruneDisklessLogsResponse.bytesDeleted
-          replicaManager.getPartitionOrError(pruneDisklessLogsResponse.topicIdPartition.topicPartition) match {
-            case Right(partition) =>
-              val newDisklessLogStart = pruneDisklessLogsResponse.disklessLogStartOffset
-              partition.maybeAdvanceConsolidationPruneFloor(newDisklessLogStart)
-            case Left(error) => logger.warn("Couldn't update diskless start offset for {} due to: {}",
-              pruneDisklessLogsResponse.topicIdPartition.topicPartition,
-              error.message
-            )
-          }
+    controlPlane.pruneDisklessLogs(requests, maxBatchesPerRequest).asScala.foreach { pruneDisklessLogsResponse =>
+      if (pruneDisklessLogsResponse.error != PruneDisklessLogsError.NONE) {
+        logger.warn("Prune diskless logs did not apply for {} (control plane reported {})",
+          pruneDisklessLogsResponse.topicIdPartition,
+          pruneDisklessLogsResponse.error)
+      } else {
+        totalBatchesDeleted += pruneDisklessLogsResponse.batchesDeleted
+        totalBytesDeleted += pruneDisklessLogsResponse.bytesDeleted
+        replicaManager.onlinePartition(pruneDisklessLogsResponse.topicIdPartition.topicPartition) match {
+          case Some(partition) =>
+            val newDisklessLogStart = pruneDisklessLogsResponse.disklessLogStartOffset
+            partition.maybeAdvanceConsolidationPruneFloor(newDisklessLogStart)
+          case None =>
+            logger.warn("Couldn't update diskless start offset for {} because the partition is no longer online",
+              pruneDisklessLogsResponse.topicIdPartition.topicPartition)
         }
       }
     }

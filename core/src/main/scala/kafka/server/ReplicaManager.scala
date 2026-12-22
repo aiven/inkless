@@ -24,7 +24,7 @@ import io.aiven.inkless.storage_backend.common.ObjectFetcher
 import io.aiven.inkless.control_plane.{AvailabilityGatedControlPlane, BatchInfo, ControlPlaneAvailability, ControlPlaneUnavailableException, FindBatchRequest, FindBatchResponse, InitDisklessLogProducerState, ListOffsetsRequest => CpListOffsetsRequest}
 import io.aiven.inkless.delete.{ConsolidatedDisklessLogPrunerMetrics, DeleteRecordsInterceptor, FileCleaner, RetentionEnforcer, TopicPurger}
 import io.aiven.inkless.produce.AppendHandler
-import io.aiven.inkless.consolidation.{ConsolidatedDisklessLogPruner, ConsolidationFetcherManager, ConsolidationMetrics, ConsolidationReconciler, CrossTierDeleteRecords, DelayedConsolidationFetch}
+import io.aiven.inkless.consolidation.{ConsolidatedDisklessLogPruner, ConsolidationFetcherManager, ConsolidationMetrics, ConsolidationPruneScheduler, ConsolidationReconciler, CrossTierDeleteRecords, DelayedConsolidationFetch}
 import kafka.cluster.Partition
 import kafka.server.DisklessFetchOffsetRouter.ClassicSearchRange
 import org.apache.kafka.server.quota.QuotaFactory.QuotaManagers
@@ -91,7 +91,7 @@ import java.nio.file.{Files, Paths}
 import java.util
 import java.util.concurrent.atomic.{AtomicBoolean, AtomicLong}
 import java.util.concurrent.{CompletableFuture, ConcurrentHashMap, Future, RejectedExecutionException, TimeUnit}
-import java.util.{Collections, Optional, OptionalInt, OptionalLong}
+import java.util.{Collections, Optional, OptionalInt, OptionalLong, Random}
 import java.util.function.Consumer
 import java.util.stream.Collectors
 import scala.collection.{Map, Seq, Set, immutable, mutable}
@@ -364,7 +364,14 @@ class ReplicaManager(val config: KafkaConfig,
         _inklessMetadataView,
         st.controlPlane,
         st.config().maxBatchesPerConsolidationCleanupRequest(),
-        pruneMetrics
+        pruneMetrics,
+        new ConsolidationPruneScheduler(
+          time,
+          _inklessMetadataView,
+          config.brokerId,
+          st.config().consolidationCleanupInterval(),
+          new Random()
+        )
       )
     else
       None
@@ -691,11 +698,11 @@ class ReplicaManager(val config: KafkaConfig,
         sharedState.config().crossTierLogStartReportInterval().toMillis)
 
       inklessConsolidatedDisklessLogPruner.foreach { pruner =>
+        val tickPeriodMs = math.min(500L, math.max(1L, sharedState.config().consolidationCleanupInterval().toMillis))
         scheduler.schedule("inkless-consolidated-diskless-log-pruner",
           () => ReplicaManager.runIfControlPlaneAvailable(availability, "inkless-consolidated-diskless-log-pruner") {
             pruner.run()
-          }, sharedState.config.consolidationCleanupInterval.toMillis,
-          sharedState.config.consolidationCleanupInterval.toMillis)
+          }, config.logInitialTaskDelayMs, tickPeriodMs)  // the real per-partition interval is inside ConsolidationPruneScheduler
       }
     }
   }

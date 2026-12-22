@@ -339,7 +339,7 @@ When consolidation is enabled, the enforcer reads `isConsolidatingDisklessTopic`
 
 ### WAL pruning
 
-`ConsolidatedDisklessLogPruner` runs on each broker at `inkless.consolidation.cleanup.interval.ms` (default 1 minute). It handles each consolidating partition independently and skips partitions in `SWITCH_PENDING` or in phase 1 of the switch:
+`ConsolidatedDisklessLogPruner` runs on each partition leader, staggering led partitions across `inkless.consolidation.cleanup.interval.ms` (default 1 minute) with +/-25% jitter instead of sweeping every replica in a synchronized burst. It handles each consolidating partition independently and skips partitions in `SWITCH_PENDING` or in phase 1 of the switch:
 
 1. It reads `highestOffsetInRemoteStorage` from the `UnifiedLog` (skips if negative: remote storage is not active yet).
 2. It computes a safe prune offset: for born-diskless topics that is `highestOffsetInRemoteStorage`; for switched topics it normally uses `partition.getSafeConsolidatedDisklessPruneOffset(...)`, which protects the seal and the partition's consolidation prune floor. If remote storage ends at `seal - 1` before that floor is ready, it uses `seal - 1` to initialize the cross-tier start without including any diskless batches.

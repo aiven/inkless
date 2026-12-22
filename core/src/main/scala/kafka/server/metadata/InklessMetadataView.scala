@@ -23,7 +23,7 @@ import kafka.utils.Logging
 import org.apache.kafka.common.config.{ConfigResource, TopicConfig}
 import org.apache.kafka.common.network.ListenerName
 import org.apache.kafka.common.{Node, TopicIdPartition, TopicPartition, Uuid}
-import org.apache.kafka.image.MetadataImage
+import org.apache.kafka.image.{ConfigurationsImage, MetadataImage, TopicsImage}
 import org.apache.kafka.metadata.{KRaftMetadataCache, PartitionRegistration, Replicas}
 import org.apache.kafka.storage.internals.log.LogConfig
 
@@ -83,6 +83,28 @@ class InklessMetadataView(val metadataCache: KRaftMetadataCache, val defaultConf
 
   override def getConsolidatingDisklessTopicPartitions: util.Set[TopicIdPartition] =
     topicPartitions(isConsolidating)
+
+  /**
+   * Returns consolidating diskless partitions led by the given broker from a single metadata snapshot.
+   */
+  def getConsolidatingDisklessLeaderTopicPartitions(brokerId: Int): util.Set[TopicIdPartition] = {
+    val image = metadataCache.currentImage()
+    image.topics().topicsByName().values().stream()
+      .filter(topic => isConsolidating(topicOverrides(image, topic.name())))
+      .flatMap(topic => topic.partitions().entrySet().stream()
+        .filter(entry => entry.getValue.leader == brokerId)
+        .map[TopicIdPartition](entry => new TopicIdPartition(topic.id(), entry.getKey.intValue(), topic.name())))
+      .collect(Collectors.toSet[TopicIdPartition]())
+  }
+
+  /**
+   * Returns the current topics and configs sub-images from one snapshot so callers can detect
+   * topic, leadership, or config changes in O(1) via reference equality.
+   */
+  def topicConfigImageToken(): (TopicsImage, ConfigurationsImage) = {
+    val image = metadataCache.currentImage()
+    (image.topics(), image.configs())
+  }
 
   /**
    * Returns the number of diskless partitions whose replicas include the given broker.
