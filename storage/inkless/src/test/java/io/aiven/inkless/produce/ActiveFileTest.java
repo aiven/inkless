@@ -88,6 +88,31 @@ class ActiveFileTest {
     }
 
     @Test
+    void addRejectsRecordAboveMaxDecompressedMessageBytes() {
+        final ActiveFile file = new ActiveFile(Time.SYSTEM, Instant.EPOCH);
+        final Map<String, LogConfig> topicConfigs = Map.of(
+            TOPIC_0, logConfig(Map.of(TopicConfig.MAX_DECOMPRESSED_MESSAGE_BYTES_CONFIG, 100))
+        );
+        final Compression gzip = Compression.gzip().build();
+        final long now = Time.SYSTEM.milliseconds();
+
+        file.add(Map.of(
+            T0P0, MemoryRecords.withRecords(gzip, new SimpleRecord(now, new byte[1000])),
+            T0P1, MemoryRecords.withRecords(gzip, new SimpleRecord(now, new byte[10]))
+        ), topicConfigs, REQUEST_LOCAL);
+        final ClosedFile result = file.close();
+
+        assertThat(result.invalidResponseByRequest().get(0))
+            .containsOnlyKeys(T0P0)
+            .extractingByKey(T0P0)
+            .extracting(response -> response.error)
+            .isEqualTo(Errors.INVALID_RECORD);
+        assertThat(result.commitBatchRequests())
+            .extracting(CommitBatchRequest::topicIdPartition)
+            .containsExactly(T0P1);
+    }
+
+    @Test
     void addWithoutConfig() {
         final ActiveFile file = new ActiveFile(Time.SYSTEM, Instant.EPOCH);
 
