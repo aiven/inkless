@@ -107,24 +107,8 @@ class CommitFileJob implements Callable<List<CommitBatchResponse>> {
     private List<CommitBatchResponse> runOnce() {
         final AtomicBoolean bodyStarted = new AtomicBoolean();
         try {
-            return runTransaction(bodyStarted);
-        } catch (final RuntimeException e) {
-            if (bodyStarted.get()) {
-                throw e;
-            }
-            // The transaction never started, for example because the pool had no connection to hand
-            // out, so commit_file was never sent and no row can reference the object. JobUtils retries
-            // only errors that guarantee a rollback, so an earlier attempt can't have committed either.
-            // The unavailable exception tells the caller that it can delete the object directly.
-            throw new ControlPlaneUnavailableException(
-                "Not committing " + objectKey + ": the commit transaction could not start", e);
-        }
-    }
-
-    private List<CommitBatchResponse> runTransaction(final AtomicBoolean bodyStarted) {
-        return jooqCtx.transactionResult((final Configuration conf) -> {
-            bodyStarted.set(true);
-            try {
+            return jooqCtx.transactionResult((final Configuration conf) -> {
+                bodyStarted.set(true);
                 final Instant now = TimeUtils.now(time);
 
                 final CommitBatchRequestV1Record[] jooqRequests = requests.stream().map(r ->
@@ -161,10 +145,21 @@ class CommitFileJob implements Callable<List<CommitBatchResponse>> {
                     CommitBatchResponseV1.ERROR
                 ).from(commitFile).fetchInto(CommitBatchResponseV1Record.class);
                 return processFunctionResult(now, functionResult);
-            } catch (RuntimeException e) {
-                throw new ControlPlaneException("Error committing file", e);
+            });
+        } catch (final RuntimeException e) {
+            if (!bodyStarted.get()) {
+                // The transaction never started, for example because the pool had no connection to
+                // hand out, so commit_file was never sent and no row can reference the object.
+                // JobUtils retries only errors that guarantee a rollback, so an earlier attempt can't
+                // have committed either. The unavailable exception tells the caller that it can
+                // delete the object directly.
+                throw new ControlPlaneUnavailableException(
+                    "Not committing " + objectKey + ": the commit transaction could not start", e);
             }
-        });
+            // jOOQ runs COMMIT after this lambda returns, so this also covers a failed COMMIT, whose
+            // outcome is unknown. The caller must check isSafeToDeleteFile before deleting.
+            throw new ControlPlaneException("Error committing file", e);
+        }
     }
 
     private List<CommitBatchResponse> processFunctionResult(final Instant now,
