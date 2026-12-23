@@ -276,7 +276,8 @@ class UnifiedLog {
                 config.messageTimestampBeforeMaxMs,
                 config.messageTimestampAfterMaxMs,
                 LEADER_EPOCH,
-                APPEND_ORIGIN
+                APPEND_ORIGIN,
+                config.maxDecompressedMessageBytes()
             );
             LogValidator.ValidationResult validateAndOffsetAssignResult = validator.validateMessagesAndAssignOffsets(
                 offset,
