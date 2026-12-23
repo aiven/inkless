@@ -60,6 +60,7 @@ class PostgresControlPlaneCommitCircuitBreakerTest {
     private static final Uuid TOPIC_ID = new Uuid(303, 404);
     private static final TopicIdPartition TP0 = new TopicIdPartition(TOPIC_ID, 0, TOPIC);
     // AbstractControlPlane filters out batches for the zero topic ID before they reach the database.
+    private static final String BREAKER_OPEN_MESSAGE = "commit circuit breaker is open";
     private static final TopicIdPartition UNKNOWN_TP = new TopicIdPartition(Uuid.ZERO_UUID, 0, "unknown");
 
     @Container
@@ -97,11 +98,11 @@ class PostgresControlPlaneCommitCircuitBreakerTest {
 
         writeProxy.stop();
 
-        // Connectivity failures below the threshold surface as ordinary commit failures. A failed
-        // connection acquisition isn't wrapped in ControlPlaneException, so only the type that
-        // tells the caller to delete the object directly is ruled out.
+        // Below the threshold, each commit still goes to the database and fails on its own: either
+        // the transaction can't start or the pooled connection is dead, depending on whether Hikari
+        // revalidates it. Neither comes from the breaker.
         assertThatThrownBy(() -> commit("obj-1", 10, 19))
-            .isNotInstanceOf(ControlPlaneUnavailableException.class);
+            .hasMessageNotContaining(BREAKER_OPEN_MESSAGE);
         assertThat(controlPlane.isCommitCircuitOpen()).isFalse();
 
         // A file with no valid batches never reaches the database, so it must not reset the
@@ -109,7 +110,7 @@ class PostgresControlPlaneCommitCircuitBreakerTest {
         assertThat(commit("obj-unknown-1", UNKNOWN_TP, 0, 9).errors()).isEqualTo(Errors.UNKNOWN_TOPIC_OR_PARTITION);
 
         assertThatThrownBy(() -> commit("obj-2", 10, 19))
-            .isNotInstanceOf(ControlPlaneUnavailableException.class);
+            .hasMessageNotContaining(BREAKER_OPEN_MESSAGE);
         assertThat(controlPlane.isCommitCircuitOpen()).isTrue();
         assertThat(gaugeIntValue("CommitCircuitOpen")).isEqualTo(1);
 
@@ -117,7 +118,7 @@ class PostgresControlPlaneCommitCircuitBreakerTest {
         // the object directly.
         assertThatThrownBy(() -> commit("obj-3", 10, 19))
             .isInstanceOf(ControlPlaneUnavailableException.class)
-            .hasMessageContaining("commit circuit breaker is open");
+            .hasMessageContaining(BREAKER_OPEN_MESSAGE);
         assertThat(commit("obj-unknown-2", UNKNOWN_TP, 0, 9).errors()).isEqualTo(Errors.UNKNOWN_TOPIC_OR_PARTITION);
 
         writeProxy.start();
@@ -140,9 +141,27 @@ class PostgresControlPlaneCommitCircuitBreakerTest {
         for (int i = 0; i < 3; i++) {
             final String objectKey = "obj-" + i;
             assertThatThrownBy(() -> commit(objectKey, 0, 9))
-                .isNotInstanceOf(ControlPlaneUnavailableException.class);
+                .hasMessageNotContaining(BREAKER_OPEN_MESSAGE);
         }
         assertThat(controlPlane.isCommitCircuitOpen()).isFalse();
+    }
+
+    @Test
+    void commitThatCannotStartItsTransactionIsReportedAsUnavailable() throws Exception {
+        controlPlane = openControlPlane(Map.of(
+            PostgresControlPlaneConfig.COMMIT_CIRCUIT_BREAKER_FAILURE_THRESHOLD_CONFIG, "0"
+        ));
+        assertThat(commit("obj-0", 0, 9).errors()).isEqualTo(Errors.NONE);
+
+        writeProxy.stop();
+        // Wait past Hikari's 500 ms alive-bypass window, so the pool revalidates the dead pooled
+        // connection, evicts it, and has to open a new one, which the stopped proxy refuses.
+        Thread.sleep(1_000L);
+
+        // commit_file is never sent, so the caller may delete the uploaded object directly.
+        assertThatThrownBy(() -> commit("obj-1", 10, 19))
+            .isInstanceOf(ControlPlaneUnavailableException.class)
+            .hasMessageContaining("the commit transaction could not start");
     }
 
     private PostgresControlPlane openControlPlane(final Map<String, String> extraConfigs) {
