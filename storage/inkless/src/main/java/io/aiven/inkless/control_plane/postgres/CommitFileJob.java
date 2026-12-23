@@ -34,6 +34,7 @@ import java.util.ArrayList;
 import java.util.Iterator;
 import java.util.List;
 import java.util.concurrent.Callable;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.Consumer;
 
 import io.aiven.inkless.TimeUtils;
@@ -41,6 +42,7 @@ import io.aiven.inkless.common.ObjectFormat;
 import io.aiven.inkless.control_plane.CommitBatchRequest;
 import io.aiven.inkless.control_plane.CommitBatchResponse;
 import io.aiven.inkless.control_plane.ControlPlaneException;
+import io.aiven.inkless.control_plane.ControlPlaneUnavailableException;
 
 import static org.jooq.generated.Tables.COMMIT_FILE_V1;
 import static org.jooq.generated.Tables.COMMIT_FILE_V2;
@@ -103,7 +105,25 @@ class CommitFileJob implements Callable<List<CommitBatchResponse>> {
     }
 
     private List<CommitBatchResponse> runOnce() {
+        final AtomicBoolean bodyStarted = new AtomicBoolean();
+        try {
+            return runTransaction(bodyStarted);
+        } catch (final RuntimeException e) {
+            if (bodyStarted.get()) {
+                throw e;
+            }
+            // The transaction never started, for example because the pool had no connection to hand
+            // out, so commit_file was never sent and no row can reference the object. JobUtils retries
+            // only errors that guarantee a rollback, so an earlier attempt can't have committed either.
+            // The unavailable exception tells the caller that it can delete the object directly.
+            throw new ControlPlaneUnavailableException(
+                "Not committing " + objectKey + ": the commit transaction could not start", e);
+        }
+    }
+
+    private List<CommitBatchResponse> runTransaction(final AtomicBoolean bodyStarted) {
         return jooqCtx.transactionResult((final Configuration conf) -> {
+            bodyStarted.set(true);
             try {
                 final Instant now = TimeUtils.now(time);
 
