@@ -21,8 +21,8 @@ import io.aiven.inkless.cache.CrossTierLogStartCache
 import io.aiven.inkless.common.SharedState
 import io.aiven.inkless.config.InklessConfig
 import io.aiven.inkless.consolidation.{ConsolidatedDisklessLogPruner, ConsolidationFetcherManager, CrossTierDeleteRecords, DisklessLeaderEndPoint}
-import io.aiven.inkless.consume.{ConcatenatedRecords, FetchHandler, FetchOffsetHandler}
-import io.aiven.inkless.control_plane.{AdvanceCrossTierLogStartOffsetRequest, AdvanceCrossTierLogStartOffsetResponse, BatchInfo, BatchMetadata, ControlPlane, ControlPlaneException, ControlPlaneUnavailableException, FindBatchResponse, PruneDisklessLogsRequest, DeleteRecordsResponse => CpDeleteRecordsResponse, ListOffsetsRequest => CpListOffsetsRequest, ListOffsetsResponse => CpListOffsetsResponse}
+import io.aiven.inkless.consume.{ConcatenatedRecords, FetchHandler, FetchOffsetHandler, InklessFetchOffsetMetrics}
+import io.aiven.inkless.control_plane.{AdvanceCrossTierLogStartOffsetRequest, AdvanceCrossTierLogStartOffsetResponse, BatchInfo, BatchMetadata, ControlPlane, ControlPlaneException, ControlPlaneUnavailableException, FindBatchResponse, MetadataView, PruneDisklessLogsRequest, DeleteRecordsResponse => CpDeleteRecordsResponse, ListOffsetsRequest => CpListOffsetsRequest, ListOffsetsResponse => CpListOffsetsResponse}
 import io.aiven.inkless.delete.ConsolidatedDisklessLogPrunerMetrics
 import io.aiven.inkless.produce.AppendHandler
 import kafka.cluster.Partition
@@ -88,7 +88,7 @@ import java.nio.ByteBuffer
 import java.nio.charset.StandardCharsets
 import java.util
 import java.util.{Collections, Optional, OptionalInt, OptionalLong, Properties}
-import java.util.concurrent.{CompletableFuture, ConcurrentHashMap, CountDownLatch, TimeUnit}
+import java.util.concurrent.{CompletableFuture, ConcurrentHashMap, CountDownLatch, ExecutorService, FutureTask, TimeUnit}
 import java.util.function.Consumer
 import scala.collection.{Map, Seq, mutable}
 import scala.jdk.CollectionConverters._
@@ -6589,7 +6589,7 @@ class ReplicaManagerInklessTest {
 
     val taskFuture = new CompletableFuture[OffsetResultHolder.FileRecordsOrError]()
     when(jobMock.add(any[TopicPartition], any[ListOffsetsPartition])).thenReturn(taskFuture)
-    when(jobMock.cancelHandler()).thenReturn(CompletableFuture.completedFuture(null))
+    when(jobMock.newCancelHandle(any())).thenReturn(CompletableFuture.completedFuture(null))
 
     val fetchOffsetHandlerCtorInit: MockedConstruction.MockInitializer[FetchOffsetHandler] = {
       case (handlerMock, _) =>
@@ -6707,7 +6707,7 @@ class ReplicaManagerInklessTest {
     val jobMock = Mockito.mock(classOf[FetchOffsetHandler.Job])
     when(jobMock.mustHandle(any())).thenReturn(true)
     when(jobMock.add(any(), any())).thenReturn(CompletableFuture.completedFuture(successResult))
-    when(jobMock.cancelHandler()).thenReturn(new CompletableFuture[Void]())
+    when(jobMock.newCancelHandle(any())).thenAnswer(_ => new CompletableFuture[Void]())
     doNothing().when(jobMock).start()
 
     val fetchOffsetHandlerCtorInit: MockedConstruction.MockInitializer[FetchOffsetHandler] = {
@@ -6753,6 +6753,74 @@ class ReplicaManagerInklessTest {
     }
   }
 
+  // The job of a multi-topic request waits in the queue while the controller deletes one of its topics.
+  @Test
+  def testFetchOffsetDeletedTopicKeepsLookupOfOtherTopic(): Unit = {
+    val deleted = new TopicIdPartition(Uuid.randomUuid(), 0, "deleted")
+    val live = new TopicIdPartition(Uuid.randomUuid(), 0, "live")
+
+    val metadataView = Mockito.mock(classOf[MetadataView])
+    when(metadataView.isDisklessTopic(any())).thenReturn(true)
+    when(metadataView.getTopicId(deleted.topic)).thenReturn(deleted.topicId)
+    when(metadataView.getTopicId(live.topic)).thenReturn(live.topicId)
+    val controlPlane = Mockito.mock(classOf[ControlPlane])
+    when(controlPlane.listOffsets(any())).thenAnswer { invocation =>
+      invocation.getArgument[util.List[CpListOffsetsRequest]](0).asScala.map { request =>
+        if (request.topicIdPartition == deleted) CpListOffsetsResponse.unknownTopicOrPartition(deleted)
+        else CpListOffsetsResponse.success(live, RecordBatch.NO_TIMESTAMP, 42L)
+      }.asJava
+    }
+    @volatile var queuedTask: FutureTask[Void] = null
+    val executor = Mockito.mock(classOf[ExecutorService])
+    when(executor.submit(any[Runnable]())).thenAnswer { invocation =>
+      queuedTask = new FutureTask[Void](invocation.getArgument[Runnable](0), null)
+      queuedTask
+    }
+    val job = new FetchOffsetHandler.Job(metadataView, controlPlane, Mockito.mock(classOf[CrossTierLogStartCache]),
+      executor, Time.SYSTEM, Mockito.mock(classOf[InklessFetchOffsetMetrics]))
+
+    val fetchOffsetHandlerCtorInit: MockedConstruction.MockInitializer[FetchOffsetHandler] = {
+      case (handlerMock, _) =>
+        when(handlerMock.createJob()).thenReturn(job)
+    }
+    val fetchOffsetHandlerCtor = mockConstruction(classOf[FetchOffsetHandler], fetchOffsetHandlerCtorInit)
+
+    val replicaManager = try {
+      spy(createReplicaManager(List(deleted.topic, live.topic)))
+    } finally {
+      fetchOffsetHandlerCtor.close()
+    }
+
+    try {
+      def latest(tp: TopicIdPartition) = new ListOffsetsTopic().setName(tp.topic)
+        .setPartitions(util.List.of(new ListOffsetsPartition().setPartitionIndex(tp.partition)
+          .setTimestamp(ListOffsetsRequest.LATEST_TIMESTAMP).setCurrentLeaderEpoch(0)))
+
+      @volatile var responseTopics: util.Collection[ListOffsetsTopicResponse] = null
+      replicaManager.fetchOffset(Seq(latest(deleted), latest(live)), Set.empty, IsolationLevel.READ_UNCOMMITTED,
+        ListOffsetsRequest.CONSUMER_REPLICA_ID, "client", 0, 7.toShort,
+        (e, p) => new ListOffsetsPartitionResponse().setPartitionIndex(p.partitionIndex).setErrorCode(e.code),
+        (r: util.Collection[ListOffsetsTopicResponse]) => responseTopics = r)
+      assertNull(responseTopics)
+      assertNotNull(queuedTask)
+
+      when(replicaManager.inklessMetadataView().isDisklessTopic(deleted.topic)).thenReturn(false)
+      doThrow(new UnknownTopicOrPartitionException("deleted"))
+        .when(replicaManager).getPartitionOrException(deleted.topicPartition)
+      replicaManager.delayedRemoteListOffsetsPurgatory.checkAndComplete(new TopicPartitionOperationKey(deleted.topicPartition))
+
+      queuedTask.run()
+
+      assertNotNull(responseTopics)
+      val byTopic = responseTopics.asScala.map(t => t.name -> t.partitions.get(0)).toMap
+      assertEquals(Errors.UNKNOWN_TOPIC_OR_PARTITION.code, byTopic(deleted.topic).errorCode)
+      assertEquals(Errors.NONE.code, byTopic(live.topic).errorCode)
+      assertEquals(42L, byTopic(live.topic).offset)
+    } finally {
+      replicaManager.shutdown(checkpointHW = false)
+    }
+  }
+
   // A consumer that takes its position and epoch from ListOffsets validates them with OffsetsForLeaderEpoch at the
   // next leader epoch change. The control plane answers with the placeholder epoch 0, a classic epoch.
   @Test
@@ -6763,7 +6831,7 @@ class ReplicaManagerInklessTest {
     val jobMock = Mockito.mock(classOf[FetchOffsetHandler.Job])
     when(jobMock.mustHandle(any())).thenReturn(true)
     when(jobMock.add(any(), any())).thenReturn(CompletableFuture.completedFuture(disklessResult))
-    when(jobMock.cancelHandler()).thenReturn(new CompletableFuture[Void]())
+    when(jobMock.newCancelHandle(any())).thenAnswer(_ => new CompletableFuture[Void]())
     doNothing().when(jobMock).start()
 
     val fetchOffsetHandlerCtorInit: MockedConstruction.MockInitializer[FetchOffsetHandler] = {
@@ -6884,7 +6952,7 @@ class ReplicaManagerInklessTest {
     val jobMock = Mockito.mock(classOf[FetchOffsetHandler.Job])
     when(jobMock.mustHandle(any())).thenReturn(true)
     when(jobMock.add(any(), any())).thenReturn(CompletableFuture.completedFuture(successResult))
-    when(jobMock.cancelHandler()).thenReturn(new CompletableFuture[Void]())
+    when(jobMock.newCancelHandle(any())).thenAnswer(_ => new CompletableFuture[Void]())
     doNothing().when(jobMock).start()
 
     val fetchOffsetHandlerCtorInit: MockedConstruction.MockInitializer[FetchOffsetHandler] = {
@@ -6939,7 +7007,7 @@ class ReplicaManagerInklessTest {
     val jobMock = Mockito.mock(classOf[FetchOffsetHandler.Job])
     when(jobMock.mustHandle(any())).thenReturn(true)
     when(jobMock.add(any(), any())).thenReturn(CompletableFuture.completedFuture(successResult))
-    when(jobMock.cancelHandler()).thenReturn(new CompletableFuture[Void]())
+    when(jobMock.newCancelHandle(any())).thenAnswer(_ => new CompletableFuture[Void]())
     doNothing().when(jobMock).start()
 
     val fetchOffsetHandlerCtorInit: MockedConstruction.MockInitializer[FetchOffsetHandler] = {
@@ -7223,7 +7291,7 @@ class ReplicaManagerInklessTest {
     val jobMock = Mockito.mock(classOf[FetchOffsetHandler.Job])
     when(jobMock.mustHandle(any())).thenReturn(true)
     when(jobMock.add(any(), any())).thenReturn(CompletableFuture.completedFuture(disklessSuccess))
-    when(jobMock.cancelHandler()).thenReturn(new CompletableFuture[Void]())
+    when(jobMock.newCancelHandle(any())).thenAnswer(_ => new CompletableFuture[Void]())
     doNothing().when(jobMock).start()
 
     val fetchOffsetHandlerCtorInit: MockedConstruction.MockInitializer[FetchOffsetHandler] = {
@@ -7357,7 +7425,7 @@ class ReplicaManagerInklessTest {
     val batchJobMock = Mockito.mock(classOf[FetchOffsetHandler.Job])
     when(batchJobMock.mustHandle(any())).thenReturn(true)
     when(batchJobMock.add(any(), any())).thenReturn(CompletableFuture.completedFuture(disklessSuccess))
-    when(batchJobMock.cancelHandler()).thenReturn(new CompletableFuture[Void]())
+    when(batchJobMock.newCancelHandle(any())).thenAnswer(_ => new CompletableFuture[Void]())
     doNothing().when(batchJobMock).start()
 
     val fetchOffsetHandlerCtorInit: MockedConstruction.MockInitializer[FetchOffsetHandler] = {
@@ -7440,7 +7508,7 @@ class ReplicaManagerInklessTest {
     // Fallback job created on demand once the async classic future completes empty.
     val fallbackJobMock = Mockito.mock(classOf[FetchOffsetHandler.Job])
     when(fallbackJobMock.add(any(), any())).thenReturn(CompletableFuture.completedFuture(disklessSuccess))
-    when(fallbackJobMock.cancelHandler()).thenReturn(new CompletableFuture[Void]())
+    when(fallbackJobMock.newCancelHandle(any())).thenAnswer(_ => new CompletableFuture[Void]())
     doNothing().when(fallbackJobMock).start()
 
     val fetchOffsetHandlerCtorInit: MockedConstruction.MockInitializer[FetchOffsetHandler] = {
@@ -7598,7 +7666,7 @@ class ReplicaManagerInklessTest {
     val jobMock = Mockito.mock(classOf[FetchOffsetHandler.Job])
     when(jobMock.mustHandle(any())).thenReturn(true)
     when(jobMock.add(any(), any())).thenReturn(CompletableFuture.completedFuture(emptyDisklessResult))
-    when(jobMock.cancelHandler()).thenReturn(new CompletableFuture[Void]())
+    when(jobMock.newCancelHandle(any())).thenAnswer(_ => new CompletableFuture[Void]())
     doNothing().when(jobMock).start()
 
     val fetchOffsetHandlerCtorInit: MockedConstruction.MockInitializer[FetchOffsetHandler] = {
@@ -7665,7 +7733,7 @@ class ReplicaManagerInklessTest {
     val jobMock = Mockito.mock(classOf[FetchOffsetHandler.Job])
     when(jobMock.mustHandle(any())).thenReturn(true)
     when(jobMock.add(any(), any())).thenReturn(CompletableFuture.completedFuture(emptyDisklessResult))
-    when(jobMock.cancelHandler()).thenReturn(new CompletableFuture[Void]())
+    when(jobMock.newCancelHandle(any())).thenAnswer(_ => new CompletableFuture[Void]())
     doNothing().when(jobMock).start()
 
     val fetchOffsetHandlerCtorInit: MockedConstruction.MockInitializer[FetchOffsetHandler] = {
@@ -7742,7 +7810,7 @@ class ReplicaManagerInklessTest {
     val jobMock = Mockito.mock(classOf[FetchOffsetHandler.Job])
     when(jobMock.mustHandle(any())).thenReturn(true)
     when(jobMock.add(any(), any())).thenReturn(CompletableFuture.completedFuture(emptyDisklessResult))
-    when(jobMock.cancelHandler()).thenReturn(new CompletableFuture[Void]())
+    when(jobMock.newCancelHandle(any())).thenAnswer(_ => new CompletableFuture[Void]())
     doNothing().when(jobMock).start()
 
     val fetchOffsetHandlerCtorInit: MockedConstruction.MockInitializer[FetchOffsetHandler] = {
@@ -7812,7 +7880,7 @@ class ReplicaManagerInklessTest {
     val jobMock = Mockito.mock(classOf[FetchOffsetHandler.Job])
     when(jobMock.mustHandle(any())).thenReturn(true)
     when(jobMock.add(any(), any())).thenReturn(CompletableFuture.completedFuture(emptyDisklessResult))
-    when(jobMock.cancelHandler()).thenReturn(new CompletableFuture[Void]())
+    when(jobMock.newCancelHandle(any())).thenAnswer(_ => new CompletableFuture[Void]())
     doNothing().when(jobMock).start()
 
     val fetchOffsetHandlerCtorInit: MockedConstruction.MockInitializer[FetchOffsetHandler] = {
@@ -7887,7 +7955,7 @@ class ReplicaManagerInklessTest {
     val batchJobMock = Mockito.mock(classOf[FetchOffsetHandler.Job])
     when(batchJobMock.mustHandle(any())).thenReturn(true)
     when(batchJobMock.add(any(), any())).thenReturn(CompletableFuture.completedFuture(disklessSuccess))
-    when(batchJobMock.cancelHandler()).thenReturn(new CompletableFuture[Void]())
+    when(batchJobMock.newCancelHandle(any())).thenAnswer(_ => new CompletableFuture[Void]())
     doNothing().when(batchJobMock).start()
 
     val fetchOffsetHandlerCtorInit: MockedConstruction.MockInitializer[FetchOffsetHandler] = {
