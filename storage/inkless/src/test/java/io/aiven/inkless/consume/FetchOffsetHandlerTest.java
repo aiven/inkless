@@ -66,6 +66,7 @@ import static org.apache.kafka.common.requests.ListOffsetsRequest.EARLIEST_LOCAL
 import static org.apache.kafka.common.requests.ListOffsetsRequest.EARLIEST_TIMESTAMP;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyBoolean;
 import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.doReturn;
@@ -427,19 +428,100 @@ class FetchOffsetHandlerTest {
         doReturn(submittedFuture).when(executor).submit((Runnable) any());
 
         final FetchOffsetHandler.Job job = new FetchOffsetHandler.Job(metadataView, controlPlane, crossTierLogStartCache, executor, time, metrics);
-        job.add(T0P0, new ListOffsetsRequestData.ListOffsetsPartition().setPartitionIndex(0).setTimestamp(-1));
-        job.add(T0P1, new ListOffsetsRequestData.ListOffsetsPartition().setPartitionIndex(1).setTimestamp(1));
-        job.add(T1P1, new ListOffsetsRequestData.ListOffsetsPartition().setPartitionIndex(1).setTimestamp(-3));
+        final List<Future<Void>> handles = List.of(
+            job.newCancelHandle(job.add(T0P0, new ListOffsetsRequestData.ListOffsetsPartition().setPartitionIndex(0).setTimestamp(-1))),
+            job.newCancelHandle(job.add(T0P1, new ListOffsetsRequestData.ListOffsetsPartition().setPartitionIndex(1).setTimestamp(1))),
+            job.newCancelHandle(job.add(T1P1, new ListOffsetsRequestData.ListOffsetsPartition().setPartitionIndex(1).setTimestamp(-3))));
 
         if (cancelBeforeStart) {
-            job.cancelHandler().cancel(true);
+            handles.forEach(h -> h.cancel(true));
             job.start();
         } else {
             job.start();
-            job.cancelHandler().cancel(true);
+            handles.forEach(h -> h.cancel(true));
         }
 
         verify(submittedFuture).cancel(eq(true));
+    }
+
+    @Test
+    void cancelOfOneLookupKeepsOtherLookups() throws ExecutionException, InterruptedException {
+        when(metadataView.getTopicId(TOPIC_0)).thenReturn(TOPIC_ID_0);
+        when(metadataView.getTopicId(TOPIC_1)).thenReturn(TOPIC_ID_1);
+        when(controlPlane.listOffsets(any())).thenReturn(List.of(
+            ListOffsetsResponse.unknownTopicOrPartition(TIDP_T0P0),
+            ListOffsetsResponse.success(TIDP_T1P1, -1, 7)));
+
+        final Future<?> submittedFuture = mock(Future.class);
+        doReturn(submittedFuture).when(executor).submit(runnableCaptor.capture());
+
+        final FetchOffsetHandler.Job job = new FetchOffsetHandler.Job(metadataView, controlPlane, crossTierLogStartCache, executor, time, metrics);
+        final Future<Void> deletedHandle = job.newCancelHandle(
+            job.add(T0P0, new ListOffsetsRequestData.ListOffsetsPartition().setPartitionIndex(0).setTimestamp(-1)));
+        final var liveFuture = job.add(T1P1, new ListOffsetsRequestData.ListOffsetsPartition().setPartitionIndex(1).setTimestamp(-1));
+        final Future<Void> liveHandle = job.newCancelHandle(liveFuture);
+
+        job.start();
+        deletedHandle.cancel(false);
+        verify(submittedFuture, never()).cancel(anyBoolean());
+        runnableCaptor.getValue().run();
+
+        assertThat(liveFuture.get().timestampAndOffset()).contains(new FileRecords.TimestampAndOffset(-1, 7, Optional.of(0)));
+        assertThat(liveHandle.isCancelled()).isFalse();
+    }
+
+    @Test
+    void cancelOfAllLookupsCancelsTask() {
+        when(metadataView.getTopicId(TOPIC_0)).thenReturn(TOPIC_ID_0);
+        final Future<?> submittedFuture = mock(Future.class);
+        doReturn(submittedFuture).when(executor).submit((Runnable) any());
+
+        final FetchOffsetHandler.Job job = new FetchOffsetHandler.Job(metadataView, controlPlane, crossTierLogStartCache, executor, time, metrics);
+        final Future<Void> first = job.newCancelHandle(
+            job.add(T0P0, new ListOffsetsRequestData.ListOffsetsPartition().setPartitionIndex(0).setTimestamp(-1)));
+        final Future<Void> second = job.newCancelHandle(
+            job.add(T0P1, new ListOffsetsRequestData.ListOffsetsPartition().setPartitionIndex(1).setTimestamp(-1)));
+        job.start();
+
+        first.cancel(false);
+        verify(submittedFuture, never()).cancel(anyBoolean());
+        second.cancel(true);
+        verify(submittedFuture).cancel(eq(true));
+    }
+
+    // The purgatory doesn't cancel a lookup that completed from the cache.
+    @Test
+    void cancelOfLookupsLeftOpenAfterCompletedLookupCancelsTask() {
+        when(metadataView.getTopicId(TOPIC_0)).thenReturn(TOPIC_ID_0);
+        final Future<?> submittedFuture = mock(Future.class);
+        doReturn(submittedFuture).when(executor).submit((Runnable) any());
+
+        final FetchOffsetHandler.Job job = new FetchOffsetHandler.Job(metadataView, controlPlane, crossTierLogStartCache, executor, time, metrics);
+        final var cachedFuture = job.add(T0P0, new ListOffsetsRequestData.ListOffsetsPartition().setPartitionIndex(0).setTimestamp(EARLIEST_TIMESTAMP));
+        job.newCancelHandle(cachedFuture);
+        final Future<Void> stalled = job.newCancelHandle(
+            job.add(T0P1, new ListOffsetsRequestData.ListOffsetsPartition().setPartitionIndex(1).setTimestamp(-1)));
+        job.start();
+
+        cachedFuture.complete(new OffsetResultHolder.FileRecordsOrError(Optional.empty(), Optional.empty()));
+        verify(submittedFuture, never()).cancel(anyBoolean());
+        stalled.cancel(true);
+        verify(submittedFuture).cancel(eq(true));
+    }
+
+    @Test
+    void completionOfAllLookupsDoesNotCancelTask() {
+        when(metadataView.getTopicId(TOPIC_0)).thenReturn(TOPIC_ID_0);
+        final Future<?> submittedFuture = mock(Future.class);
+        doReturn(submittedFuture).when(executor).submit((Runnable) any());
+
+        final FetchOffsetHandler.Job job = new FetchOffsetHandler.Job(metadataView, controlPlane, crossTierLogStartCache, executor, time, metrics);
+        final var future = job.add(T0P0, new ListOffsetsRequestData.ListOffsetsPartition().setPartitionIndex(0).setTimestamp(-1));
+        job.newCancelHandle(future);
+        job.start();
+
+        future.complete(new OffsetResultHolder.FileRecordsOrError(Optional.empty(), Optional.empty()));
+        verify(submittedFuture, never()).cancel(anyBoolean());
     }
 
     @Test
