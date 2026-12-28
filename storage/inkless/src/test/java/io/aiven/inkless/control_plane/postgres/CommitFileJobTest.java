@@ -38,6 +38,9 @@ import org.junit.jupiter.params.provider.CsvSource;
 import org.testcontainers.junit.jupiter.Container;
 import org.testcontainers.junit.jupiter.Testcontainers;
 
+import java.sql.Connection;
+import java.sql.SQLException;
+import java.sql.Statement;
 import java.time.Instant;
 import java.util.List;
 import java.util.Set;
@@ -46,12 +49,15 @@ import io.aiven.inkless.TimeUtils;
 import io.aiven.inkless.common.ObjectFormat;
 import io.aiven.inkless.control_plane.CommitBatchRequest;
 import io.aiven.inkless.control_plane.CommitBatchResponse;
+import io.aiven.inkless.control_plane.ControlPlaneException;
+import io.aiven.inkless.control_plane.ControlPlaneUnavailableException;
 import io.aiven.inkless.control_plane.CreateTopicAndPartitionsRequest;
 import io.aiven.inkless.control_plane.FileReason;
 import io.aiven.inkless.test_utils.InklessPostgreSQLContainer;
 import io.aiven.inkless.test_utils.PostgreSQLTestContainer;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 @Testcontainers
 class CommitFileJobTest {
@@ -128,6 +134,35 @@ class CommitFileJobTest {
                 new BatchesRecord(1L, MAGIC, TOPIC_ID_0, 1, 0L, 14L, EXPECTED_FILE_ID_1, 0L, 100L, TimestampType.CREATE_TIME, time.milliseconds(), 1000L),
                 new BatchesRecord(2L, MAGIC, TOPIC_ID_1, 0, 0L, 26L, EXPECTED_FILE_ID_1, 100L, 50L, TimestampType.LOG_APPEND_TIME, time.milliseconds(), 2000L)
             );
+    }
+
+    @Test
+    void failedCommitIsReportedAsAnOrdinaryCommitFailure() throws SQLException {
+        // A deferred constraint trigger fires at COMMIT, which jOOQ runs after the transaction body
+        // returns, so the body succeeds and only COMMIT fails.
+        try (Connection connection = pgContainer.getDataSource().getConnection();
+             Statement statement = connection.createStatement()) {
+            statement.execute("CREATE FUNCTION fail_at_commit() RETURNS trigger LANGUAGE plpgsql AS "
+                + "$$ BEGIN RAISE EXCEPTION 'failing at commit'; END $$");
+            statement.execute("CREATE CONSTRAINT TRIGGER fail_at_commit AFTER INSERT ON files "
+                + "DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION fail_at_commit()");
+            if (!connection.getAutoCommit()) {
+                connection.commit();
+            }
+        }
+
+        final CommitBatchRequest request = CommitBatchRequest.of(0, T0P0, 0, 100, 0, 14, 1000, TimestampType.CREATE_TIME);
+        final CommitFileJob job = new CommitFileJob(time, pgContainer.getJooqCtx(), "obj1",
+            ObjectFormat.WRITE_AHEAD_MULTI_SEGMENT, BROKER_ID, FILE_SIZE, List.of(request), duration -> {});
+
+        // A failed COMMIT may or may not have committed in general, so the caller must check
+        // isSafeToDeleteFile: it must not get the unavailable type that allows a direct delete.
+        assertThatThrownBy(job::call)
+            .isInstanceOf(ControlPlaneException.class)
+            .isNotInstanceOf(ControlPlaneUnavailableException.class)
+            .hasMessage("Error committing file")
+            .rootCause().hasMessageContaining("failing at commit");
+        assertThat(DBUtils.getAllFiles(pgContainer.getDataSource())).isEmpty();
     }
 
     @Test
