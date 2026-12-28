@@ -360,7 +360,7 @@ private[server] object DisklessFetchOffsetRouter {
                                   startNow: Boolean = false): Lookup = {
     val task = job.add(tp, partition)
     if (startNow) job.start()
-    new AsyncOffsetReadFutureHolder(job.cancelHandler(), task)
+    new AsyncOffsetReadFutureHolder(job.newCancelHandle(task), task)
   }
 
   /**
@@ -392,7 +392,7 @@ private[server] object DisklessFetchOffsetRouter {
           prefixNotSearchable(tp, end, disklessStart, version)
         } else result
       })
-    new AsyncOffsetReadFutureHolder(job.cancelHandler(), checked)
+    new AsyncOffsetReadFutureHolder(job.newCancelHandle(checked), checked)
   }
 
   /**
