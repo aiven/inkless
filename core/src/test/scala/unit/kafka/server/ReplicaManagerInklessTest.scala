@@ -5035,8 +5035,17 @@ class ReplicaManagerInklessTest {
     }
   }
 
-  @Test
-  def testFetchConsolidatingDisklessWithNoLocalLogUsesDisklessDespiteFetchBelowClassicStart(): Unit = {
+  // Without a local log, diskless holds only the offsets from the seal. A consumer fetch below the seal
+  // must retry, because the control plane gives the batch at the seal before the first prune.
+  @ParameterizedTest
+  @CsvSource(Array(
+    "-1, 50, OFFSET_NOT_AVAILABLE, false",
+    "-1, 100, NONE, true",
+    "2, 50, NONE, false"))
+  def testFetchConsolidatingWithNoLocalLogDefersConsumerFetchBelowSeal(replicaId: Int,
+                                                                        fetchOffset: Long,
+                                                                        expectedError: Errors,
+                                                                        readsDiskless: Boolean): Unit = {
     val disklessResponse = Map(disklessTopicPartition ->
       new FetchPartitionData(
         Errors.NONE,
@@ -5069,24 +5078,68 @@ class ReplicaManagerInklessTest {
       stubConsolidatingPartitionWithoutLocalLog(replicaManager)
 
       val fetchParams = new FetchParams(
-        -1, -1L,
-        0L, 1, 1024, FetchIsolation.HIGH_WATERMARK, Optional.empty()
+        replicaId, -1L,
+        0L, 1, 1024,
+        if (replicaId >= 0) FetchIsolation.LOG_END else FetchIsolation.HIGH_WATERMARK, Optional.empty()
       )
       val fetchInfos = Seq(
-        disklessTopicPartition -> new PartitionData(disklessTopicPartition.topicId(), 50L, 0L, 1024, Optional.empty())
+        disklessTopicPartition -> new PartitionData(disklessTopicPartition.topicId(), fetchOffset, 0L, 1024, Optional.empty())
       )
 
       @volatile var responseData: Map[TopicIdPartition, FetchPartitionData] = null
       val responseCallback = (response: Seq[(TopicIdPartition, FetchPartitionData)]) => {
         responseData = response.toMap
       }
+      val deferredBefore = yammerMeterCount("ConsolidationDeferredPrefixFetchRate")
       replicaManager.fetchMessages(fetchParams, fetchInfos, QuotaFactory.UNBOUNDED_QUOTA, responseCallback)
 
       waitForFetchResponse(responseData)
       assertEquals(1, responseData.size)
-      assertEquals(Errors.NONE, responseData(disklessTopicPartition).error)
+      assertEquals(expectedError, responseData(disklessTopicPartition).error)
       verify(replicaManager, never()).readFromLog(any(), any(), any(), any())
-      verify(fetchHandlerCtor.constructed().get(0), times(1)).handle(any(), any())
+      verify(fetchHandlerCtor.constructed().get(0), times(if (readsDiskless) 1 else 0)).handle(any(), any())
+      val deferred = if (expectedError == Errors.OFFSET_NOT_AVAILABLE) 1L else 0L
+      assertEquals(deferredBefore + deferred, yammerMeterCount("ConsolidationDeferredPrefixFetchRate"))
+      if (replicaId >= 0) {
+        assertEquals(100L, responseData(disklessTopicPartition).highWatermark)
+        assertEquals(0, responseData(disklessTopicPartition).records.sizeInBytes)
+      }
+    } finally {
+      replicaManager.shutdown(checkpointHW = false)
+      fetchHandlerCtor.close()
+    }
+  }
+
+  // The offset is deleted, so the consumer must reset. A retry does not help.
+  @Test
+  def testFetchConsolidatingWithNoLocalLogBelowCrossTierEarliestStaysOutOfRange(): Unit = {
+    val fetchHandlerCtor = mockFetchHandler(Map.empty)
+    val replicaManager = spy(createReplicaManager(
+      List(disklessTopicPartition.topic()),
+      disklessManagedReplicasEnabled = true,
+      disklessRemoteStorageConsolidationEnabled = true,
+      consolidatingDisklessTopics = Set(disklessTopicPartition.topic()),
+    ))
+    try {
+      when(replicaManager.inklessMetadataView().getClassicToDisklessStartOffset(disklessTopicPartition.topicPartition()))
+        .thenReturn(100L)
+      stubConsolidatingPartitionWithoutLocalLog(replicaManager)
+      doReturn(OptionalLong.of(30L)).when(replicaManager).crossTierEarliestOffset(disklessTopicPartition.topicPartition())
+
+      val fetchParams = new FetchParams(-1, -1L, 0L, 1, 1024, FetchIsolation.HIGH_WATERMARK, Optional.empty())
+      val fetchInfos = Seq(
+        disklessTopicPartition -> new PartitionData(disklessTopicPartition.topicId(), 10L, 0L, 1024, Optional.empty())
+      )
+
+      @volatile var responseData: Map[TopicIdPartition, FetchPartitionData] = null
+      val deferredBefore = yammerMeterCount("ConsolidationDeferredPrefixFetchRate")
+      replicaManager.fetchMessages(fetchParams, fetchInfos, QuotaFactory.UNBOUNDED_QUOTA,
+        response => responseData = response.toMap)
+
+      waitForFetchResponse(responseData)
+      assertEquals(Errors.OFFSET_OUT_OF_RANGE, responseData(disklessTopicPartition).error)
+      assertEquals(deferredBefore, yammerMeterCount("ConsolidationDeferredPrefixFetchRate"))
+      verify(fetchHandlerCtor.constructed().get(0), never()).handle(any(), any())
     } finally {
       replicaManager.shutdown(checkpointHW = false)
       fetchHandlerCtor.close()
@@ -13208,6 +13261,39 @@ class ReplicaManagerInklessTest {
       val results = fetchPrefix(replicaManager, consumerParams, prefixFetch(prefixTp0, 250L))
       assertEquals(Seq(Errors.OFFSET_NOT_AVAILABLE), prefixErrors(results))
       assertEquals(deferredBefore + 1L, yammerMeterCount(prefixRateMeter))
+    }
+  }
+
+  // Before the first prune, the control plane answers a fetch below the seal with the batch at the seal.
+  @ParameterizedTest
+  @CsvSource(Array(
+    "-1, 250, 500, 500, true, OFFSET_NOT_AVAILABLE",
+    "-1, 250, 250, 500, true, NONE",
+    "-1, 600, 600, 500, true, NONE",
+    "2, 250, 500, 500, true, NONE",
+    "-1, 250, 500, 500, false, NONE",
+    "-1, 250, 500, -1, true, NONE"))
+  def testDisklessConsumerFetchBelowSealThatSkipsClassicPrefixIsNotAvailable(replicaId: Int,
+                                                                              fetchOffset: Long,
+                                                                              batchBaseOffset: Long,
+                                                                              seal: Long,
+                                                                              deferPrefixReads: Boolean,
+                                                                              expectedError: Errors): Unit = {
+    val records = TestUtils.records(Seq(new SimpleRecord("value".getBytes)), baseOffset = batchBaseOffset)
+    withPrefixFixture(Map(prefixTp0 -> disklessFetchResponse(records))) { replicaManager =>
+      when(replicaManager.inklessMetadataView().getClassicToDisklessStartOffset(prefixTp0.topicPartition())).thenReturn(seal)
+      val params = if (replicaId >= 0) followerParams(replicaId) else consumerParams
+      val deferredBefore = yammerMeterCount(prefixRateMeter)
+      val data = replicaManager.fetchDisklessMessages(
+        params, Seq(prefixFetch(prefixTp0, fetchOffset)), deferPrefixReads).get().head._2
+      assertEquals(expectedError, data.error)
+      if (expectedError == Errors.OFFSET_NOT_AVAILABLE) {
+        assertEquals(0, data.records.sizeInBytes)
+        assertEquals(deferredBefore + 1L, yammerMeterCount(prefixRateMeter))
+      } else {
+        assertEquals(records.sizeInBytes, data.records.sizeInBytes)
+        assertEquals(deferredBefore, yammerMeterCount(prefixRateMeter))
+      }
     }
   }
 
