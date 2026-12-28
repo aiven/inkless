@@ -49,6 +49,8 @@ import java.util.concurrent.Future;
 import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 
 import io.aiven.inkless.TimeUtils;
 import io.aiven.inkless.cache.CrossTierLogStartCache;
@@ -138,7 +140,8 @@ public class FetchOffsetHandler implements Closeable {
         private final CrossTierLogStartCache crossTierLogStartCache;
         private final ExecutorService executor;
 
-        private final CompletableFuture<Void> cancelHandler = new CompletableFuture<>();
+        private final CompletableFuture<Void> allLookupsCanceled = new CompletableFuture<>();
+        private final AtomicInteger openCancelHandles = new AtomicInteger();
         private final Map<TopicPartition, ListOffsetsRequestData.ListOffsetsPartition> requests = new HashMap<>();
         private final Map<TopicPartition, CompletableFuture<OffsetResultHolder.FileRecordsOrError>> futures = new HashMap<>();
         private final Map<TopicPartition, CompletableFuture<OffsetResultHolder.FileRecordsOrError>> walStartFutures = new HashMap<>();
@@ -165,8 +168,30 @@ public class FetchOffsetHandler implements Closeable {
             return metadata.isDisklessTopic(topic);
         }
 
-        public Future<Void> cancelHandler() {
-            return cancelHandler;
+        /**
+         * Returns a new cancel handle for a lookup of the job. A handle closes when the caller cancels it or when its
+         * lookup completes, because the purgatory doesn't cancel a completed lookup such as a cache hit. The job
+         * cancels its control-plane task when the caller cancels the last open handle. If a lookup completion closes
+         * the last handle, the task already ran.
+         */
+        public Future<Void> newCancelHandle(final CompletableFuture<?> lookup) {
+            final CompletableFuture<Void> handle = new CompletableFuture<>();
+            final AtomicBoolean open = new AtomicBoolean(true);
+            openCancelHandles.incrementAndGet();
+            handle.whenComplete((_ignored, e) -> {
+                if (e instanceof CancellationException && closeCancelHandle(open)) {
+                    allLookupsCanceled.cancel(false);
+                }
+            });
+            lookup.whenComplete((_ignored, _e) -> closeCancelHandle(open));
+            return handle;
+        }
+
+        /**
+         * Returns true if the call closes the last open handle; false otherwise.
+         */
+        private boolean closeCancelHandle(final AtomicBoolean open) {
+            return open.compareAndSet(true, false) && openCancelHandles.decrementAndGet() == 0;
         }
 
         public CompletableFuture<OffsetResultHolder.FileRecordsOrError> add(final TopicPartition topicPartition,
@@ -220,7 +245,7 @@ public class FetchOffsetHandler implements Closeable {
                 completeFuturesWithError(new TimeoutException("Fetch offset thread pool queue is full", e));
                 return;
             }
-            cancelHandler.handle((_ignored, e) -> {
+            allLookupsCanceled.handle((_ignored, e) -> {
                 if (e instanceof CancellationException) {
                     if (submitted.cancel(true)) {
                         metrics.fetchOffsetFailed();
