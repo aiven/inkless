@@ -76,7 +76,7 @@ class DisklessFetchOffsetRouterDeadlockTest {
       lookups.put((op, inv.getArgument[TopicPartition](0)), f)
       f
     }
-    when(job.cancelHandler()).thenReturn(new CompletableFuture[Void]())
+    when(job.newCancelHandle(any())).thenAnswer(_ => new CompletableFuture[Void]())
     job
   }
 
