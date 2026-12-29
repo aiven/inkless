@@ -15,7 +15,7 @@ List commits in main branch order (oldest first). Exclude commits not applicable
 
 In the `Hash` column, record the hash of the commit on `main`, as `branch-consistency.sh --missing` prints it. Don't record the hash of the cherry-pick on the release branch: `git cherry-pick` creates a new hash, and a rebase of the release-prep branch changes it again.
 
-| # | Hash | PR | Subject | Status |
+| Order | Hash | Pull request | Subject | Status |
 |---|------|-----|---------|--------|
 | 1 | | # | | Pending |
 
@@ -42,7 +42,7 @@ Document every conflict resolution. This is critical for reproducibility and fut
 
 Track compilation errors found after cherry-picks and their fixes.
 
-| # | File:Line | Error | Cherry-pick | Fix | Status |
+| Item | File and line | Error | Cherry-pick | Fix | Status |
 |---|-----------|-------|-------------|-----|--------|
 | | | | #NNN | | |
 
@@ -102,7 +102,7 @@ Document recurring patterns for future sessions:
 
 Commits that could not be cherry-picked and the reason:
 
-| PR | Reason | Blocked By |
+| Pull request | Reason | Blocked by |
 |----|--------|------------|
 | | | |
 
