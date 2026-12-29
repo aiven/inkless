@@ -84,7 +84,7 @@ import java.nio.ByteBuffer
 import java.nio.charset.StandardCharsets
 import java.util
 import java.util.{Collections, Optional, OptionalInt, OptionalLong, Properties}
-import java.util.concurrent.{CompletableFuture, ConcurrentHashMap, CountDownLatch, ExecutorService, FutureTask, TimeUnit}
+import java.util.concurrent.{CompletableFuture, CountDownLatch, ExecutorService, FutureTask, TimeUnit}
 import java.util.function.Consumer
 import scala.collection.{Map, Seq, mutable}
 import scala.jdk.CollectionConverters._
