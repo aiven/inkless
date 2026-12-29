@@ -360,6 +360,7 @@ if (repo != null) {
         '.github/workflows/inkless*',
         '.github/dependabot.yml',
         '.github/scripts/test-inkless-tag.sh',
+        '.github/scripts/upstream-system-test-shards.py',
         'docker/extra',
         'docs/inkless/**',
         'dump-schema-compose.yml',
