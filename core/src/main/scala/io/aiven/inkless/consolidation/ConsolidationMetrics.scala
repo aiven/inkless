@@ -19,7 +19,7 @@
 package io.aiven.inkless.consolidation
 
 import org.apache.kafka.common.TopicPartition
-import org.apache.kafka.common.record.internal.RecordBatch
+import org.apache.kafka.common.record.RecordBatch
 import org.apache.kafka.common.utils.Time
 import org.apache.kafka.server.metrics.KafkaMetricsGroup
 

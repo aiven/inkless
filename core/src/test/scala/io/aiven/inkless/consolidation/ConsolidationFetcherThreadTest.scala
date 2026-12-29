@@ -218,7 +218,7 @@ class ConsolidationFetcherThreadTest {
 
     val appendInfo = mock(classOf[LogAppendInfo])
     when(appendInfo.validBytes).thenReturn(appendedValidBytes)
-    when(appendInfo.maxTimestamp()).thenReturn(org.apache.kafka.common.record.internal.RecordBatch.NO_TIMESTAMP)
+    when(appendInfo.maxTimestamp()).thenReturn(org.apache.kafka.common.record.RecordBatch.NO_TIMESTAMP)
     val partition = mock(classOf[Partition])
     when(partition.localLogOrException).thenReturn(log)
     when(partition.appendRecordsToFollowerOrFutureReplica(any[MemoryRecords], any[Boolean], any[Int]))
