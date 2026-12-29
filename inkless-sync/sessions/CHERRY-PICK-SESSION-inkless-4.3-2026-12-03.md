@@ -11,7 +11,7 @@
 
 ## Commits to cherry-pick
 
-| # | Hash | PR | Subject | Status |
+| Order | Hash | Pull request | Subject | Status |
 |---|------|-----|---------|--------|
 | 1 | 7f5b4b311f | #882 | `feat(inkless:switch): elect a chosen replica in phase 1 of the classic-to-diskless switch [KC-717]` | Applied |
 | 2 | 15c50d5304 | #889 | `docs(inkless:switch): document how to move local logs past the old seal after lower-seal [KC-837]` | Applied |
@@ -59,7 +59,7 @@ None.
 
 ## Compilation errors
 
-| # | File | Error | Cherry-pick | Fix | Status |
+| Item | File | Error | Cherry-pick | Fix | Status |
 |---|------|-------|-------------|-----|--------|
 | 1 | `metadata/.../ConfigurationControlManagerTest.java` | `incrementalAlterConfig` and `legacyAlterConfigs` need a `forwarded` argument | #899 | pass `false` | Fixed |
 | 2 | `metadata/.../ReplicationControlManagerInklessTest.java` | `incrementalAlterConfigs` and `legacyAlterConfigs` need a `forwarded` argument | #899 | pass `false` | Fixed |

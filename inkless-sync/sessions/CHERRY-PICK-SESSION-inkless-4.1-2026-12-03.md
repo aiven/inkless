@@ -14,7 +14,7 @@
 
 The range is `inkless-release-0.52..124717430b` on the first parent of `main`. #919 changes only `inkless-sync/main-sync.sh`. `branch-consistency.sh` excludes sync-tooling commits. This session skips #919.
 
-| # | Hash | PR | Subject | Status |
+| Order | Hash | Pull request | Subject | Status |
 |---|------|-----|---------|--------|
 | 1 | 7f5b4b311f | #882 | `feat(inkless:switch): elect a chosen replica in phase 1 of the classic-to-diskless switch [KC-717]` | Applied (conflict) |
 | 2 | 15c50d5304 | #889 | `docs(inkless:switch): document how to move local logs past the old seal after lower-seal [KC-837]` | Applied |
@@ -114,7 +114,7 @@ The range is `inkless-release-0.52..124717430b` on the first parent of `main`. #
 
 All the errors are in tests. The fixes are in one sync(compile) commit.
 
-| # | File | Error | Cherry-pick | Fix | Status |
+| Item | File | Error | Cherry-pick | Fix | Status |
 |---|------|-------|-------------|-----|--------|
 | 1 | `DelayedFetchTest.scala`, `ReplicaManagerInklessTest.scala` | `LogReadResult` takes no `Errors` | #907, #911 | `Optional.empty()` for the exception, or the 8-argument constructor | Fixed |
 | 2 | `DelayedFetchTest.scala` | `DelayedFetch` takes a `Seq` of partition status | #907 | built the status as a `Seq` | Fixed |
