@@ -1276,6 +1276,12 @@ project(':core') {
     implementation.exclude module: 'jmxtools'
     implementation.exclude module: 'mail'
     releaseOnly
+    // Resolved independently of the broker runtime classpath to test loading
+    // tiered-storage-for-apache-kafka through ChildFirstClassLoader.
+    tieredStoragePlugin {
+      canBeConsumed = false
+      canBeResolved = true
+    }
   }
 
   dependencies {
@@ -1369,7 +1375,14 @@ project(':core') {
     testImplementation(libs.tieredStorageForKafkaS3) {
       exclude group: 'io.confluent'
     }
+    tieredStoragePlugin(libs.tieredStorageForKafkaCore) {
+      exclude group: 'io.confluent'
+    }
+    tieredStoragePlugin(libs.tieredStorageForKafkaS3) {
+      exclude group: 'io.confluent'
+    }
     testImplementation libs.awsSdkS3
+    testImplementation project(path: ':storage:inkless', configuration: 'storageS3Elements')
     testImplementation rootProject.project(':storage:inkless').sourceSets.test.output
 
     configurations {
@@ -1403,7 +1416,16 @@ project(':core') {
     }
   }
 
+  tasks.register("syncInklessStorageBackends", Sync) {
+    dependsOn ':storage:inkless:syncStorageS3Plugin',
+              ':storage:inkless:syncStorageGcsPlugin',
+              ':storage:inkless:syncStorageAzurePlugin'
+    from project(':storage:inkless').layout.buildDirectory.dir('inkless-storage-backends')
+    into layout.buildDirectory.dir('inkless-storage-backends')
+  }
+
   tasks.create(name: "copyDependantLibs", type: Copy) {
+    dependsOn tasks.named('syncInklessStorageBackends')
     from (configurations.runtimeClasspath) {
       exclude('kafka-clients*')
     }
@@ -1557,6 +1579,8 @@ project(':core') {
     from(project(':streams:test-utils').configurations.runtimeClasspath) { into("libs/") }
     from(project(':streams:examples').jar) { into("libs/") }
     from(project(':streams:examples').configurations.runtimeClasspath) { into("libs/") }
+    dependsOn ':storage:inkless:syncStorageS3Plugin', ':storage:inkless:syncStorageGcsPlugin', ':storage:inkless:syncStorageAzurePlugin'
+    from(project(':storage:inkless').layout.buildDirectory.dir('inkless-storage-backends')) { into("inkless-storage-backends/") }
     duplicatesStrategy 'exclude'
   }
 
@@ -1574,6 +1598,38 @@ project(':core') {
     useJUnitPlatform {
       includeEngines 'junit-jupiter'
     }
+  }
+
+  tasks.withType(Test).configureEach {
+    def brokerRuntimeClasspath = sourceSets.main.runtimeClasspath
+    def tieredStoragePluginClasspath = configurations.tieredStoragePlugin
+    dependsOn ':storage:inkless:syncStorageS3Plugin'
+    jvmArgumentProviders.add(new org.gradle.process.CommandLineArgumentProvider() {
+      @org.gradle.api.tasks.Classpath
+      FileCollection getBrokerClasspath() {
+        return brokerRuntimeClasspath
+      }
+
+      @org.gradle.api.tasks.Classpath
+      FileCollection getPluginClasspath() {
+        return tieredStoragePluginClasspath
+      }
+
+      @org.gradle.api.tasks.InputDirectory
+      @org.gradle.api.tasks.PathSensitive(org.gradle.api.tasks.PathSensitivity.RELATIVE)
+      Provider<Directory> getInklessS3PluginDirectory() {
+        return project(':storage:inkless').layout.buildDirectory.dir('inkless-storage-backends/s3')
+      }
+
+      @Override
+      Iterable<String> asArguments() {
+        return [
+          "-Dinkless.broker.runtime.classpath=${brokerRuntimeClasspath.asPath}",
+          "-Dinkless.tiered.storage.plugin.classpath=${tieredStoragePluginClasspath.asPath}",
+          "-Dinkless.storage.s3.plugin.classpath=${getInklessS3PluginDirectory().get().asFile.absolutePath}${File.separator}*"
+        ]
+      }
+    })
   }
 
   tasks.create(name: "copyDependantTestLibs", type: Copy) {
@@ -2771,8 +2827,34 @@ project(':storage') {
 
 project(':storage:inkless') {
 
+  sourceSets {
+    storageS3 {
+      compileClasspath += sourceSets.main.output + sourceSets.main.compileClasspath
+    }
+    storageGcs {
+      compileClasspath += sourceSets.main.output + sourceSets.main.compileClasspath
+    }
+    storageAzure {
+      compileClasspath += sourceSets.main.output + sourceSets.main.compileClasspath
+    }
+    docs {
+      compileClasspath += sourceSets.main.output + sourceSets.main.compileClasspath +
+        sourceSets.storageS3.output + sourceSets.storageGcs.output + sourceSets.storageAzure.output
+      runtimeClasspath += sourceSets.main.output + sourceSets.main.runtimeClasspath +
+        sourceSets.storageS3.output + sourceSets.storageS3.runtimeClasspath +
+        sourceSets.storageGcs.output + sourceSets.storageGcs.runtimeClasspath +
+        sourceSets.storageAzure.output + sourceSets.storageAzure.runtimeClasspath
+    }
+  }
+
   configurations {
     generator
+    storageS3Elements {
+      canBeConsumed = true
+      canBeResolved = false
+    }
+    testImplementation.extendsFrom(storageS3Implementation, storageGcsImplementation, storageAzureImplementation)
+    testRuntimeOnly.extendsFrom(storageS3RuntimeOnly, storageGcsRuntimeOnly, storageAzureRuntimeOnly)
   }
 
   apply plugin: 'dev.monosoul.jooq-docker'
@@ -2793,33 +2875,47 @@ project(':storage:inkless') {
     implementation libs.flywayPostgres
     implementation libs.jooq
     compileOnly libs.jooqMeta  // mostly to suppress compiler warnings, we don't use this at run time
-    implementation libs.awsSdkS3
-    runtimeOnly libs.awsSdkSts
-    // The Azure/GCS SDKs and wiremock pull in an older Jackson BOM transitively. Enforce
-    // Kafka's own Jackson version here so dependency resolution doesn't produce a strict
-    // version conflict between the SDKs' preferred Jackson BOM and Kafka's.
     implementation enforcedPlatform("com.fasterxml.jackson:jackson-bom:$versions.jackson")
-    implementation platform(libs.azureSdkBom)
-    implementation("com.azure:azure-identity") {
+    implementation libs.metrics
+    implementation libs.caffeine
+    implementation libs.bucket4jCore
+
+    // Isolated cloud storage backend plugins: their SDK dependencies stay off the broker's
+    // main runtime classpath and are loaded via ChildFirstClassLoader.
+    storageS3Implementation(libs.awsSdkS3) {
+      exclude group: 'org.slf4j'
+    }
+    storageS3RuntimeOnly(libs.awsSdkSts) {
+      exclude group: 'org.slf4j'
+    }
+
+    storageAzureImplementation enforcedPlatform("com.fasterxml.jackson:jackson-bom:$versions.jackson")
+    storageAzureImplementation platform(libs.azureSdkBom)
+    storageAzureImplementation("com.azure:azure-identity") {
       exclude group: "com.fasterxml.jackson.core"
       exclude group: "org.slf4j"
     }
-    implementation("com.azure:azure-storage-blob") {
+    storageAzureImplementation("com.azure:azure-storage-blob") {
       exclude group: "com.fasterxml.jackson.core"
       exclude group: "org.slf4j"
     }
-    implementation(libs.gcsSdk) {
+
+    storageGcsImplementation enforcedPlatform("com.fasterxml.jackson:jackson-bom:$versions.jackson")
+    storageGcsImplementation(libs.gcsSdk) {
       exclude group: 'com.google.errorprone', module: 'error_prone_annotations'
       exclude group: 'org.checkerframework', module: 'checker-qual'
       exclude group: 'com.google.code.findbugs', module: 'jsr305'
       exclude group: 'com.google.j2objc', module: 'j2objc-annotations'
       exclude group: 'org.codehaus.mojo', module: 'animal-sniffer-annotations'
       exclude group: 'com.google.guava', module: 'listenablefuture'
+      exclude group: 'org.slf4j'
     }
-    implementation libs.metrics
-    implementation libs.caffeine
-    implementation libs.bucket4jCore
 
+    // Wiremock and the cloud SDKs pull in an older Jackson BOM transitively in tests.
+    testImplementation enforcedPlatform("com.fasterxml.jackson:jackson-bom:$versions.jackson")
+    testImplementation sourceSets.storageS3.output
+    testImplementation sourceSets.storageGcs.output
+    testImplementation sourceSets.storageAzure.output
     testImplementation testFixtures(project(':clients'))
     testImplementation project(':test-common')
     testImplementation libs.assertj
@@ -2845,6 +2941,46 @@ project(':storage:inkless') {
     jooqCodegen libs.postgresql
   }
 
+  tasks.register('storageS3Jar', Jar) {
+    archiveBaseName = 'inkless-storage-s3'
+    from sourceSets.storageS3.output
+  }
+
+  artifacts {
+    storageS3Elements tasks.named('storageS3Jar')
+  }
+
+  tasks.register('storageGcsJar', Jar) {
+    archiveBaseName = 'inkless-storage-gcs'
+    from sourceSets.storageGcs.output
+  }
+
+  tasks.register('storageAzureJar', Jar) {
+    archiveBaseName = 'inkless-storage-azure'
+    from sourceSets.storageAzure.output
+  }
+
+  tasks.register('syncStorageS3Plugin', Sync) {
+    from tasks.named('storageS3Jar')
+    from configurations.storageS3RuntimeClasspath
+    into layout.buildDirectory.dir('inkless-storage-backends/s3')
+    duplicatesStrategy = DuplicatesStrategy.EXCLUDE
+  }
+
+  tasks.register('syncStorageGcsPlugin', Sync) {
+    from tasks.named('storageGcsJar')
+    from configurations.storageGcsRuntimeClasspath
+    into layout.buildDirectory.dir('inkless-storage-backends/gcs')
+    duplicatesStrategy = DuplicatesStrategy.EXCLUDE
+  }
+
+  tasks.register('syncStorageAzurePlugin', Sync) {
+    from tasks.named('storageAzureJar')
+    from configurations.storageAzureRuntimeClasspath
+    into layout.buildDirectory.dir('inkless-storage-backends/azure')
+    duplicatesStrategy = DuplicatesStrategy.EXCLUDE
+  }
+
   // Needed for Docker compatibility when generating classes using jooq
   System.setProperty("api.version", "1.44")
   System.setProperty("docker.api.version", "1.44")
@@ -2867,7 +3003,7 @@ project(':storage:inkless') {
   }
 
   task genInklessConfigDoc(type: JavaExec) {
-    classpath = sourceSets.main.runtimeClasspath
+    classpath = sourceSets.docs.runtimeClasspath
     mainClass = 'io.aiven.inkless.doc.ConfigsDocs'
 
     // Define the outputs formally
@@ -2880,7 +3016,7 @@ project(':storage:inkless') {
   }
 
   task genInklessTopicConfigDoc(type: JavaExec) {
-    classpath = project(':storage:inkless').sourceSets.main.runtimeClasspath
+    classpath = project(':storage:inkless').sourceSets.docs.runtimeClasspath
     mainClass = 'io.aiven.inkless.doc.TopicConfigsDocs'
 
     // Define the outputs formally
@@ -2893,7 +3029,7 @@ project(':storage:inkless') {
   }
 
   task genInklessMetricsDoc(type: JavaExec) {
-    classpath = sourceSets.main.runtimeClasspath
+    classpath = sourceSets.docs.runtimeClasspath
     mainClass = 'io.aiven.inkless.doc.MetricsDocs'
 
     // Define the outputs formally
@@ -2975,8 +3111,7 @@ project(':storage:inkless') {
 
   checkstyle {
     // TODO enable
-    checkstyleMain.enabled = false
-    checkstyleTest.enabled = false
+    tasks.withType(Checkstyle).configureEach { enabled = false }
 
     configProperties = checkstyleConfigProperties("import-control-storage-inkless.xml")
   }
