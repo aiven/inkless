@@ -19,6 +19,7 @@ package io.aiven.inkless.control_plane.postgres;
 
 import org.apache.kafka.common.utils.Time;
 
+import org.jooq.EnumType;
 import org.jooq.SQLDialect;
 import org.jooq.conf.ParamType;
 import org.jooq.generated.enums.FileStateT;
@@ -40,6 +41,8 @@ import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.sql.Statement;
 import java.time.Instant;
+import java.util.List;
+import java.util.stream.Collectors;
 
 import io.aiven.inkless.common.ObjectFormat;
 import io.aiven.inkless.control_plane.FileReason;
@@ -163,24 +166,30 @@ class FindFilesToDeleteJobTest {
 
             final FindFilesToDeleteJob job = new FindFilesToDeleteJob(
                 time, pgContainer.getJooqCtx(), MARKED_FOR_DELETION_AT.plusMillis(50), 25, duration -> {});
-            final String indexedSql = job.buildQuery().getSQL(ParamType.INDEXED);
-            assertThat(indexedSql).contains("'deleting'");
-            assertThat(indexedSql).doesNotContain("\"file_id\"");
+            final var query = job.buildQuery();
+            final String indexedSql = query.getSQL(ParamType.INDEXED);
+            final String executeArgs = formatExecuteArgs(query.getBindValues());
 
             final StringBuilder planJson = new StringBuilder();
+            boolean prepared = false;
             try (final Statement st = connection.createStatement()) {
                 st.execute("SET LOCAL plan_cache_mode = force_generic_plan");
                 st.execute("PREPARE find_files_plan AS " + toPostgresParams(indexedSql));
+                prepared = true;
                 try (final ResultSet rs = st.executeQuery(
-                    "EXPLAIN (ANALYZE, FORMAT JSON) EXECUTE find_files_plan("
-                        + "'" + MARKED_FOR_DELETION_AT.plusMillis(50) + "'::timestamptz, 25)")) {
+                    "EXPLAIN (ANALYZE, FORMAT JSON) EXECUTE find_files_plan(" + executeArgs + ")")) {
                     while (rs.next()) {
                         planJson.append(rs.getString(1));
                     }
                 }
-                st.execute("DEALLOCATE find_files_plan");
             } finally {
                 connection.rollback();
+                if (prepared) {
+                    try (final Statement st = connection.createStatement()) {
+                        st.execute("DEALLOCATE find_files_plan");
+                    }
+                    connection.rollback();
+                }
             }
 
             final String plan = planJson.toString();
@@ -188,6 +197,9 @@ class FindFilesToDeleteJobTest {
                 .contains("\"Node Type\": \"Index Scan\"")
                 .contains("\"Index Name\": \"files_by_marked_for_deletion_deleting_idx\"")
                 .doesNotContain("\"Seq Scan\"");
+            assertThat(indexedSql)
+                .contains("'deleting'")
+                .doesNotContain("\"file_id\"");
 
             // Also execute the real jOOQ + pgjdbc path and verify PostgreSQL uses the partial
             // index rather than falling back to a sequential scan via `varchar` enum coercion.
@@ -214,6 +226,23 @@ class FindFilesToDeleteJobTest {
             rs.next();
             return new long[]{rs.getLong(1), rs.getLong(2)};
         }
+    }
+
+    private static String formatExecuteArgs(final List<Object> bindValues) {
+        return bindValues.stream()
+            .map(value -> {
+                if (value instanceof Instant instant) {
+                    return "'" + instant + "'::timestamptz";
+                }
+                if (value instanceof EnumType enumType) {
+                    return "'" + enumType.getLiteral() + "'::varchar";
+                }
+                if (value instanceof Number) {
+                    return value.toString();
+                }
+                return "'" + value + "'";
+            })
+            .collect(Collectors.joining(", "));
     }
 
     private static String toPostgresParams(final String jdbcSql) {
