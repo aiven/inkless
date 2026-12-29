@@ -200,10 +200,6 @@ class Writer implements Closeable {
                         ignore -> new PartitionResponse(Errors.NOT_ENOUGH_REPLICAS, COMMIT_BACKLOG_FULL_MESSAGE))));
             }
 
-            if (openedAt == null) {
-                openedAt = TimeUtils.durationMeasurementNow(time);
-            }
-
             // Prefer smaller files, than going above the buffer limit by rotating early if the active file is not empty
             // and the request size (which may contain invalid batches/records) exceeds the max buffer size.
             int nonValidatedRequestSize = entriesPerPartition.values().stream().mapToInt(MemoryRecords::sizeInBytes).sum();
@@ -214,6 +210,10 @@ class Writer implements Closeable {
                     this.scheduledTick = null;
                 }
                 rotateFile(false);
+            }
+
+            if (openedAt == null) {
+                openedAt = TimeUtils.durationMeasurementNow(time);
             }
 
             final var result = this.activeFile.add(entriesPerPartition, topicConfigs, requestLocal);

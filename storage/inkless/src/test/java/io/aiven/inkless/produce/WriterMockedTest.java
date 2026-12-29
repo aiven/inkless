@@ -33,6 +33,8 @@ import org.apache.kafka.storage.log.metrics.BrokerTopicStats;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 import org.mockito.ArgumentCaptor;
 import org.mockito.Captor;
 import org.mockito.Mock;
@@ -47,6 +49,7 @@ import java.util.Map;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicLong;
 
 import io.aiven.inkless.storage_backend.common.StorageBackend;
 
@@ -520,5 +523,32 @@ class WriterMockedTest {
         verify(writerMetrics).backlogRejected();
         verify(writerMetrics).requestAdded();
         verify(commitTickScheduler).schedule(any(Runnable.class), eq(1L), eq(TimeUnit.MILLISECONDS));
+    }
+
+    @ParameterizedTest(name = "bufferSlack={0}")
+    @CsvSource({
+        "0, 2",
+        "1, 1"
+    })
+    void secondRotationIsRecordedAfterEarlyRotation(final int bufferSlack, final int rotationsBeforeTick) {
+        final AtomicLong nanos = new AtomicLong(1_000_000_000L);
+        when(time.nanoseconds()).thenAnswer(ignored -> nanos.get());
+        final Map<TopicIdPartition, MemoryRecords> request0 =
+            Map.of(T0P0, recordCreator.create(T0P0.topicPartition(), 1));
+        final Map<TopicIdPartition, MemoryRecords> request1 =
+            Map.of(T0P0, recordCreator.create(T0P0.topicPartition(), 2));
+        final int maxBufferSize = request1.get(T0P0).sizeInBytes() + bufferSlack;
+        final Writer writer = new Writer(
+            time, Duration.ofMillis(1), maxBufferSize, commitTickScheduler, fileCommitter, writerMetrics, brokerTopicStats);
+
+        writer.write(request0, TOPIC_CONFIGS, REQUEST_LOCAL);
+        nanos.set(5_000_000_000L);
+        writer.write(request1, TOPIC_CONFIGS, REQUEST_LOCAL);
+        verify(writerMetrics, times(rotationsBeforeTick)).fileRotated(any());
+        nanos.set(8_000_000_000L);
+        writer.tick();
+
+        verify(writerMetrics).fileRotated(Instant.ofEpochSecond(1));
+        verify(writerMetrics).fileRotated(Instant.ofEpochSecond(5));
     }
 }
