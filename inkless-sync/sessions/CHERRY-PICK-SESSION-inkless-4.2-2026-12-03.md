@@ -13,7 +13,7 @@
 
 #919 isn't in the table. `branch-consistency.sh` excludes it as sync tooling, and release branches don't read it.
 
-| # | Hash | PR | Subject | Status |
+| Order | Hash | Pull request | Subject | Status |
 |---|------|-----|---------|--------|
 | 1 | 7f5b4b311f | #882 | `feat(inkless:switch): elect a chosen replica in phase 1 of the classic-to-diskless switch [KC-717]` | Applied (conflict) |
 | 2 | 15c50d5304 | #889 | `docs(inkless:switch): document how to move local logs past the old seal after lower-seal [KC-837]` | Applied |
@@ -93,7 +93,7 @@
 
 ## Compilation errors
 
-| # | File | Error | Cherry-pick | Fix | Status |
+| Item | File | Error | Cherry-pick | Fix | Status |
 |---|------|-------|-------------|-----|--------|
 | 1 | `metadata/.../ReplicationControlManager.java` | `PartitionChangeBuilder` takes no ELR argument | #882 | `setEligibleLeaderReplicasEnabled` | Fixed |
 | 2 | `core/.../ReplicaManagerInklessTest.scala` | the 5-argument `TierStateMachine.start` doesn't exist | #905 | mock `fetchEarliestLocalOffset` and call the `startTierStateMachine` helper | Fixed |
@@ -103,7 +103,7 @@
 
 ## Test adaptations
 
-| # | Test | Failure | Cherry-pick | Fix |
+| Item | Test | Failure | Cherry-pick | Fix |
 |---|------|---------|-------------|-----|
 | 1 | `ReplicationControlManagerInklessTest.testAlterDisklessSwitchRejectsAnElectionThatWouldCompleteAReassignment` | nothing thrown | #882 | On 4.2 a reassignment completes only when every target replica is in the ISR, because KAFKA-19975 isn't on the branch. The election of removing replica 0 keeps the staged reassignment. The test now puts all target replicas in the ISR. The controller then rejects the election as on `main`. The fix matches `inkless-4.1`. |
 
