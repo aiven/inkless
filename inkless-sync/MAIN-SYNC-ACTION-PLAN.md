@@ -66,9 +66,9 @@ For each config file (gradle.properties, build.gradle, etc.):
 3. Test with `./gradlew tasks` to verify Gradle works
 
 Also check the auxiliary version files that `:verifyVersionConsistency` enforces
-against `gradle.properties`: `tests/kafkatest/__init__.py` (PEP 440; use `{X.Y.Z}.dev0+inkless` for `-SNAPSHOT`, otherwise `{X.Y.Z}+inkless`; never `.inkless`/`-inkless`),
-`tests/kafkatest/version.py`, `committer-tools/kafka-merge-pr.py`, and the
-`streams/quickstart/*.pom` files (must match `gradle.properties` exactly). Run
+against [`gradle.properties`]: [`tests/kafkatest/__init__.py`] (PEP 440; use `{X.Y.Z}.dev0+inkless` for `-SNAPSHOT`, otherwise `{X.Y.Z}+inkless`; never `.inkless`/`-inkless`),
+[`tests/kafkatest/version.py`], [`committer-tools/kafka-merge-pr.py`], and the
+`streams/quickstart/*.pom` files (must match [`gradle.properties`] exactly). Run
 `./gradlew verifyVersionConsistency` to confirm.
 
 #### Step 5: Resolve Core Files (30-60 min)
@@ -128,7 +128,7 @@ gh pr create --base main --label upstream --title "chore(inkless:sync): upstream
 ```
 
 The `upstream` label marks every PR that brings `apache/kafka` commits. The `Inkless PR labels`
-workflow (`.github/workflows/inkless-pr-labels.yml`) adds it on its own when the branch is named
+workflow ([`.github/workflows/inkless-pr-labels.yml`]) adds it on its own when the branch is named
 `sync/upstream-*` or a merge commit in the PR has an `apache/kafka` parent; passing `--label` keeps
 the PR correct if that workflow doesn't run.
 
@@ -250,3 +250,9 @@ After each sync session:
 2. Add new API change patterns discovered
 3. Refine file playbooks
 4. Improve automation where possible
+
+[`gradle.properties`]: ../gradle.properties
+[`tests/kafkatest/__init__.py`]: ../tests/kafkatest/__init__.py
+[`tests/kafkatest/version.py`]: ../tests/kafkatest/version.py
+[`committer-tools/kafka-merge-pr.py`]: ../committer-tools/kafka-merge-pr.py
+[`.github/workflows/inkless-pr-labels.yml`]: ../.github/workflows/inkless-pr-labels.yml

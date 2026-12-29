@@ -216,7 +216,7 @@
 * **Q: How does consumer client rack awareness avoid inter-zone costs?**
   * A: Consumers with a configured rack ID fetch from brokers in the same AZ, accessing AZ-local cache. See [Client-Broker AZ Alignment](./CLIENT-BROKER-AZ-ALIGNMENT.md#overview) for details.
 * **Q: Is there producer client rack awareness for Classic Topics?**  
-  * A: Yes, [KIP-1123: Rack-aware partitioning for Kafka Producer](https://cwiki.apache.org/confluence/display/KAFKA/KIP-1123:%20Rack-aware%20partitioning%20for%20Kafka%20Producer) has been approved ([PR #19850](https://github.com/apache/kafka/pull/19850)). It adds `client.rack` to the producer, enabling rack-aware partition selection for keyless records. For diskless topics, Inkless currently uses the `client.id` pattern and will adopt `client.rack` once KIP-1123 is released. See [Client-Broker AZ Alignment](./CLIENT-BROKER-AZ-ALIGNMENT.md) for details.  
+  * A: Yes, [KIP-1123: Rack-aware partitioning for Kafka Producer](https://cwiki.apache.org/confluence/display/KAFKA/KIP-1123:%20Rack-aware%20partitioning%20for%20Kafka%20Producer) has been approved ([PR #19850](https://github.com/apache/kafka/pull/19850)). It adds `client.rack` to the producer, enabling rack-aware partition selection for keyless records. For diskless topics, Inkless currently uses the `client.id` pattern and will adopt `client.rack` once [KIP-1123] is released. See [Client-Broker AZ Alignment](./CLIENT-BROKER-AZ-ALIGNMENT.md) for details.  
 * **Q: How is data from multiple producers distributed to multiple consumers?**  
   * A: In Inkless, each object containing batched messages is cached by one broker per availability zone. When consumers make fetch requests, these cached objects are then distributed by inter-broker requests to other brokers that are serving the fetch requests. This way, data produced by multiple producers gets distributed across different brokers and made available to multiple consumers in different parts of the system. This caching and distribution mechanism ensures that:  
     * Consumers can access data with low latency, particularly for frequently accessed or recently produced data.  
@@ -254,3 +254,4 @@
 * **Q: Who is the target audience of this help document?**  
   * A: This document is intended for developers, system administrators, architects, and developer managers who are interested in understanding Inkless. The target audience includes anyone who is considering or actively working with Inkless and wants to learn how it differs from traditional Kafka and how it can be used effectively.
 
+[KIP-1123]: https://cwiki.apache.org/confluence/display/KAFKA/KIP-1123%3A+Rack-aware+partitioning+for+Kafka+Producer

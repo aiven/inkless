@@ -5,7 +5,7 @@ Tests run inside Docker containers managed by the `ducker-ak` tool.
 
 Unlike the JUnit integration tests (`./gradlew :storage:inkless:integrationTest`), these tests exercise full multi-broker clusters with real network communication between processes, and external infrastructure (Postgres, MinIO) running as separate containers.
 
-The broker properties template (`tests/kafkatest/services/kafka/templates/kafka.properties`) is preconfigured to connect to Postgres at `postgres:5432` and MinIO at `storage:9000` on the `ducknet` Docker network.
+The broker properties template ([`tests/kafkatest/services/kafka/templates/kafka.properties`]) is preconfigured to connect to Postgres at `postgres:5432` and MinIO at `storage:9000` on the `ducknet` Docker network.
 
 ## Running in CI
 
@@ -13,7 +13,7 @@ The `Inkless System Tests` workflow runs the suite on weekdays at 02:00 UTC, and
 from **Actions > Inkless System Tests > Run workflow**. A manual run takes a `test-target`
 to narrow the suite; a scheduled run uses `tests/kafkatest/tests/inkless/`.
 
-No other workflow covers these tests. `inkless.yml` and `ci.yml` run JUnit suites only, so a
+No other workflow covers these tests. [`inkless.yml`] and [`ci.yml`] run JUnit suites only, so a
 failure here is the sole signal that multi-broker behavior regressed.
 
 ## Prerequisites
@@ -157,3 +157,7 @@ bash tests/docker/ducker-ak ssh ducker02
 ```
 
 **View test results**: Results are written to `tests/results/` after each run.
+
+[`tests/kafkatest/services/kafka/templates/kafka.properties`]: ../../tests/kafkatest/services/kafka/templates/kafka.properties
+[`inkless.yml`]: ../../.github/workflows/inkless.yml
+[`ci.yml`]: ../../.github/workflows/ci.yml

@@ -90,9 +90,9 @@ Sample configurations are provided in `config/inkless/`:
 
 | Config | Control Plane | Storage Backend |
 |--------|---------------|-----------------|
-| `single-broker-pg-0.properties` | PostgreSQL | S3 (MinIO) |
-| `single-broker-pg-0-gcs.properties` | PostgreSQL | GCS |
-| `single-broker-pg-0-azure.properties` | PostgreSQL | Azure Blob |
+| [`single-broker-pg-0.properties`] | PostgreSQL | S3 (MinIO) |
+| [`single-broker-pg-0-gcs.properties`] | PostgreSQL | GCS |
+| [`single-broker-pg-0-azure.properties`] | PostgreSQL | Azure Blob |
 
 1. **Copy and edit a sample config** for your environment:
    ```shell
@@ -181,7 +181,7 @@ make local_minio
 > make local_pg
 > ```
 
-There are 2 Kafka configurations, one to use the in-memory Control-Plane `config/inkless/single-broker-0.properties` and another to use Postgres as Control-Plane `config/inkless/single-broker-pg-0.properties`.
+There are 2 Kafka configurations, one to use the in-memory Control-Plane [`config/inkless/single-broker-0.properties`] and another to use Postgres as Control-Plane [`config/inkless/single-broker-pg-0.properties`].
 
 > [!NOTE]
 > Before the first time running Kafka, you need to format the log directories:
@@ -198,7 +198,7 @@ Setup Kafka run configuration on Intellij:
 2. Click on the `+` button and select `Kafka`
 3. Set the `Name` to `Kafka`
 4. Set the `Main class` to `kafka.Kafka`
-5. Set the `Program arguments` to `config/inkless/single-broker-0.properties` (or `config/inkless/single-broker-pg-0.properties`)
+5. Set the `Program arguments` to [`config/inkless/single-broker-0.properties`] (or [`config/inkless/single-broker-pg-0.properties`])
 6. Set the `Working directory` to the root of the project
 7. Set the `Use classpath of module` to `kafka.core.main`
 8. Use Java 17
@@ -245,4 +245,10 @@ To clean up the local environment, stop the Kafka process and run:
 ```shell
 make cleanup
 ```
+
+[`single-broker-pg-0.properties`]: ../../config/inkless/single-broker-pg-0.properties
+[`single-broker-pg-0-gcs.properties`]: ../../config/inkless/single-broker-pg-0-gcs.properties
+[`single-broker-pg-0-azure.properties`]: ../../config/inkless/single-broker-pg-0-azure.properties
+[`config/inkless/single-broker-0.properties`]: ../../config/inkless/single-broker-0.properties
+[`config/inkless/single-broker-pg-0.properties`]: ../../config/inkless/single-broker-pg-0.properties
 

@@ -240,7 +240,7 @@ A switched partition runs in one of two phases. The `classicPrefixInRemoteStorag
 | Controller behavior | Phase 1 | Phase 2 |
 | --- | --- | --- |
 | Leader election | Classic rules: the leader must be an active replica with an online log directory. | Born-diskless rules: any active replica can lead. |
-| Unclean leader election | Blocked, even if `unclean.leader.election.enable` is `true`. See [Unclean leader election](#unclean-leader-election). The last-known-leader election of KIP-966 still runs. See [Last-known-leader election](#last-known-leader-election). | Allowed if `unclean.leader.election.enable` is `true`, as for a born-diskless topic. |
+| Unclean leader election | Blocked, even if `unclean.leader.election.enable` is `true`. See [Unclean leader election](#unclean-leader-election). The last-known-leader election of [KIP-966] still runs. See [Last-known-leader election](#last-known-leader-election). | Allowed if `unclean.leader.election.enable` is `true`, as for a born-diskless topic. |
 | ISR expansion when a broker unfences | Skipped. As for a classic partition, only `AlterPartition` expands the ISR. | The controller re-adds the unfenced replica and completes an in-flight reassignment. |
 | Reassignment | The controller stages the move as it does for a classic topic. New replicas are adding and dropped replicas are removing until the adding replicas join the ISR. | The target replicas replace the current replicas in one step. |
 | `AlterDisklessSwitch` | Accepted for a seal lower than the committed seal. See [Lower a committed seal](#lower-a-committed-seal). While the switch is pending, accepted only with `-2`. See [Re-arm a pending switch](#re-arm-a-pending-switch). Accepted with a leader ID in both states. See [Elect a chosen replica in phase 1](#elect-a-chosen-replica-in-phase-1). | Rejected with `INVALID_REQUEST`. |
@@ -275,7 +275,7 @@ If no ISR member holds the classic prefix anymore, these guards keep the partiti
 
 ### Last-known-leader election
 
-The `eligible.leader.replicas.version` feature is on by default at 4.1 and later. With it on, the controller tracks eligible leader replicas (ELR) as described in KIP-966. KIP-966 adds a last-known-leader election, and the phase 1 guards don't block it. The controller runs this election for every election type, not only `UNCLEAN`, and `unclean.leader.election.enable` doesn't control it.
+The `eligible.leader.replicas.version` feature is on by default at 4.1 and later. With it on, the controller tracks eligible leader replicas (ELR) as described in [KIP-966]. [KIP-966] adds a last-known-leader election, and the phase 1 guards don't block it. The controller runs this election for every election type, not only `UNCLEAN`, and `unclean.leader.election.enable` doesn't control it.
 
 The controller elects the last known leader when all of the following hold:
 
@@ -285,7 +285,7 @@ The controller elects the last known leader when all of the following hold:
 
 A replica leaves the ELR when it registers after an unclean shutdown. So the election runs after every ISR and ELR member shuts down uncleanly and the last known leader returns. The controller resets the ISR to that replica and sets the leader recovery state to `RECOVERING`. The other replicas truncate to the new leader's log when they follow it.
 
-If the unclean shutdown cost the last known leader records, the partition loses those records, even though the high watermark covered them. KIP-966 accepts the same loss for a classic topic. The switch changes how the loss shows up:
+If the unclean shutdown cost the last known leader records, the partition loses those records, even though the high watermark covered them. [KIP-966] accepts the same loss for a classic topic. The switch changes how the loss shows up:
 
 * If the last known leader holds the whole classic prefix, its log end offset equals the seal. The leader serves the partition, and the switch goes on.
 * If the leader lost records, its log end offset is below the seal, because the local log in phase 1 ends at the seal. The leader marks the partition offline without telling the controller, as described in [Additional Behavior](#additional-behavior). The controller keeps that leader and an ISR of one. The controller elects no other replica, because none is in the ISR or the ELR and phase 1 blocks unclean leader election. The remote log manager can't upload the prefix, so phase 2 doesn't start.
@@ -453,3 +453,5 @@ The election has these limitations:
 * A replica outside the ISR can hold records of an older leader epoch that a later leader discarded. If that log ends at or past the seal, the broker's check passes, and those records become part of the classic prefix. An unclean leader election on a classic topic has the same effect.
 * The partition keeps only the records of the elected replica. If remote storage holds a part of the prefix that the elected replica doesn't hold, the election and the lower seal still drop that part.
 * The command also moves leadership off a leader that serves the partition, and the partition then loses the records that the chosen replica's log doesn't contain. Before you run it, check that the current ISR members can't serve the partition.
+
+[KIP-966]: https://cwiki.apache.org/confluence/display/KAFKA/KIP-966%3A+Eligible+Leader+Replicas
