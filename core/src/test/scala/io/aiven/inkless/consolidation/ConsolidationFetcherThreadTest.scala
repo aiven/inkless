@@ -61,7 +61,7 @@ import org.mockito.Mockito.{RETURNS_DEEP_STUBS, atLeastOnce, clearInvocations, d
 import java.nio.charset.StandardCharsets
 import java.util
 import java.util.concurrent.CompletableFuture
-import java.util.{Optional, OptionalInt, OptionalLong}
+import java.util.{Optional, OptionalInt, OptionalLong, Properties}
 import scala.jdk.CollectionConverters._
 
 class ConsolidationFetcherThreadTest {
