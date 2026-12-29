@@ -187,7 +187,7 @@ Complete verification and generate report.
 
 3. Update the session file in .inkless-sync/ with final status
 
-4. Archive the session file:
+4. A session file needs reference-style links for its commit hashes, PR numbers, tags, release branches, and repository files before you archive it, as "Reference links" in AGENTS.md describes. Then archive the session file:
    mv .inkless-sync/SESSION-*.md inkless-sync/sessions/
 
 5. If successful, provide PR description draft. The PR carries the `upstream` label

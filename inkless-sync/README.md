@@ -223,7 +223,8 @@ During sync, a `.inkless-sync/` working directory (gitignored) is created with:
 └── SYNC-REPORT.md               # Final sync report
 ```
 
-After a sync completes, move the session file to `inkless-sync/sessions/` for permanent record:
+After a sync completes, move the session file to `inkless-sync/sessions/` for permanent record. A session file needs reference-style links for its commit hashes, PR numbers, tags, release branches, and repository files before you archive it. For the formats, see "Reference links" in [AGENTS.md](../AGENTS.md).
+
 ```bash
 mv .inkless-sync/SESSION-YYYY-MM-DD.md inkless-sync/sessions/
 ```

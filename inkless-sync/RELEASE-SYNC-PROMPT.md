@@ -61,7 +61,7 @@ I need to sync the inkless release branch with an upstream Apache Kafka release.
    make test
    ```
 
-9. **Archive session**: Move session file to committed history:
+9. **Archive session**: A session file needs reference-style links for its commit hashes, PR numbers, tags, release branches, and repository files before you archive it, as "Reference links" in AGENTS.md describes. Then move the session file to committed history:
    ```bash
    mv .inkless-sync/RELEASE-SESSION-*.md inkless-sync/sessions/
    ```

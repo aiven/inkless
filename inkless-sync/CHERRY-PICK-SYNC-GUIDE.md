@@ -170,6 +170,8 @@ make test
 
 ### Step 9: Archive Session
 
+A session file needs reference-style links for its commit hashes, PR numbers, tags, release branches, and repository files before you archive it. For the formats, see "Reference links" in [AGENTS.md](../AGENTS.md).
+
 ```bash
 mv .inkless-sync/CHERRY-PICK-SESSION-*.md inkless-sync/sessions/
 ```
@@ -366,6 +368,7 @@ I need to cherry-pick inkless commits from main to a release branch.
 5. Compile after each cherry-pick: `./gradlew :storage:inkless:compileJava :core:compileScala`
 6. Document all conflict resolutions in the session file
 7. Run full build and tests after all cherry-picks
+8. A session file needs reference-style links for its commit hashes, PR numbers, tags, release branches, and repository files before you archive it, as "Reference links" in AGENTS.md describes.
 
 Reference files:
 - inkless-sync/CHERRY-PICK-SYNC-GUIDE.md
