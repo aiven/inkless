@@ -17,7 +17,7 @@
 
 package kafka.server
 
-import io.aiven.inkless.cache.CrossTierLogStartCache
+import io.aiven.inkless.cache.{CaffeineCrossTierLogStartCache, CrossTierLogStartCache}
 import io.aiven.inkless.common.SharedState
 import io.aiven.inkless.config.InklessConfig
 import io.aiven.inkless.consolidation.{ConsolidatedDisklessLogPruner, ConsolidationFetcherManager, CrossTierDeleteRecords, DisklessLeaderEndPoint}
@@ -86,9 +86,10 @@ import java.io.{ByteArrayInputStream, File, IOException}
 import java.net.InetAddress
 import java.nio.ByteBuffer
 import java.nio.charset.StandardCharsets
+import java.time.Duration
 import java.util
 import java.util.{Collections, Optional, OptionalInt, OptionalLong, Properties}
-import java.util.concurrent.{CompletableFuture, ConcurrentHashMap, CountDownLatch, ExecutorService, FutureTask, TimeUnit}
+import java.util.concurrent.{CompletableFuture, ConcurrentHashMap, CountDownLatch, ExecutorService, Executors, FutureTask, TimeUnit}
 import java.util.function.Consumer
 import scala.collection.{Map, Seq, mutable}
 import scala.jdk.CollectionConverters._
@@ -2737,6 +2738,77 @@ class ReplicaManagerInklessTest {
     }
   }
 
+  // A cache miss on a follower fetch must not hold a request handler while the control plane stalls, and
+  // the cached earliest still rejects a read below it.
+  @Test
+  def testFetchConsolidatingFollowerCacheMissDoesNotExhaustRequestHandlers(): Unit = {
+    val handlers = 8 // the num.io.threads default
+    val fetchHandlerCtor = mockFetchHandler(Map.empty)
+    val lookupEntered = new CountDownLatch(1)
+    val releaseLookup = new CountDownLatch(1)
+    val cp = mock(classOf[ControlPlane])
+    when(cp.listOffsets(anyList())).thenAnswer { _ =>
+      lookupEntered.countDown()
+      releaseLookup.await()
+      util.List.of(CpListOffsetsResponse.success(disklessTopicPartition, 0L, 100L))
+    }
+    val cache = new CaffeineCrossTierLogStartCache(Duration.ofMinutes(1))
+    val replicaManager = spy(createReplicaManager(
+      List(disklessTopicPartition.topic()),
+      controlPlane = Some(cp),
+      disklessManagedReplicasEnabled = true,
+      disklessRemoteStorageConsolidationEnabled = true,
+      consolidatingDisklessTopics = Set(disklessTopicPartition.topic()),
+      topicIdMapping = Map(disklessTopicPartition.topic() -> disklessTopicPartition.topicId()),
+      crossTierLogStartCache = Some(cache),
+    ))
+    val requestHandlers = Executors.newFixedThreadPool(handlers)
+    try {
+      when(replicaManager.inklessMetadataView().getClassicToDisklessStartOffset(disklessTopicPartition.topicPartition()))
+        .thenReturn(100L)
+      stubConsolidatingPartitionWithLogStart(replicaManager, disklessTopicPartition, localLeo = 200L, isLeader = false,
+        localLogStartOffset = 100L)
+      doAnswer { invocation =>
+        invocation.getArgument[Seq[(TopicIdPartition, PartitionData)]](1).map { case (tp, _) =>
+          tp -> new LogReadResult(
+            new FetchDataInfo(new LogOffsetMetadata(1L, 0L, 0), RECORDS),
+            Optional.empty(), 10L, 0L, 10L, 0L, 0L, OptionalLong.empty(), Errors.NONE)
+        }
+      }.when(replicaManager).readFromLog(any(), any(), any(), any())
+
+      def fetchAt50(tp: TopicIdPartition): Map[TopicIdPartition, FetchPartitionData] = {
+        val fetchParams = new FetchParams(-1, -1L, 0L, 1, 1024, FetchIsolation.HIGH_WATERMARK, Optional.empty())
+        val fetchInfos = Seq(tp -> new PartitionData(tp.topicId(), 50L, 0L, 1024, Optional.empty()))
+        val response = new CompletableFuture[Map[TopicIdPartition, FetchPartitionData]]()
+        replicaManager.fetchMessages(fetchParams, fetchInfos, QuotaFactory.UNBOUNDED_QUOTA,
+          (r: Seq[(TopicIdPartition, FetchPartitionData)]) => response.complete(r.toMap))
+        response.get(30, TimeUnit.SECONDS)
+      }
+      def fetchBelowEarliest() = fetchAt50(disklessTopicPartition)
+
+      val fetches = (1 to handlers).map(_ => requestHandlers.submit(() => fetchBelowEarliest()))
+      assertTrue(lookupEntered.await(30, TimeUnit.SECONDS), "the cache miss should start a control plane lookup")
+
+      // Unrelated classic traffic must still progress while the lookup is blocked.
+      val classicTp = new TopicIdPartition(Uuid.randomUuid(), 0, "classic-topic")
+      val unrelated = requestHandlers.submit(() => fetchAt50(classicTp))
+      assertEquals(RECORDS, unrelated.get(30, TimeUnit.SECONDS)(classicTp).records)
+      // An unknown earliest is served from the local log.
+      fetches.foreach(f => assertEquals(RECORDS, f.get(30, TimeUnit.SECONDS)(disklessTopicPartition).records))
+
+      releaseLookup.countDown()
+      waitUntilTrue(() => cache.get(disklessTopicPartition) != null, "Expected the refresh to fill the cache")
+      val rejected = fetchBelowEarliest()
+      assertEquals(Errors.OFFSET_OUT_OF_RANGE, rejected(disklessTopicPartition).error)
+    } finally {
+      releaseLookup.countDown()
+      requestHandlers.shutdownNow()
+      replicaManager.shutdown(checkpointHW = false)
+      fetchHandlerCtor.close()
+      cache.close()
+    }
+  }
+
   // At or above the cross-tier earliest the follower read is legitimate and served from the local log.
   @Test
   def testFetchConsolidatingServesFollowerReadAtOrAboveCrossTierEarliest(): Unit = {
@@ -5114,17 +5186,20 @@ class ReplicaManagerInklessTest {
   @Test
   def testFetchConsolidatingWithNoLocalLogBelowCrossTierEarliestStaysOutOfRange(): Unit = {
     val fetchHandlerCtor = mockFetchHandler(Map.empty)
+    val cache = mock(classOf[CrossTierLogStartCache])
+    when(cache.get(any())).thenReturn(java.lang.Long.valueOf(30L))
     val replicaManager = spy(createReplicaManager(
       List(disklessTopicPartition.topic()),
       disklessManagedReplicasEnabled = true,
       disklessRemoteStorageConsolidationEnabled = true,
       consolidatingDisklessTopics = Set(disklessTopicPartition.topic()),
+      topicIdMapping = Map(disklessTopicPartition.topic() -> disklessTopicPartition.topicId()),
+      crossTierLogStartCache = Some(cache),
     ))
     try {
       when(replicaManager.inklessMetadataView().getClassicToDisklessStartOffset(disklessTopicPartition.topicPartition()))
         .thenReturn(100L)
       stubConsolidatingPartitionWithoutLocalLog(replicaManager)
-      doReturn(OptionalLong.of(30L)).when(replicaManager).crossTierEarliestOffset(disklessTopicPartition.topicPartition())
 
       val fetchParams = new FetchParams(-1, -1L, 0L, 1, 1024, FetchIsolation.HIGH_WATERMARK, Optional.empty())
       val fetchInfos = Seq(

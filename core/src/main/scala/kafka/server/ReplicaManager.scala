@@ -17,11 +17,12 @@
 package kafka.server
 
 import com.yammer.metrics.core.Meter
+import io.aiven.inkless.cache.CrossTierLogStartResolver
 import io.aiven.inkless.common.SharedState
 import io.aiven.inkless.common.metrics.PartitionRateTracker
 import io.aiven.inkless.consume.{ConcatenatedRecords, FetchHandler, FetchOffsetHandler, Reader}
 import io.aiven.inkless.storage_backend.common.ObjectFetcher
-import io.aiven.inkless.control_plane.{AvailabilityGatedControlPlane, BatchInfo, ControlPlaneAvailability, ControlPlaneUnavailableException, FindBatchRequest, FindBatchResponse, InitDisklessLogProducerState, ListOffsetsRequest => CpListOffsetsRequest}
+import io.aiven.inkless.control_plane.{AvailabilityGatedControlPlane, BatchInfo, ControlPlaneAvailability, ControlPlaneUnavailableException, FindBatchRequest, FindBatchResponse, InitDisklessLogProducerState}
 import io.aiven.inkless.delete.{ConsolidatedDisklessLogPrunerMetrics, DeleteRecordsInterceptor, FileCleaner, RetentionEnforcer, TopicPurger}
 import io.aiven.inkless.produce.AppendHandler
 import io.aiven.inkless.consolidation.{ConsolidatedDisklessLogPruner, ConsolidationFetcherManager, ConsolidationMetrics, ConsolidationReconciler, CrossTierDeleteRecords, DelayedConsolidationFetch}
@@ -341,6 +342,8 @@ class ReplicaManager(val config: KafkaConfig,
     inklessSharedState.map(state => new RetentionEnforcer(state, config.disklessRemoteStorageConsolidationEnabled))
   private val inklessFileCleaner: Option[FileCleaner] = inklessSharedState.map(new FileCleaner(_))
   private val inklessTopicPurger: Option[TopicPurger] = inklessSharedState.map(new TopicPurger(_))
+  private val inklessCrossTierLogStartResolver: Option[CrossTierLogStartResolver] =
+    inklessSharedState.map(state => new CrossTierLogStartResolver(state.controlPlane(), state.crossTierLogStartCache()))
 
   def inklessControlPlaneAvailability(): Option[ControlPlaneAvailability] =
     inklessSharedState.map(_.controlPlaneAvailability())
@@ -2106,37 +2109,31 @@ class ReplicaManager(val config: KafkaConfig,
    * [[io.aiven.inkless.cache.CrossTierLogStartCache]] first, else queries the control plane and caches
    * the hit; a stale entry can only be too low (safe: under-reclaims/over-serves).
    */
-  def crossTierEarliestOffset(topicPartition: TopicPartition): OptionalLong = {
-    val sharedState = inklessSharedState.orNull
-    if (sharedState == null || !_inklessMetadataView.isConsolidatingDisklessTopic(topicPartition.topic)) {
-      return OptionalLong.empty()
+  def crossTierEarliestOffset(topicPartition: TopicPartition): OptionalLong =
+    consolidatingTopicIdPartition(topicPartition) match {
+      case Some(tidp) => inklessCrossTierLogStartResolver.get.resolve(tidp)
+      case None => OptionalLong.empty()
     }
-    val topicId = _inklessMetadataView.getTopicId(topicPartition.topic)
-    if (topicId == null || topicId.equals(Uuid.ZERO_UUID)) {
-      return OptionalLong.empty()
+
+  /**
+   * Returns the cross-tier earliest offset without waiting on the control plane. A cache miss returns the
+   * last known offset or empty, and queues a background refresh. A reclaim or delete decision must read
+   * [[crossTierRemoteLogStartOffset]] instead.
+   */
+  private def crossTierEarliestOffsetWithoutBlocking(topicPartition: TopicPartition): OptionalLong =
+    consolidatingTopicIdPartition(topicPartition) match {
+      case Some(tidp) => inklessCrossTierLogStartResolver.get.resolveWithoutBlocking(tidp)
+      case None => OptionalLong.empty()
     }
-    val tidp = new TopicIdPartition(topicId, topicPartition.partition, topicPartition.topic)
-    val cached = sharedState.crossTierLogStartCache().get(tidp)
-    if (cached != null) {
-      return OptionalLong.of(cached)
+
+  private def consolidatingTopicIdPartition(topicPartition: TopicPartition): Option[TopicIdPartition] =
+    if (inklessCrossTierLogStartResolver.isEmpty || !_inklessMetadataView.isConsolidatingDisklessTopic(topicPartition.topic)) {
+      None
+    } else {
+      val topicId = _inklessMetadataView.getTopicId(topicPartition.topic)
+      if (topicId == null || topicId.equals(Uuid.ZERO_UUID)) None
+      else Some(new TopicIdPartition(topicId, topicPartition.partition, topicPartition.topic))
     }
-    try {
-      val responses = sharedState.controlPlane().listOffsets(
-        util.List.of(new CpListOffsetsRequest(tidp, CpListOffsetsRequest.EARLIEST_TIMESTAMP)))
-      if (responses != null && !responses.isEmpty) {
-        val response = responses.get(0)
-        if (response.errors() == Errors.NONE && response.offset() >= 0) {
-          sharedState.crossTierLogStartCache().put(tidp, response.offset())
-          return OptionalLong.of(response.offset())
-        }
-      }
-      OptionalLong.empty()
-    } catch {
-      case e: Exception =>
-        warn(s"Failed to resolve cross-tier earliest offset for $topicPartition from the control plane", e)
-        OptionalLong.empty()
-    }
-  }
 
   // If all the following conditions are true, we need to put a delayed produce request and wait for replication to complete
   //
@@ -2910,12 +2907,13 @@ class ReplicaManager(val config: KafkaConfig,
               // ListOffsets(EARLIEST). This covers every consumer fetch, not just pre-KIP-392 ones: a
               // modern consumer is served from the follower too (allowReplica is true for it once the
               // transformer points it at that replica). The leader is skipped since its own local
-              // logStartOffset already advanced. Best effort: the cache is only ever stale-low, so a
-              // few deleted records may survive until it refreshes.
+              // logStartOffset already advanced. Best effort: the cache is only ever stale-low, so reads can
+              // include deleted records until a refresh succeeds. A miss doesn't query the control plane here,
+              // so an unreachable coordinator can't starve the other requests.
               val mayServeFromFollowerLocalLog =
                 params.isFromConsumer && !partition.isLeader
               val crossTierEarliest =
-                if (mayServeFromFollowerLocalLog) crossTierEarliestOffset(tp.topicPartition())
+                if (mayServeFromFollowerLocalLog) crossTierEarliestOffsetWithoutBlocking(tp.topicPartition())
                 else OptionalLong.empty()
               if (crossTierEarliest.isPresent && fetchPartitionData.fetchOffset < crossTierEarliest.getAsLong) {
                 immediateFetchResponses += tp -> new FetchPartitionData(
@@ -4036,6 +4034,7 @@ class ReplicaManager(val config: KafkaConfig,
     inklessConsolidationPruneMetrics.foreach(_.close())
     inklessFileCleaner.foreach(_.close())
     inklessTopicPurger.foreach(_.close())
+    inklessCrossTierLogStartResolver.foreach(_.close())
     inklessDeleteRecordsInterceptor.foreach(_.close())
     inklessSharedState.foreach(_.close())
     info("Shut down completely")
