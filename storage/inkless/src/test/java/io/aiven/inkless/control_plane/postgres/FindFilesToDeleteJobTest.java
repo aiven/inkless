@@ -20,6 +20,7 @@ package io.aiven.inkless.control_plane.postgres;
 import org.apache.kafka.common.utils.Time;
 
 import org.jooq.SQLDialect;
+import org.jooq.conf.ParamType;
 import org.jooq.generated.enums.FileStateT;
 import org.jooq.impl.DSL;
 import org.junit.jupiter.api.AfterEach;
@@ -35,7 +36,9 @@ import org.testcontainers.junit.jupiter.Container;
 import org.testcontainers.junit.jupiter.Testcontainers;
 
 import java.sql.Connection;
+import java.sql.ResultSet;
 import java.sql.SQLException;
+import java.sql.Statement;
 import java.time.Instant;
 
 import io.aiven.inkless.common.ObjectFormat;
@@ -124,6 +127,107 @@ class FindFilesToDeleteJobTest {
         final FindFilesToDeleteJob bounded = new FindFilesToDeleteJob(
             time, pgContainer.getJooqCtx(), markedBefore, 2, duration -> {});
         assertThat(bounded.call()).hasSize(2);
+    }
+
+    @Test
+    void usesPartialIndexUnderGenericPlan() throws SQLException {
+        // Seed enough active rows that PostgreSQL strongly prefers the partial index over a
+        // sequential scan when evaluating a generic prepared plan.
+        try (final Connection connection = pgContainer.getDataSource().getConnection()) {
+            final var dsl = DSL.using(connection, SQLDialect.POSTGRES);
+            var insertCommitted = dsl.insertInto(FILES,
+                FILES.OBJECT_KEY, FILES.FORMAT, FILES.REASON, FILES.STATE, FILES.UPLOADER_BROKER_ID,
+                FILES.COMMITTED_AT, FILES.MARKED_FOR_DELETION_AT, FILES.SIZE);
+            for (int i = 0; i < 2000; i++) {
+                insertCommitted = insertCommitted.values(
+                    "committed-" + i, (short) ObjectFormat.WRITE_AHEAD_MULTI_SEGMENT.id, FileReason.PRODUCE,
+                    FileStateT.uploaded, BROKER_ID, COMMITTED_AT, null, 1000L);
+            }
+            insertCommitted.execute();
+
+            var insertDeleting = dsl.insertInto(FILES,
+                FILES.OBJECT_KEY, FILES.FORMAT, FILES.REASON, FILES.STATE, FILES.UPLOADER_BROKER_ID,
+                FILES.COMMITTED_AT, FILES.MARKED_FOR_DELETION_AT, FILES.SIZE);
+            for (int i = 0; i < 100; i++) {
+                insertDeleting = insertDeleting.values(
+                    "deleting-" + i, (short) ObjectFormat.WRITE_AHEAD_MULTI_SEGMENT.id, FileReason.PRODUCE,
+                    FileStateT.deleting, BROKER_ID, COMMITTED_AT, MARKED_FOR_DELETION_AT.plusMillis(i), 1000L);
+            }
+            insertDeleting.execute();
+            connection.commit();
+
+            try (final Statement st = connection.createStatement()) {
+                st.execute("ANALYZE files");
+            }
+            connection.commit();
+
+            final FindFilesToDeleteJob job = new FindFilesToDeleteJob(
+                time, pgContainer.getJooqCtx(), MARKED_FOR_DELETION_AT.plusMillis(50), 25, duration -> {});
+            final String indexedSql = job.buildQuery().getSQL(ParamType.INDEXED);
+            assertThat(indexedSql).contains("'deleting'");
+            assertThat(indexedSql).doesNotContain("\"file_id\"");
+
+            final StringBuilder planJson = new StringBuilder();
+            try (final Statement st = connection.createStatement()) {
+                st.execute("SET LOCAL plan_cache_mode = force_generic_plan");
+                st.execute("PREPARE find_files_plan AS " + toPostgresParams(indexedSql));
+                try (final ResultSet rs = st.executeQuery(
+                    "EXPLAIN (ANALYZE, FORMAT JSON) EXECUTE find_files_plan("
+                        + "'" + MARKED_FOR_DELETION_AT.plusMillis(50) + "'::timestamptz, 25)")) {
+                    while (rs.next()) {
+                        planJson.append(rs.getString(1));
+                    }
+                }
+                st.execute("DEALLOCATE find_files_plan");
+            } finally {
+                connection.rollback();
+            }
+
+            final String plan = planJson.toString();
+            assertThat(plan)
+                .contains("\"Node Type\": \"Index Scan\"")
+                .contains("\"Index Name\": \"files_by_marked_for_deletion_deleting_idx\"")
+                .doesNotContain("\"Seq Scan\"");
+
+            // Also execute the real jOOQ + pgjdbc path and verify PostgreSQL uses the partial
+            // index rather than falling back to a sequential scan via `varchar` enum coercion.
+            final long[] before = readScanCounters(connection);
+            assertThat(job.call()).hasSize(25);
+            try (final Statement st = connection.createStatement()) {
+                st.execute("SELECT pg_stat_force_next_flush()");
+            }
+            connection.commit();
+            final long[] after = readScanCounters(connection);
+            assertThat(after[0] - before[0]).isZero();
+            assertThat(after[1] - before[1]).isGreaterThanOrEqualTo(1L);
+        }
+    }
+
+    private static long[] readScanCounters(final Connection connection) throws SQLException {
+        try (final Statement st = connection.createStatement();
+             final ResultSet rs = st.executeQuery(
+                 "SELECT coalesce(t.seq_scan, 0), coalesce(i.idx_scan, 0) "
+                     + "FROM pg_stat_user_tables t "
+                     + "LEFT JOIN pg_stat_user_indexes i "
+                     + "  ON i.relid = t.relid AND i.indexrelname = 'files_by_marked_for_deletion_deleting_idx' "
+                     + "WHERE t.relname = 'files'")) {
+            rs.next();
+            return new long[]{rs.getLong(1), rs.getLong(2)};
+        }
+    }
+
+    private static String toPostgresParams(final String jdbcSql) {
+        final StringBuilder out = new StringBuilder(jdbcSql.length() + 8);
+        int paramIndex = 1;
+        for (int i = 0; i < jdbcSql.length(); i++) {
+            final char c = jdbcSql.charAt(i);
+            if (c == '?') {
+                out.append('$').append(paramIndex++);
+            } else {
+                out.append(c);
+            }
+        }
+        return out.toString();
     }
 
     private FileToDelete insertDeletingFile(final String objectKey, final Instant markedForDeletionAt) {
