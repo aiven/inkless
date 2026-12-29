@@ -13,7 +13,7 @@
 
 `inkless-4.4` holds every `main` commit up to #922. The following table lists the `main` commits after it.
 
-| # | Hash | PR | Subject | Status |
+| Order | Hash | Pull request | Subject | Status |
 |---|------|-----|---------|--------|
 | 1 | 3115387873 | #911 | `fix(inkless:consolidation): skip the diskless supplement when the local read ends mid-batch [KC-876]` | Applied |
 | 2 | 80fcbadff9 | #921 | `fix(inkless:test): eliminate KRaft topic metadata propagation races in integration tests` | Applied |
