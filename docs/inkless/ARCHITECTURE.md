@@ -194,3 +194,50 @@ Credentials are not, because otherwise they would be written to the metadata log
 The `ControlPlaneAvailability` metric reports `1` while the control plane is available and
 `0` while it isn't. `ControlPlaneGatedCallRate` counts the calls rejected without
 contacting it.
+
+# Diskless produce during a control-plane outage
+
+The broker acknowledges a diskless write only after it commits the write's file to the
+control plane, so diskless produce requests wait or fail while the control-plane database is
+down. Classic topics keep working.
+
+## Client behavior
+
+- **Retriable errors.** A failed commit or an open commit circuit breaker returns
+  `KAFKA_STORAGE_ERROR`. A full commit backlog returns `NOT_ENOUGH_REPLICAS`. Clients retry
+  until `delivery.timeout.ms`.
+- **Timed-out sends that still commit.** The client retries a request that takes longer than
+  its timeout, but the broker keeps the original and commits it once the database answers. A
+  non-idempotent producer then writes a duplicate. With idempotence enabled, the control plane
+  detects the retry as a duplicate batch and stores it once. The Java client times out after
+  `request.timeout.ms` and enables idempotence by default. librdkafka times out after
+  `socket.timeout.ms`, sends `request.timeout.ms` only to the broker, and needs
+  `enable.idempotence=true`.
+- **Classic sends from a shared producer.** Each produce request gets one response, after
+  every partition in it completes, so a producer that writes to both diskless and classic
+  topics sees its classic sends wait too. Give each kind its own producer.
+
+## Broker safeguards
+
+| Failure | Mechanism | Config, under `inkless.` (default) |
+| --- | --- | --- |
+| The database refuses connections, such as a stopped primary. | The commit circuit breaker opens after consecutive connectivity failures and refuses diskless produce before uploading anything. A `SELECT 1` probe closes it. Without it, failed commits leave uploaded objects that nothing deletes. | `control.plane.commit.circuit.breaker.failure.threshold` (3), `control.plane.commit.circuit.breaker.probe.interval.ms` (1000) |
+| The database accepts connections but stops answering. | The commit backlog limit refuses new requests once enough uploaded files wait for their commit, which also reduces the duplicates that client retries create. | `produce.commit.backlog.max.files` (16) |
+| The database host vanishes without closing connections. | TCP keepalive on control-plane connections detects the dead peer after about 25 seconds of silence. | Not configurable |
+
+Setting `failure.threshold` or `max.files` to `0` disables that mechanism.
+
+## Metrics
+
+- `CommitCircuitOpen` on `PostgresControlPlane`: `1` while the commit circuit breaker is open.
+- `CommitCircuitRejectionRate` and `BacklogRejectionRate` on `WriterMetrics`: running counts
+  of produce requests refused by the breaker and by the backlog limit. Despite the names, they
+  only grow, so graph their rate of change.
+- `CommitBacklogFiles` on `FileCommitter`: uploaded files waiting for their commit. It stays
+  at one or two while commits keep up.
+
+## Limits
+
+These mechanisms keep the broker responsive, reduce duplicates, and limit orphaned uploads.
+They can't make a stalled database commit sooner. If the database holds commits back while it
+retires a standby during maintenance, diskless writes wait until it recovers.

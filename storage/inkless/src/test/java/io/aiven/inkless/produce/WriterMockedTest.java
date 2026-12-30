@@ -21,6 +21,7 @@ import org.apache.kafka.common.TopicIdPartition;
 import org.apache.kafka.common.Uuid;
 import org.apache.kafka.common.compress.Compression;
 import org.apache.kafka.common.config.TopicConfig;
+import org.apache.kafka.common.protocol.Errors;
 import org.apache.kafka.common.record.MemoryRecords;
 import org.apache.kafka.common.record.SimpleRecord;
 import org.apache.kafka.common.record.TimestampType;
@@ -435,5 +436,89 @@ class WriterMockedTest {
         assertThatThrownBy(() -> writer.write(Map.of(T0P0, MemoryRecords.withRecords(Compression.NONE, new SimpleRecord(new byte[10]))), Map.of(TOPIC_1, new LogConfig(Map.of())), REQUEST_LOCAL))
             .isInstanceOf(IllegalArgumentException.class)
             .hasMessage("Configs are not including all the topics requested");
+    }
+
+    @Test
+    void rejectsWithoutBufferingWhenCommitBacklogIsFull() throws Exception {
+        when(fileCommitter.backlogExceeded()).thenReturn(true);
+        final Writer writer = new Writer(
+            time, Duration.ofMillis(1), 8 * 1024, commitTickScheduler, fileCommitter, writerMetrics, brokerTopicStats);
+
+        final Map<TopicIdPartition, MemoryRecords> writeRequest = Map.of(
+            T0P0, recordCreator.create(T0P0.topicPartition(), 100),
+            T1P0, recordCreator.create(T1P0.topicPartition(), 100)
+        );
+        final var result = writer.write(writeRequest, TOPIC_CONFIGS, REQUEST_LOCAL);
+
+        assertThat(result).isCompleted();
+        assertThat(result.get()).containsOnlyKeys(T0P0, T1P0);
+        assertThat(result.get().values()).allSatisfy(response -> {
+            assertThat(response.error).isEqualTo(Errors.NOT_ENOUGH_REPLICAS);
+            assertThat(response.errorMessage).isEqualTo(Writer.COMMIT_BACKLOG_FULL_MESSAGE);
+        });
+        verify(writerMetrics).backlogRejected();
+        verify(writerMetrics, never()).requestAdded();
+        verify(fileCommitter, never()).commit(any());
+        verifyNoInteractions(commitTickScheduler);
+    }
+
+    @Test
+    void rejectsWithoutBufferingWhileCommitCircuitIsOpen() throws Exception {
+        when(fileCommitter.commitCircuitOpen()).thenReturn(true);
+        final Writer writer = new Writer(
+            time, Duration.ofMillis(1), 8 * 1024, commitTickScheduler, fileCommitter, writerMetrics, brokerTopicStats);
+
+        final Map<TopicIdPartition, MemoryRecords> writeRequest = Map.of(
+            T0P0, recordCreator.create(T0P0.topicPartition(), 100),
+            T1P0, recordCreator.create(T1P0.topicPartition(), 100)
+        );
+        final var result = writer.write(writeRequest, TOPIC_CONFIGS, REQUEST_LOCAL);
+
+        assertThat(result).isCompleted();
+        assertThat(result.get()).containsOnlyKeys(T0P0, T1P0);
+        assertThat(result.get().values()).allSatisfy(response -> {
+            assertThat(response.error).isEqualTo(Errors.KAFKA_STORAGE_ERROR);
+            assertThat(response.errorMessage).isEqualTo(Writer.COMMIT_CIRCUIT_OPEN_MESSAGE);
+        });
+        verify(writerMetrics).commitCircuitRejected();
+        verify(writerMetrics, never()).backlogRejected();
+        verify(writerMetrics, never()).requestAdded();
+        verify(fileCommitter, never()).commit(any());
+        verifyNoInteractions(commitTickScheduler);
+    }
+
+    @Test
+    void acceptsAgainOnceCommitCircuitCloses() {
+        when(fileCommitter.commitCircuitOpen()).thenReturn(true, false);
+        final Writer writer = new Writer(
+            time, Duration.ofMillis(1), 8 * 1024, commitTickScheduler, fileCommitter, writerMetrics, brokerTopicStats);
+
+        final var rejected = writer.write(
+            Map.of(T0P0, recordCreator.create(T0P0.topicPartition(), 100)), TOPIC_CONFIGS, REQUEST_LOCAL);
+        final var accepted = writer.write(
+            Map.of(T0P0, recordCreator.create(T0P0.topicPartition(), 100)), TOPIC_CONFIGS, REQUEST_LOCAL);
+
+        assertThat(rejected).isCompleted();
+        assertThat(accepted).isNotDone();
+        verify(writerMetrics).commitCircuitRejected();
+        verify(writerMetrics).requestAdded();
+    }
+
+    @Test
+    void acceptsAgainOnceCommitBacklogDrains() {
+        when(fileCommitter.backlogExceeded()).thenReturn(true, false);
+        final Writer writer = new Writer(
+            time, Duration.ofMillis(1), 8 * 1024, commitTickScheduler, fileCommitter, writerMetrics, brokerTopicStats);
+
+        final var rejected = writer.write(
+            Map.of(T0P0, recordCreator.create(T0P0.topicPartition(), 100)), TOPIC_CONFIGS, REQUEST_LOCAL);
+        final var accepted = writer.write(
+            Map.of(T0P0, recordCreator.create(T0P0.topicPartition(), 100)), TOPIC_CONFIGS, REQUEST_LOCAL);
+
+        assertThat(rejected).isCompleted();
+        assertThat(accepted).isNotDone();
+        verify(writerMetrics).backlogRejected();
+        verify(writerMetrics).requestAdded();
+        verify(commitTickScheduler).schedule(any(Runnable.class), eq(1L), eq(TimeUnit.MILLISECONDS));
     }
 }

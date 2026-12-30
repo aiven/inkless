@@ -228,12 +228,20 @@ class DisklessFetchOffsetRouter(
   /**
    * Wrap a single async lookup as a `ListOffsetsPartitionStatus`, ensuring the purgatory wakes
    * up to deliver the response when the lookup completes.
+   *
+   * The purgatory watches `delivered`, not the lookup future: `DelayedRemoteListOffsets.tryComplete` completes the
+   * watched future while holding its operation's lock, so a wake-up callback on it would take other operations'
+   * locks under that lock and deadlock. Completing `delivered` before the wake-up mirrors `RemoteLogManager.asyncOffsetRead`.
    */
   private def asStatus(tp: TopicPartition, lookup: Lookup): ListOffsetsPartitionStatus = {
-    lookup.taskFuture.whenComplete { (_, _) =>
+    val delivered = new CompletableFuture[FileRecordsOrError]()
+    lookup.taskFuture.whenComplete { (result, error) =>
+      if (error != null) delivered.completeExceptionally(error) else delivered.complete(result)
       delayedRemoteListOffsetsPurgatory.checkAndComplete(new TopicPartitionOperationKey(tp.topic, tp.partition))
     }
-    ListOffsetsPartitionStatus.builder().futureHolderOpt(Optional.of(lookup)).build()
+    ListOffsetsPartitionStatus.builder()
+      .futureHolderOpt(Optional.of(new AsyncOffsetReadFutureHolder(lookup.jobFuture, delivered)))
+      .build()
   }
 
   /**
@@ -288,8 +296,7 @@ private[server] object DisklessFetchOffsetRouter {
 
   /**
    * The shape every code path produces: a result future plus a cancel hook the purgatory can
-   * pull on. This is the same record `ListOffsetsPartitionStatus` carries around, which means
-   * we don't need a separate intermediate type and `asStatus` doesn't have to convert.
+   * pull on. `ListOffsetsPartitionStatus` holds this same record.
    */
   private type Lookup = AsyncOffsetReadFutureHolder[FileRecordsOrError]
 
@@ -352,7 +359,7 @@ private[server] object DisklessFetchOffsetRouter {
                                   startNow: Boolean = false): Lookup = {
     val task = job.add(tp, partition)
     if (startNow) job.start()
-    new AsyncOffsetReadFutureHolder(job.cancelHandler(), task)
+    new AsyncOffsetReadFutureHolder(job.newCancelHandle(task), task)
   }
 
   /**
@@ -384,7 +391,7 @@ private[server] object DisklessFetchOffsetRouter {
           prefixNotSearchable(tp, end, disklessStart, version)
         } else result
       })
-    new AsyncOffsetReadFutureHolder(job.cancelHandler(), checked)
+    new AsyncOffsetReadFutureHolder(job.newCancelHandle(checked), checked)
   }
 
   /**
