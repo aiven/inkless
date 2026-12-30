@@ -27,6 +27,7 @@ import org.apache.kafka.common.record.internal.SimpleRecord;
 import org.apache.kafka.common.requests.FetchRequest;
 import org.apache.kafka.common.utils.MockTime;
 import org.apache.kafka.common.utils.Time;
+import org.apache.kafka.server.storage.log.FetchIsolation;
 import org.apache.kafka.server.storage.log.FetchParams;
 import org.apache.kafka.server.storage.log.FetchPartitionData;
 import org.apache.kafka.storage.log.metrics.BrokerTopicStats;
@@ -42,6 +43,8 @@ import org.mockito.Spy;
 import org.mockito.junit.jupiter.MockitoExtension;
 import org.mockito.junit.jupiter.MockitoSettings;
 import org.mockito.quality.Strictness;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 
 import java.io.IOException;
 import java.nio.ByteBuffer;
@@ -49,14 +52,22 @@ import java.nio.channels.ReadableByteChannel;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Collections;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.concurrent.ArrayBlockingQueue;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.RejectedExecutionException;
+import java.util.concurrent.ThreadPoolExecutor;
+import java.util.concurrent.TimeUnit;
 
 import io.aiven.inkless.cache.FixedBlockAlignment;
 import io.aiven.inkless.cache.KeyAlignmentStrategy;
@@ -73,7 +84,9 @@ import io.aiven.inkless.control_plane.ControlPlaneUnavailableException;
 import io.aiven.inkless.control_plane.FindBatchRequest;
 import io.aiven.inkless.control_plane.FindBatchResponse;
 import io.aiven.inkless.generated.FileExtent;
+import io.aiven.inkless.storage_backend.common.KeyNotFoundException;
 import io.aiven.inkless.storage_backend.common.ObjectFetcher;
+import io.aiven.inkless.storage_backend.common.SizedReadableByteChannel;
 import io.aiven.inkless.storage_backend.common.StorageBackend;
 import io.aiven.inkless.storage_backend.common.StorageBackendException;
 
@@ -85,6 +98,8 @@ import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyInt;
 import static org.mockito.ArgumentMatchers.anyList;
 import static org.mockito.ArgumentMatchers.anyLong;
+import static org.mockito.ArgumentMatchers.anyString;
+import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.atLeastOnce;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
@@ -117,8 +132,15 @@ public class ReaderTest {
     private ControlPlane controlPlane;
     @Mock
     private ObjectFetcher objectFetcher;
-    @Mock
-    private FetchParams fetchParams;
+    private final FetchParams fetchParams = new FetchParams(
+        FetchRequest.ORDINARY_CONSUMER_ID,
+        -1L,
+        0L,
+        1,
+        1024 * 1024,
+        FetchIsolation.HIGH_WATERMARK,
+        Optional.empty()
+    );
     @Mock
     private InklessFetchMetrics fetchMetrics;
 
@@ -150,7 +172,8 @@ public class ReaderTest {
             final List<FetchPlanner.FetchRequestWithFuture> requestsWithFutures
         ) {
             return Reader.allOfFileExtents(
-                requestsWithFutures, time, fetchMetrics, new Reader.InFlightObjectBytes(fetchMetrics));
+                requestsWithFutures, time, fetchMetrics, new Reader.InFlightObjectBytes(fetchMetrics),
+                new Reader.FailedReadLog(time, mock(Logger.class)));
         }
 
         /**
@@ -817,11 +840,11 @@ public class ReaderTest {
 
         /**
          * Tests that FileFetchException is properly handled with partial failure support.
-         * With partial failure handling, exceptions are caught and converted to empty FileExtents,
+         * With partial failure handling, exceptions are caught and converted to Failure results,
          * resulting in KAFKA_STORAGE_ERROR responses that allow consumers to retry.
          * <p>
-         * Exception flow: StorageBackendException -> FileFetchException -> caught by allOfFileExtents
-         * -> empty FileExtent -> KAFKA_STORAGE_ERROR
+         * Exception flow: StorageBackendException -> FileFetchException -> allOfFileExtents counts and logs it
+         * -> Failure -> KAFKA_STORAGE_ERROR
          */
         @Test
         public void testFileFetchException() throws Exception {
@@ -845,13 +868,11 @@ public class ReaderTest {
                 assertThat(data.error).isEqualTo(Errors.KAFKA_STORAGE_ERROR);
                 assertThat(data.records.records()).isEmpty();
 
-                // Verify metrics are properly recorded
-                // Note: fileFetchFailed() is not called with partial failure handling.
-                // Individual failures are handled gracefully and don't trigger failure metrics.
-                // This is intentional - only complete fetch failures trigger fetchFailed().
+                // The request as a whole succeeds, so FileFetchErrorRate counts the failed extent and
+                // FetchErrorRate stays flat.
+                verify(fetchMetrics).fileFetchFailed();
                 verify(fetchMetrics, never()).fetchFailed();
                 verify(fetchMetrics, never()).findBatchesFailed();
-                verify(fetchMetrics, never()).fileFetchFailed();
                 verify(fetchMetrics).fetchCompleted(any());
             }
         }
@@ -931,6 +952,67 @@ public class ReaderTest {
                 verify(fetchMetrics, never()).fileFetchFailed();
                 verify(fetchMetrics).fetchCompleted(any());
             }
+        }
+    }
+
+    @Nested
+    class FailedReadLogTests {
+        private final Logger logger = mock(Logger.class);
+        private final Reader.FailedReadLog log = new Reader.FailedReadLog(time, logger);
+        private final FetchPlanner.ObjectFetchRequest laggingRequest = new FetchPlanner.ObjectFetchRequest(
+            PlainObjectKey.create("", "lost-object"), new ByteRange(100, 50), 0L, true);
+        // The chain a deleted S3 object produces on the fetch path.
+        private final RuntimeException noSuchKey = new RuntimeException("The specified key does not exist.");
+        private final Throwable notFound = new CompletionException(new FileFetchException(
+            new KeyNotFoundException(mock(StorageBackend.class), PlainObjectKey.create("", "lost-object"), noSuchKey)));
+
+        @Test
+        public void testWarnsWithTheObjectRangePathAndRootCause() {
+            log.log(laggingRequest, true, notFound);
+
+            assertThat(warnings(1).get(0))
+                .contains("lost-object", "offset=100", "size=50", "path=lagging", "cache=bypassed",
+                    noSuchKey.toString(), "KAFKA_STORAGE_ERROR")
+                .doesNotContain("weren't logged");
+        }
+
+        @Test
+        public void testWarnsOncePerIntervalAndCountsWhatItSkipped() {
+            for (int i = 0; i < 3; i++) {
+                log.log(laggingRequest, true, notFound);
+            }
+            assertThat(warnings(1)).hasSize(1);
+
+            time.sleep(Reader.FailedReadLog.WARN_INTERVAL_MS);
+            log.log(laggingRequest, true, new RejectedExecutionException("queue full"));
+
+            assertThat(warnings(2).get(1)).contains("queue full", "2 more failed reads weren't logged");
+        }
+
+        @Test
+        public void testLogsTheStackTraceOnlyAtDebug() {
+            log.log(laggingRequest, true, notFound);
+            verify(logger, never()).debug(anyString(), any(Throwable.class));
+
+            when(logger.isDebugEnabled()).thenReturn(true);
+            log.log(laggingRequest, true, notFound);
+            verify(logger).debug(anyString(), eq(notFound));
+        }
+
+        @Test
+        public void testStopsOnACyclicCauseChain() {
+            final RuntimeException first = new RuntimeException("first");
+            first.initCause(new RuntimeException("second", first));
+
+            log.log(laggingRequest, false, first);
+
+            assertThat(warnings(1).get(0)).contains("path=lagging", "cache=used");
+        }
+
+        private List<String> warnings(final int expected) {
+            final ArgumentCaptor<String> messages = ArgumentCaptor.forClass(String.class);
+            verify(logger, times(expected)).warn(messages.capture());
+            return messages.getAllValues();
         }
     }
 
@@ -1653,6 +1735,174 @@ public class ReaderTest {
                 metadataExecutor.shutdownNow();
             }
         }
+
+        @Test
+        void consolidationFetchDoesNotMarkClientBrokerTopicStats() throws Exception {
+            final ExecutorService metadataExec = Executors.newSingleThreadExecutor();
+            final BrokerTopicStats topicStats = new BrokerTopicStats();
+            final Uuid topicId = Uuid.randomUuid();
+            final TopicIdPartition tp0 = new TopicIdPartition(topicId, 0, "consol-topic");
+            final Map<TopicIdPartition, FetchRequest.PartitionData> fetchInfos = Map.of(
+                tp0, new FetchRequest.PartitionData(topicId, 0L, 0L, 1024, Optional.empty())
+            );
+            final FetchParams params = new FetchParams(
+                FetchRequest.FUTURE_LOCAL_REPLICA_ID, -1, 0L, 1, 1024, FetchIsolation.LOG_END, Optional.empty()
+            );
+
+            final long totalBefore = topicStats.allTopicsStats().totalFetchRequestRate().count();
+            final long failedBefore = topicStats.allTopicsStats().failedFetchRequestRate().count();
+
+            try (Reader reader = new Reader(
+                time, OBJECT_KEY_CREATOR, KEY_ALIGNMENT_STRATEGY, OBJECT_CACHE,
+                coldPathControlPlane, objectFetcher, 10,
+                metadataExec, consolidationDataExecutor,
+                coldPathFetcher, 60_000L, 0, null,
+                null, 0, 0,
+                coldPathMetrics, topicStats, "consolidation-",
+                true
+            )) {
+                when(coldPathControlPlane.findBatches(anyList(), anyInt(), anyInt()))
+                    .thenReturn(List.of(FindBatchResponse.success(List.of(), 0L, 0L)));
+                final Map<TopicIdPartition, FetchPartitionData> ok = reader.fetch(params, fetchInfos).get(5, SECONDS);
+                assertThat(ok.get(tp0).error).isEqualTo(Errors.NONE);
+
+                when(coldPathControlPlane.findBatches(anyList(), anyInt(), anyInt()))
+                    .thenReturn(List.of(FindBatchResponse.offsetOutOfRange(10L, 20L)));
+                final Map<TopicIdPartition, FetchPartitionData> ooor = reader.fetch(params, fetchInfos).get(5, SECONDS);
+                assertThat(ooor.get(tp0).error).isEqualTo(Errors.OFFSET_OUT_OF_RANGE);
+
+                when(coldPathControlPlane.findBatches(anyList(), anyInt(), anyInt()))
+                    .thenReturn(List.of(FindBatchResponse.kafkaStorageError()));
+                final Map<TopicIdPartition, FetchPartitionData> storageErr = reader.fetch(params, fetchInfos).get(5, SECONDS);
+                assertThat(storageErr.get(tp0).error).isEqualTo(Errors.KAFKA_STORAGE_ERROR);
+
+                when(coldPathControlPlane.findBatches(anyList(), anyInt(), anyInt()))
+                    .thenThrow(new RuntimeException("control plane boom"));
+                assertThatThrownBy(() -> reader.fetch(params, fetchInfos).get(5, SECONDS))
+                    .isInstanceOf(ExecutionException.class);
+
+                assertThat(topicStats.allTopicsStats().totalFetchRequestRate().count()).isEqualTo(totalBefore);
+                assertThat(topicStats.allTopicsStats().failedFetchRequestRate().count()).isEqualTo(failedBefore);
+                assertThat(topicStats.topicStats(tp0.topic()).totalFetchRequestRate().count()).isZero();
+                assertThat(topicStats.topicStats(tp0.topic()).failedFetchRequestRate().count()).isZero();
+            } finally {
+                topicStats.close();
+            }
+        }
+
+        @Test
+        void clientFetchExpectedErrorsDoNotMarkFailedFetchRequestRate() throws Exception {
+            final ExecutorService metadataExec = Executors.newSingleThreadExecutor();
+            final BrokerTopicStats topicStats = new BrokerTopicStats();
+            final Uuid topicId = Uuid.randomUuid();
+            final TopicIdPartition tp0 = new TopicIdPartition(topicId, 0, "client-ooor-topic");
+            final Map<TopicIdPartition, FetchRequest.PartitionData> fetchInfos = Map.of(
+                tp0, new FetchRequest.PartitionData(topicId, 0L, 0L, 1024, Optional.empty())
+            );
+            final FetchParams params = new FetchParams(
+                FetchRequest.CONSUMER_REPLICA_ID, -1, 0L, 1, 1024, FetchIsolation.LOG_END, Optional.empty()
+            );
+
+            final long totalBefore = topicStats.allTopicsStats().totalFetchRequestRate().count();
+            final long failedBefore = topicStats.allTopicsStats().failedFetchRequestRate().count();
+
+            try (Reader reader = new Reader(
+                time, OBJECT_KEY_CREATOR, KEY_ALIGNMENT_STRATEGY, OBJECT_CACHE,
+                coldPathControlPlane, objectFetcher, 10,
+                metadataExec, consolidationDataExecutor,
+                coldPathFetcher, 60_000L, 0, null,
+                null, 0, 0,
+                coldPathMetrics, topicStats, "inkless-",
+                false
+            )) {
+                when(coldPathControlPlane.findBatches(anyList(), anyInt(), anyInt()))
+                    .thenReturn(List.of(FindBatchResponse.offsetOutOfRange(10L, 20L)));
+                final Map<TopicIdPartition, FetchPartitionData> ooor = reader.fetch(params, fetchInfos).get(5, SECONDS);
+                assertThat(ooor.get(tp0).error).isEqualTo(Errors.OFFSET_OUT_OF_RANGE);
+                assertThat(topicStats.allTopicsStats().totalFetchRequestRate().count()).isEqualTo(totalBefore + 1);
+                assertThat(topicStats.allTopicsStats().failedFetchRequestRate().count()).isEqualTo(failedBefore);
+                assertThat(topicStats.topicStats(tp0.topic()).totalFetchRequestRate().count()).isEqualTo(1L);
+                assertThat(topicStats.topicStats(tp0.topic()).failedFetchRequestRate().count()).isZero();
+
+                when(coldPathControlPlane.findBatches(anyList(), anyInt(), anyInt()))
+                    .thenReturn(List.of(FindBatchResponse.unknownTopicOrPartition()));
+                final Map<TopicIdPartition, FetchPartitionData> unknown = reader.fetch(params, fetchInfos).get(5, SECONDS);
+                assertThat(unknown.get(tp0).error).isEqualTo(Errors.UNKNOWN_TOPIC_OR_PARTITION);
+                assertThat(topicStats.allTopicsStats().totalFetchRequestRate().count()).isEqualTo(totalBefore + 2);
+                assertThat(topicStats.allTopicsStats().failedFetchRequestRate().count()).isEqualTo(failedBefore);
+                assertThat(topicStats.topicStats(tp0.topic()).totalFetchRequestRate().count()).isEqualTo(2L);
+                assertThat(topicStats.topicStats(tp0.topic()).failedFetchRequestRate().count()).isZero();
+
+                when(coldPathControlPlane.findBatches(anyList(), anyInt(), anyInt()))
+                    .thenReturn(List.of(FindBatchResponse.kafkaStorageError()));
+                final Map<TopicIdPartition, FetchPartitionData> storageErr = reader.fetch(params, fetchInfos).get(5, SECONDS);
+                assertThat(storageErr.get(tp0).error).isEqualTo(Errors.KAFKA_STORAGE_ERROR);
+                assertThat(topicStats.allTopicsStats().totalFetchRequestRate().count()).isEqualTo(totalBefore + 3);
+                assertThat(topicStats.allTopicsStats().failedFetchRequestRate().count()).isEqualTo(failedBefore + 1);
+                assertThat(topicStats.topicStats(tp0.topic()).totalFetchRequestRate().count()).isEqualTo(3L);
+                assertThat(topicStats.topicStats(tp0.topic()).failedFetchRequestRate().count()).isEqualTo(1L);
+            } finally {
+                topicStats.close();
+            }
+        }
+
+        @Test
+        void consolidationFetchBoundsPhysicalObjectBytesAndReturnsEmptyNoneForDeferredPartitions() throws Exception {
+            final ExecutorService metadataExec = Executors.newSingleThreadExecutor();
+            final Uuid topicId = Uuid.randomUuid();
+            final TopicIdPartition tp0 = new TopicIdPartition(topicId, 0, "t");
+            final TopicIdPartition tp1 = new TopicIdPartition(topicId, 1, "t");
+            final long oldTs = time.milliseconds() - 120_000L;
+
+            final MemoryRecords rec0 = MemoryRecords.withRecords(0L, Compression.NONE, new SimpleRecord("a".getBytes()));
+            final byte[] raw0 = new byte[rec0.sizeInBytes()];
+            rec0.buffer().duplicate().get(raw0);
+
+            // tp0 reads obj-0 (`raw0.length` bytes) and tp1 reads obj-1 (2000 bytes).
+            // With `params.maxBytes = 1200`, the planner admits tp0 and defers tp1.
+            final Map<TopicIdPartition, FetchRequest.PartitionData> fetchInfos = new LinkedHashMap<>();
+            fetchInfos.put(tp0, new FetchRequest.PartitionData(topicId, 0L, 0L, 1024, Optional.empty()));
+            fetchInfos.put(tp1, new FetchRequest.PartitionData(topicId, 0L, 0L, 1024, Optional.empty()));
+
+            when(coldPathControlPlane.findBatches(anyList(), anyInt(), anyInt())).thenReturn(List.of(
+                FindBatchResponse.success(List.of(
+                    new BatchInfo(1L, "obj-0", BatchMetadata.of(tp0, 0L, raw0.length, 0L, 0L, oldTs, oldTs, TimestampType.CREATE_TIME))
+                ), 0L, 1L),
+                FindBatchResponse.success(List.of(
+                    new BatchInfo(2L, "obj-1", BatchMetadata.of(tp1, 0L, 2000, 0L, 0L, oldTs, oldTs, TimestampType.CREATE_TIME))
+                ), 0L, 1L)
+            ));
+            final ReadableByteChannel ch0 = SizedReadableByteChannel.of(ByteBuffer.wrap(raw0));
+            when(coldPathFetcher.fetch(eq(OBJECT_KEY_CREATOR.from("obj-0")), any(ByteRange.class)))
+                .thenReturn(ch0);
+            when(coldPathFetcher.readToByteBuffer(any())).thenReturn(ByteBuffer.wrap(raw0));
+
+            final FetchParams params = new FetchParams(
+                FetchRequest.FUTURE_LOCAL_REPLICA_ID, -1, 0L, 1, 1200, FetchIsolation.LOG_END, Optional.empty()
+            );
+
+            final BrokerTopicStats topicStats = new BrokerTopicStats();
+            try (Reader reader = new Reader(
+                time, OBJECT_KEY_CREATOR, KEY_ALIGNMENT_STRATEGY, OBJECT_CACHE,
+                coldPathControlPlane, objectFetcher, 10,
+                metadataExec, consolidationDataExecutor,
+                coldPathFetcher, 60_000L, 0, null,
+                null, 0, 0,
+                coldPathMetrics, topicStats, "consolidation-",
+                true
+            )) {
+                final Map<TopicIdPartition, FetchPartitionData> response = reader.fetch(params, fetchInfos).get(5, SECONDS);
+
+                assertThat(response.get(tp0).error).isEqualTo(Errors.NONE);
+                assertThat(response.get(tp0).records.sizeInBytes()).isEqualTo(raw0.length);
+                assertThat(response.get(tp1).error).isEqualTo(Errors.NONE);
+                assertThat(response.get(tp1).records.sizeInBytes()).isEqualTo(0);
+                // The cold byte budget defers obj-1. The reader never fetches it from remote storage.
+                verify(coldPathFetcher, never()).fetch(eq(OBJECT_KEY_CREATOR.from("obj-1")), any(ByteRange.class));
+            } finally {
+                topicStats.close();
+            }
+        }
     }
 
     @Nested
@@ -1752,6 +2002,508 @@ public class ReaderTest {
                 10 // maxBatchesPerPartitionToFind
             )).isInstanceOf(IllegalArgumentException.class)
               .hasMessageContaining("no lagging fetch storage was provided");
+        }
+    }
+
+    @Nested
+    class LaggingQueueBurstProtectionTests {
+
+        @Test
+        void laggingObjectCapHandlesBoundedPartiallyFullFullAndUnboundedExecutors() throws Exception {
+            // Standard 16-thread bounded executor (queue = 1600): auto staticCap = min(16*16, 800) = 256.
+            final ThreadPoolExecutor standardPool = new ThreadPoolExecutor(
+                16, 16, 0L, TimeUnit.MILLISECONDS, new ArrayBlockingQueue<>(1_600), new ThreadPoolExecutor.AbortPolicy()
+            );
+            try {
+                assertThat(Reader.computeStaticLaggingObjectCap(standardPool, -1, 0)).isEqualTo(256);
+                // Positive request rate limit bounds auto mode when tighter than poolSize * 16.
+                assertThat(Reader.computeStaticLaggingObjectCap(standardPool, -1, 50)).isEqualTo(50);
+                // A rate limit higher than `poolSize * 16` keeps `poolSize * 16` as the auto bound.
+                assertThat(Reader.computeStaticLaggingObjectCap(standardPool, -1, 500)).isEqualTo(256);
+                // An explicit positive limit takes precedence over auto sizing and rate limiting, still capped at `halfQueueCap` (800).
+                assertThat(Reader.computeStaticLaggingObjectCap(standardPool, 100, 50)).isEqualTo(100);
+                assertThat(Reader.computeStaticLaggingObjectCap(standardPool, 400, 0)).isEqualTo(400);
+                assertThat(Reader.computeStaticLaggingObjectCap(standardPool, 1_200, 0)).isEqualTo(800);
+            } finally {
+                standardPool.shutdownNow();
+            }
+
+            // Small bounded queue where halfQueueCap < poolSize * 16: 4 threads, queue = 20 -> min(64, 10) = 10.
+            final ThreadPoolExecutor smallPool = new ThreadPoolExecutor(
+                4, 4, 0L, TimeUnit.MILLISECONDS, new ArrayBlockingQueue<>(20), new ThreadPoolExecutor.AbortPolicy()
+            );
+            try {
+                assertThat(Reader.computeStaticLaggingObjectCap(smallPool, -1, 0)).isEqualTo(10);
+                assertThat(Reader.computeStaticLaggingObjectCap(smallPool, 4, 0)).isEqualTo(4);
+                assertThat(Reader.computeStaticLaggingObjectCap(smallPool, 20, 0)).isEqualTo(10);
+            } finally {
+                smallPool.shutdownNow();
+            }
+
+            // Partially filled and completely full bounded queues adapt to live `remainingCapacity()` via Reader.
+            final CountDownLatch blockWorker = new CountDownLatch(1);
+            final CountDownLatch workerStarted = new CountDownLatch(1);
+            final ExecutorService metaExec = Executors.newSingleThreadExecutor();
+            final ExecutorService hotExec = Executors.newSingleThreadExecutor();
+            final ThreadPoolExecutor busyPool = new ThreadPoolExecutor(
+                1, 1, 0L, TimeUnit.MILLISECONDS, new ArrayBlockingQueue<>(10), new ThreadPoolExecutor.AbortPolicy()
+            );
+            try (final Reader reader = new Reader(
+                time,
+                OBJECT_KEY_CREATOR,
+                KEY_ALIGNMENT_STRATEGY,
+                OBJECT_CACHE,
+                controlPlane,
+                objectFetcher,
+                1024,
+                metaExec,
+                hotExec,
+                mock(ObjectFetcher.class),
+                60_000L,
+                0,
+                busyPool,
+                null,
+                0L,
+                0L,
+                fetchMetrics,
+                brokerTopicStats,
+                "test-",
+                false
+            )) {
+                try {
+                    assertThat(reader.snapshotMaxLaggingObjects()).isEqualTo(5);
+                    busyPool.execute(() -> {
+                        workerStarted.countDown();
+                        try {
+                            blockWorker.await();
+                        } catch (InterruptedException e) {
+                            Thread.currentThread().interrupt();
+                        }
+                    });
+                    assertThat(workerStarted.await(5, SECONDS)).isTrue();
+                    // Queue 7 tasks -> 3 slots remain (< staticCap = min(16, 5) = 5).
+                    for (int i = 0; i < 7; i++) {
+                        busyPool.execute(() -> { });
+                    }
+                    assertThat(reader.snapshotMaxLaggingObjects()).isEqualTo(3);
+                    // Fill remaining 3 slots -> 0 remain.
+                    for (int i = 0; i < 3; i++) {
+                        busyPool.execute(() -> { });
+                    }
+                    assertThat(reader.snapshotMaxLaggingObjects()).isEqualTo(0);
+                } finally {
+                    // Release the worker before `Reader.close()` waits for graceful executor shutdown.
+                    blockWorker.countDown();
+                }
+            }
+
+            // Unbounded LinkedBlockingQueue (like consolidation's data executor) returns UNBOUNDED.
+            final ThreadPoolExecutor unboundedPool = new ThreadPoolExecutor(
+                4, 4, 0L, TimeUnit.MILLISECONDS, new LinkedBlockingQueue<>()
+            );
+            try {
+                assertThat(Reader.computeStaticLaggingObjectCap(unboundedPool, -1, 0))
+                    .isEqualTo(FetchPlanner.UNBOUNDED_LAGGING_OBJECTS);
+                assertThat(Reader.computeStaticLaggingObjectCap(unboundedPool, 10, 0))
+                    .isEqualTo(FetchPlanner.UNBOUNDED_LAGGING_OBJECTS);
+            } finally {
+                unboundedPool.shutdownNow();
+            }
+
+            // Zero-capacity SynchronousQueue (cached thread pool) returns UNBOUNDED.
+            final ExecutorService cachedPool = Executors.newCachedThreadPool();
+            try {
+                assertThat(Reader.computeStaticLaggingObjectCap(cachedPool, -1, 0))
+                    .isEqualTo(FetchPlanner.UNBOUNDED_LAGGING_OBJECTS);
+            } finally {
+                cachedPool.shutdownNow();
+            }
+
+            // Non-ThreadPoolExecutor returns UNBOUNDED.
+            final ExecutorService nonTpe = mock(ExecutorService.class);
+            assertThat(Reader.computeStaticLaggingObjectCap(nonTpe, -1, 0))
+                .isEqualTo(FetchPlanner.UNBOUNDED_LAGGING_OBJECTS);
+        }
+
+        @Test
+        void explicitMaxObjectsPerFetchOverrideBoundsLaggingFetchWithoutResizingPool() throws Exception {
+            final ExecutorService metaExec = Executors.newSingleThreadExecutor();
+            final ExecutorService hotExec = Executors.newSingleThreadExecutor();
+            // 2 threads, 20-slot queue -> auto cap would be 10, explicit override narrows it to 4.
+            final ThreadPoolExecutor boundedLaggingExec = new ThreadPoolExecutor(
+                2, 2, 0L, TimeUnit.MILLISECONDS, new ArrayBlockingQueue<>(20), new ThreadPoolExecutor.AbortPolicy()
+            );
+            final ObjectFetcher laggingFetcher = mock(ObjectFetcher.class);
+            final long oldTs = time.milliseconds() - 120_000L;
+            final MemoryRecords validRecords = MemoryRecords.withRecords(
+                0L, Compression.NONE, new SimpleRecord(oldTs, "k".getBytes(StandardCharsets.UTF_8), "v".getBytes(StandardCharsets.UTF_8))
+            );
+            final byte[] batchBytes = new byte[validRecords.sizeInBytes()];
+            validRecords.buffer().duplicate().get(batchBytes);
+            when(laggingFetcher.fetch(any(ObjectKey.class), any(ByteRange.class)))
+                .thenAnswer(inv -> SizedReadableByteChannel.of(ByteBuffer.wrap(batchBytes)));
+            when(laggingFetcher.readToByteBuffer(any())).thenCallRealMethod();
+
+            final int numPartitions = 8;
+            final Uuid topicId = Uuid.randomUuid();
+            final Map<TopicIdPartition, FetchRequest.PartitionData> fetchInfos = new LinkedHashMap<>();
+            final List<FindBatchResponse> findResponses = new ArrayList<>(numPartitions);
+            for (int p = 0; p < numPartitions; p++) {
+                final TopicIdPartition tp = new TopicIdPartition(topicId, p, "override-topic");
+                fetchInfos.put(tp, new FetchRequest.PartitionData(topicId, 0L, 0L, 1024 * 1024, Optional.empty()));
+                findResponses.add(FindBatchResponse.success(List.of(
+                    new BatchInfo(
+                        p + 1L,
+                        "ovr-p" + p + "-b0",
+                        BatchMetadata.of(tp, 0L, batchBytes.length, 0L, 0L, oldTs, oldTs, TimestampType.CREATE_TIME)
+                    )
+                ), 0L, 50L));
+            }
+            when(controlPlane.findBatches(anyList(), anyInt(), anyInt())).thenReturn(findResponses);
+            final FetchParams params = new FetchParams(
+                FetchRequest.ORDINARY_CONSUMER_ID, -1L, 0L, 1, 50 * 1024 * 1024, FetchIsolation.HIGH_WATERMARK, Optional.empty()
+            );
+
+            try (final Reader reader = new Reader(
+                time,
+                OBJECT_KEY_CREATOR,
+                KEY_ALIGNMENT_STRATEGY,
+                OBJECT_CACHE,
+                controlPlane,
+                objectFetcher,
+                1024,
+                metaExec,
+                hotExec,
+                laggingFetcher,
+                60_000L,
+                0,
+                boundedLaggingExec,
+                4,
+                null,
+                0L,
+                0L,
+                fetchMetrics,
+                brokerTopicStats,
+                "test-",
+                false
+            )) {
+                assertThat(reader.snapshotMaxLaggingObjects()).isEqualTo(4);
+                final Map<TopicIdPartition, FetchPartitionData> result = reader.fetch(params, fetchInfos).get(5, SECONDS);
+
+                assertThat(result).hasSize(numPartitions);
+                assertThat(result.values()).allSatisfy(d -> assertThat(d.error).isEqualTo(Errors.NONE));
+                final long partitionsWithData = result.values().stream()
+                    .filter(d -> d.records.sizeInBytes() > 0)
+                    .count();
+                assertThat(partitionsWithData).isEqualTo(4L);
+            }
+        }
+
+        @Test
+        void singleMultiPartitionLaggingBurstExceedingQueueCapacityCompletesWithoutRejectionsOrStorageErrors() throws Exception {
+            final ExecutorService metaExec = Executors.newSingleThreadExecutor();
+            final ExecutorService hotExec = Executors.newSingleThreadExecutor();
+            // Bounded pool: 2 threads, 20-slot queue -> computeMaxLaggingObjects = min(32, 10, 20) = 10.
+            final ThreadPoolExecutor boundedLaggingExec = new ThreadPoolExecutor(
+                2, 2, 0L, TimeUnit.MILLISECONDS, new ArrayBlockingQueue<>(20), new ThreadPoolExecutor.AbortPolicy()
+            );
+            final ObjectFetcher laggingFetcher = mock(ObjectFetcher.class);
+            final long oldTs = time.milliseconds() - 120_000L;
+
+            final MemoryRecords validRecords = MemoryRecords.withRecords(
+                0L, Compression.NONE, new SimpleRecord(oldTs, "k".getBytes(StandardCharsets.UTF_8), "v".getBytes(StandardCharsets.UTF_8))
+            );
+            final byte[] batchBytes = new byte[validRecords.sizeInBytes()];
+            validRecords.buffer().duplicate().get(batchBytes);
+            when(laggingFetcher.fetch(any(ObjectKey.class), any(ByteRange.class)))
+                .thenAnswer(inv -> SizedReadableByteChannel.of(ByteBuffer.wrap(batchBytes)));
+            when(laggingFetcher.readToByteBuffer(any())).thenCallRealMethod();
+
+            final int numPartitions = 15;
+            final int batchesPerPartition = 4; // 60 distinct cold objects = 3x queue capacity
+            final Uuid topicId = Uuid.randomUuid();
+            final Map<TopicIdPartition, FetchRequest.PartitionData> fetchInfos = new LinkedHashMap<>();
+            final List<FindBatchResponse> findResponses = new ArrayList<>(numPartitions);
+            long batchId = 1L;
+            for (int p = 0; p < numPartitions; p++) {
+                final TopicIdPartition tp = new TopicIdPartition(topicId, p, "lagging-topic");
+                fetchInfos.put(tp, new FetchRequest.PartitionData(topicId, 0L, 0L, 1024 * 1024, Optional.empty()));
+                final List<BatchInfo> batches = new ArrayList<>(batchesPerPartition);
+                for (int b = 0; b < batchesPerPartition; b++) {
+                    batches.add(new BatchInfo(
+                        batchId++,
+                        "p" + p + "-b" + b,
+                        BatchMetadata.of(tp, 0L, batchBytes.length, b, b, oldTs, oldTs, TimestampType.CREATE_TIME)
+                    ));
+                }
+                findResponses.add(FindBatchResponse.success(batches, 0L, 100L));
+            }
+            when(controlPlane.findBatches(anyList(), anyInt(), anyInt())).thenReturn(findResponses);
+
+            final FetchParams params = new FetchParams(
+                FetchRequest.ORDINARY_CONSUMER_ID, -1L, 0L, 1, 50 * 1024 * 1024, FetchIsolation.HIGH_WATERMARK, Optional.empty()
+            );
+
+            try (final Reader reader = new Reader(
+                time,
+                OBJECT_KEY_CREATOR,
+                KEY_ALIGNMENT_STRATEGY,
+                OBJECT_CACHE,
+                controlPlane,
+                objectFetcher,
+                1024,
+                metaExec,
+                hotExec,
+                laggingFetcher,
+                60_000L,
+                0,
+                boundedLaggingExec,
+                null,
+                0L,
+                0L,
+                fetchMetrics,
+                brokerTopicStats,
+                "test-",
+                false
+            )) {
+                final Map<TopicIdPartition, FetchPartitionData> result = reader.fetch(params, fetchInfos).get(5, SECONDS);
+
+                assertThat(result).hasSize(numPartitions);
+                // Zero rejections and zero `KAFKA_STORAGE_ERROR` even though 60 objects >> 20-slot queue.
+                verify(fetchMetrics, times(0)).recordLaggingConsumerRejection();
+                verify(fetchMetrics, times(0)).recordPartitionStorageError();
+                assertThat(result.values()).allSatisfy(d -> assertThat(d.error).isEqualTo(Errors.NONE));
+
+                long partitionsWithData = result.values().stream()
+                    .filter(d -> d.records.sizeInBytes() > 0)
+                    .count();
+                long deferredEmptyPartitions = result.values().stream()
+                    .filter(d -> d.records.sizeInBytes() == 0 && d.highWatermark == 100L)
+                    .count();
+                assertThat(partitionsWithData).isEqualTo(10L);
+                assertThat(deferredEmptyPartitions).isEqualTo(5L);
+            }
+        }
+
+        @Test
+        void concurrentQueueOverflowRejectsTrailingBatchesWhileBatchZeroCommitsProgress() throws Exception {
+            final ExecutorService hotExec = Executors.newSingleThreadExecutor();
+            // 1 worker + 6-slot queue: holding the worker and 1 queue slot leaves 5 free slots.
+            // A 4-partition x 3-batch (12-object) TOCTOU burst overflows by 7 tasks, yet round-robin
+            // puts all 4 partitions' batch 0 into the first 4 free slots.
+            final ThreadPoolExecutor tinyLaggingExec = new ThreadPoolExecutor(
+                1, 1, 0L, TimeUnit.MILLISECONDS, new ArrayBlockingQueue<>(6), new ThreadPoolExecutor.AbortPolicy()
+            );
+            final ObjectFetcher laggingFetcher = mock(ObjectFetcher.class);
+            final long oldTs = time.milliseconds() - 120_000L;
+
+            final byte[][] batchBytesByIdx = new byte[3][];
+            for (int b = 0; b < 3; b++) {
+                final MemoryRecords recs = MemoryRecords.withRecords(
+                    b,
+                    Compression.NONE,
+                    new SimpleRecord(oldTs, ("k" + b).getBytes(StandardCharsets.UTF_8), ("v" + b).getBytes(StandardCharsets.UTF_8))
+                );
+                batchBytesByIdx[b] = new byte[recs.sizeInBytes()];
+                recs.buffer().duplicate().get(batchBytesByIdx[b]);
+            }
+            when(laggingFetcher.fetch(any(ObjectKey.class), any(ByteRange.class))).thenAnswer(inv -> {
+                final ObjectKey key = inv.getArgument(0);
+                final int bIdx = Integer.parseInt(key.value().substring(key.value().lastIndexOf('b') + 1));
+                return SizedReadableByteChannel.of(ByteBuffer.wrap(batchBytesByIdx[bIdx]));
+            });
+            when(laggingFetcher.readToByteBuffer(any())).thenCallRealMethod();
+
+            final CountDownLatch releaseWorker = new CountDownLatch(1);
+            final CountDownLatch workerRunning = new CountDownLatch(1);
+            try {
+                tinyLaggingExec.execute(() -> {
+                    workerRunning.countDown();
+                    try {
+                        releaseWorker.await();
+                    } catch (InterruptedException e) {
+                        Thread.currentThread().interrupt();
+                    }
+                });
+                assertThat(workerRunning.await(5, SECONDS)).isTrue();
+                tinyLaggingExec.execute(() -> { }); // occupy 1 of 6 slots -> 5 slots remain
+
+                final Uuid topicId = Uuid.randomUuid();
+                final Map<TopicIdPartition, FetchRequest.PartitionData> fetchInfos = new LinkedHashMap<>();
+                final Map<TopicIdPartition, FindBatchResponse> coords = new LinkedHashMap<>();
+                long batchId = 1L;
+                for (int p = 0; p < 4; p++) {
+                    final TopicIdPartition tp = new TopicIdPartition(topicId, p, "rr-topic");
+                    fetchInfos.put(tp, new FetchRequest.PartitionData(topicId, 0L, 0L, 1024 * 1024, Optional.empty()));
+                    final List<BatchInfo> batches = new ArrayList<>();
+                    for (int b = 0; b < 3; b++) {
+                        batches.add(new BatchInfo(
+                            batchId++,
+                            "p" + p + "-b" + b,
+                            BatchMetadata.of(tp, 0L, batchBytesByIdx[b].length, b, b, oldTs, oldTs, TimestampType.CREATE_TIME)
+                        ));
+                    }
+                    coords.put(tp, FindBatchResponse.success(batches, 0L, 100L));
+                }
+
+                final FetchPlanner planner = new FetchPlanner(
+                    time,
+                    OBJECT_KEY_CREATOR,
+                    KEY_ALIGNMENT_STRATEGY,
+                    OBJECT_CACHE,
+                    objectFetcher,
+                    hotExec,
+                    laggingFetcher,
+                    60_000L,
+                    null,
+                    tinyLaggingExec,
+                    null,
+                    0L,
+                    0L,
+                    new ConcurrentHashMap<>(),
+                    coords,
+                    false,
+                    50L * 1024 * 1024,
+                    12, // simulates simultaneous TOCTOU snapshot > 5 free slots
+                    fetchMetrics
+                );
+
+                final FetchPlanner.PlannedFetch planned = planner.plan();
+                releaseWorker.countDown();
+
+                final List<FileExtentResult> extents = Reader.allOfFileExtents(
+                    planned.requestsWithFutures(),
+                    time,
+                    fetchMetrics,
+                    new Reader.InFlightObjectBytes(fetchMetrics),
+                    new Reader.FailedReadLog(time, LoggerFactory.getLogger(ReaderTest.class))
+                ).get(5, SECONDS);
+
+                final Map<TopicIdPartition, FetchPartitionData> response = new FetchCompleter(
+                    time,
+                    OBJECT_KEY_CREATOR,
+                    fetchInfos,
+                    planned.batchCoordinates(),
+                    extents,
+                    d -> { },
+                    fetchMetrics
+                ).get();
+
+                // Even though `AbortPolicy` rejects 7 of 12 tasks, round-robin puts all 4 partitions'
+                // batch 0 into the first 4 free slots so every partition commits `Errors.NONE` progress
+                // with zero `KAFKA_STORAGE_ERROR`.
+                assertThat(response).hasSize(4);
+                verify(fetchMetrics, times(7)).recordLaggingConsumerRejection();
+                verify(fetchMetrics, times(0)).recordPartitionStorageError();
+                assertThat(response.values()).allSatisfy(data -> {
+                    assertThat(data.error).isEqualTo(Errors.NONE);
+                    assertThat(data.records.sizeInBytes()).isGreaterThan(0);
+                });
+            } finally {
+                releaseWorker.countDown();
+                hotExec.shutdownNow();
+                tinyLaggingExec.shutdownNow();
+            }
+        }
+
+        @Test
+        void saturatedLaggingQueueSubmitsSingleProbeAndTrimsRemainingPartitionsCleanly() throws Exception {
+            final ExecutorService metaExec = Executors.newSingleThreadExecutor();
+            final ExecutorService hotExec = Executors.newSingleThreadExecutor();
+            // 1 worker + 10-slot queue -> staticCap = min(16, 5) = 5. Filling all 10 slots makes
+            // `remainingCapacity() == 0` so `Reader.fetch` must submit only 1 `minOneMessage` probe.
+            final ThreadPoolExecutor saturatedLaggingExec = new ThreadPoolExecutor(
+                1, 1, 0L, TimeUnit.MILLISECONDS, new ArrayBlockingQueue<>(10), new ThreadPoolExecutor.AbortPolicy()
+            );
+            final ObjectFetcher laggingFetcher = mock(ObjectFetcher.class);
+            final long oldTs = time.milliseconds() - 120_000L;
+
+            final CountDownLatch releaseWorker = new CountDownLatch(1);
+            final CountDownLatch workerRunning = new CountDownLatch(1);
+            try {
+                saturatedLaggingExec.execute(() -> {
+                    workerRunning.countDown();
+                    try {
+                        releaseWorker.await();
+                    } catch (InterruptedException e) {
+                        Thread.currentThread().interrupt();
+                    }
+                });
+                assertThat(workerRunning.await(5, SECONDS)).isTrue();
+                for (int i = 0; i < 10; i++) {
+                    saturatedLaggingExec.execute(() -> { });
+                }
+
+                final int numPartitions = 5;
+                final Uuid topicId = Uuid.randomUuid();
+                final Map<TopicIdPartition, FetchRequest.PartitionData> fetchInfos = new LinkedHashMap<>();
+                final List<FindBatchResponse> findResponses = new ArrayList<>(numPartitions);
+                final List<TopicIdPartition> partitions = new ArrayList<>(numPartitions);
+                for (int p = 0; p < numPartitions; p++) {
+                    final TopicIdPartition tp = new TopicIdPartition(topicId, p, "saturated-topic");
+                    partitions.add(tp);
+                    fetchInfos.put(tp, new FetchRequest.PartitionData(topicId, 0L, 0L, 1024 * 1024, Optional.empty()));
+                    findResponses.add(FindBatchResponse.success(List.of(
+                        new BatchInfo(
+                            p + 1L,
+                            "sat-p" + p + "-b0",
+                            BatchMetadata.of(tp, 0L, 100, 0L, 0L, oldTs, oldTs, TimestampType.CREATE_TIME)
+                        )
+                    ), 0L, 50L));
+                }
+                when(controlPlane.findBatches(anyList(), anyInt(), anyInt())).thenReturn(findResponses);
+
+                final FetchParams params = new FetchParams(
+                    FetchRequest.ORDINARY_CONSUMER_ID, -1L, 0L, 1, 50 * 1024 * 1024, FetchIsolation.HIGH_WATERMARK, Optional.empty()
+                );
+
+                try (final Reader reader = new Reader(
+                    time,
+                    OBJECT_KEY_CREATOR,
+                    KEY_ALIGNMENT_STRATEGY,
+                    OBJECT_CACHE,
+                    controlPlane,
+                    objectFetcher,
+                    1024,
+                    metaExec,
+                    hotExec,
+                    laggingFetcher,
+                    60_000L,
+                    0,
+                    saturatedLaggingExec,
+                    null,
+                    0L,
+                    0L,
+                    fetchMetrics,
+                    brokerTopicStats,
+                    "test-",
+                    false
+                )) {
+                    try {
+                        final Map<TopicIdPartition, FetchPartitionData> result = reader.fetch(params, fetchInfos).get(5, SECONDS);
+
+                        assertThat(result).hasSize(numPartitions);
+                        // Only p0's `minOneMessage` probe hits `AbortPolicy`. Remaining partitions trim to empty `Errors.NONE`.
+                        verify(fetchMetrics, times(1)).recordLaggingConsumerRejection();
+                        verify(fetchMetrics, times(1)).recordPartitionStorageError();
+                        assertThat(result.get(partitions.get(0)).error).isEqualTo(Errors.KAFKA_STORAGE_ERROR);
+                        for (int p = 1; p < numPartitions; p++) {
+                            final FetchPartitionData deferred = result.get(partitions.get(p));
+                            assertThat(deferred.error).isEqualTo(Errors.NONE);
+                            assertThat(deferred.records.sizeInBytes()).isZero();
+                            assertThat(deferred.highWatermark).isEqualTo(50L);
+                        }
+                    } finally {
+                        // Release the worker before `Reader.close()` waits for graceful executor shutdown.
+                        releaseWorker.countDown();
+                    }
+                }
+            } finally {
+                releaseWorker.countDown();
+                metaExec.shutdownNow();
+                hotExec.shutdownNow();
+                saturatedLaggingExec.shutdownNow();
+            }
         }
     }
 }

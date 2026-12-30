@@ -41,55 +41,55 @@ import io.aiven.inkless.control_plane.ControlPlaneException;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
-class StandbyCircuitBreakerTest {
+class ConnectivityCircuitBreakerTest {
     private final PostgresControlPlaneMetrics metrics = PostgresControlPlaneMetrics.instance();
 
     @Test
     void classifiesConnectivityAndTimeoutFailures() {
-        assertThat(StandbyCircuitBreaker.isConnectivityOrTimeoutFailure(
+        assertThat(ConnectivityCircuitBreaker.isConnectivityOrTimeoutFailure(
             new ControlPlaneException("wrap", new SQLException("connection failure", "08006")))).isTrue();
-        assertThat(StandbyCircuitBreaker.isConnectivityOrTimeoutFailure(
+        assertThat(ConnectivityCircuitBreaker.isConnectivityOrTimeoutFailure(
             new SQLException("unable to connect", "08001"))).isTrue();
-        assertThat(StandbyCircuitBreaker.isConnectivityOrTimeoutFailure(
+        assertThat(ConnectivityCircuitBreaker.isConnectivityOrTimeoutFailure(
             new SQLException("admin shutdown", "57P01"))).isTrue();
-        assertThat(StandbyCircuitBreaker.isConnectivityOrTimeoutFailure(
+        assertThat(ConnectivityCircuitBreaker.isConnectivityOrTimeoutFailure(
             new SQLException("crash shutdown", "57P02"))).isTrue();
-        assertThat(StandbyCircuitBreaker.isConnectivityOrTimeoutFailure(
+        assertThat(ConnectivityCircuitBreaker.isConnectivityOrTimeoutFailure(
             new SQLException("cannot connect now", "57P03"))).isTrue();
-        assertThat(StandbyCircuitBreaker.isConnectivityOrTimeoutFailure(
+        assertThat(ConnectivityCircuitBreaker.isConnectivityOrTimeoutFailure(
             new ControlPlaneException("pool timeout", new SQLTransientConnectionException("timeout")))).isTrue();
-        assertThat(StandbyCircuitBreaker.isConnectivityOrTimeoutFailure(
+        assertThat(ConnectivityCircuitBreaker.isConnectivityOrTimeoutFailure(
             new RuntimeException(new SocketTimeoutException("read timed out")))).isTrue();
-        assertThat(StandbyCircuitBreaker.isConnectivityOrTimeoutFailure(
+        assertThat(ConnectivityCircuitBreaker.isConnectivityOrTimeoutFailure(
             new RuntimeException(new ConnectException("Connection refused")))).isTrue();
-        assertThat(StandbyCircuitBreaker.isConnectivityOrTimeoutFailure(
+        assertThat(ConnectivityCircuitBreaker.isConnectivityOrTimeoutFailure(
             new RuntimeException(new UnknownHostException("standby.invalid")))).isTrue();
 
         final SQLException chainHead = new SQLException("outer", "99999");
         chainHead.setNextException(new SQLException("inner", "08003"));
-        assertThat(StandbyCircuitBreaker.isConnectivityOrTimeoutFailure(chainHead)).isTrue();
+        assertThat(ConnectivityCircuitBreaker.isConnectivityOrTimeoutFailure(chainHead)).isTrue();
 
         final RuntimeException withSuppressed = new RuntimeException("outer");
         withSuppressed.addSuppressed(new ConnectException("refused"));
-        assertThat(StandbyCircuitBreaker.isConnectivityOrTimeoutFailure(withSuppressed)).isTrue();
+        assertThat(ConnectivityCircuitBreaker.isConnectivityOrTimeoutFailure(withSuppressed)).isTrue();
     }
 
     @Test
     void excludesNonConnectivityErrorsAndHandlesCycles() {
-        assertThat(StandbyCircuitBreaker.isConnectivityOrTimeoutFailure(null)).isFalse();
-        assertThat(StandbyCircuitBreaker.isConnectivityOrTimeoutFailure(
+        assertThat(ConnectivityCircuitBreaker.isConnectivityOrTimeoutFailure(null)).isFalse();
+        assertThat(ConnectivityCircuitBreaker.isConnectivityOrTimeoutFailure(
             new SQLException("serialization failure", "40001"))).isFalse();
-        assertThat(StandbyCircuitBreaker.isConnectivityOrTimeoutFailure(
+        assertThat(ConnectivityCircuitBreaker.isConnectivityOrTimeoutFailure(
             new SQLException("deadlock", "40P01"))).isFalse();
-        assertThat(StandbyCircuitBreaker.isConnectivityOrTimeoutFailure(
+        assertThat(ConnectivityCircuitBreaker.isConnectivityOrTimeoutFailure(
             new SQLException("unique violation", "23505"))).isFalse();
-        assertThat(StandbyCircuitBreaker.isConnectivityOrTimeoutFailure(
+        assertThat(ConnectivityCircuitBreaker.isConnectivityOrTimeoutFailure(
             new IllegalStateException("bug"))).isFalse();
 
         final RuntimeException a = new RuntimeException("a");
         final RuntimeException b = new RuntimeException("b", a);
         a.initCause(b);
-        assertThat(StandbyCircuitBreaker.isConnectivityOrTimeoutFailure(a)).isFalse();
+        assertThat(ConnectivityCircuitBreaker.isConnectivityOrTimeoutFailure(a)).isFalse();
     }
 
     @Test
@@ -100,7 +100,8 @@ class StandbyCircuitBreakerTest {
         final CountDownLatch recovered = new CountDownLatch(1);
         final ScheduledExecutorService scheduler = Executors.newSingleThreadScheduledExecutor();
 
-        try (StandbyCircuitBreaker breaker = new StandbyCircuitBreaker(
+        try (ConnectivityCircuitBreaker breaker = new ConnectivityCircuitBreaker(
+            "standby",
             3,
             25L,
             () -> {
@@ -112,7 +113,8 @@ class StandbyCircuitBreakerTest {
             },
             evictions::incrementAndGet,
             scheduler,
-            metrics
+            metrics::registerStandbyCircuitBreaker,
+            metrics::unregisterStandbyCircuitBreaker
         )) {
             assertThat(breaker.isOpen()).isFalse();
             assertThat(standbyCircuitOpenGauge()).isEqualTo(0);
@@ -157,13 +159,15 @@ class StandbyCircuitBreakerTest {
         final AtomicBoolean probeHealthy = new AtomicBoolean(true);
         final ScheduledExecutorService scheduler = Executors.newSingleThreadScheduledExecutor();
 
-        try (StandbyCircuitBreaker breaker = new StandbyCircuitBreaker(
+        try (ConnectivityCircuitBreaker breaker = new ConnectivityCircuitBreaker(
+            "standby",
             2,
             60_000L,
             probeHealthy::get,
             () -> { },
             scheduler,
-            metrics
+            metrics::registerStandbyCircuitBreaker,
+            metrics::unregisterStandbyCircuitBreaker
         )) {
             final long gen0 = breaker.generation();
             assertThat(breaker.recordFailure(gen0, new ConnectException("1"))).isFalse();
@@ -187,13 +191,15 @@ class StandbyCircuitBreakerTest {
         final ScheduledExecutorService scheduler1 = Executors.newSingleThreadScheduledExecutor();
         final ScheduledExecutorService scheduler2 = Executors.newSingleThreadScheduledExecutor();
 
-        final StandbyCircuitBreaker oldBreaker = new StandbyCircuitBreaker(
-            1, 60_000L, () -> false, () -> { }, scheduler1, metrics);
+        final ConnectivityCircuitBreaker oldBreaker = new ConnectivityCircuitBreaker(
+            "standby",
+            1, 60_000L, () -> false, () -> { }, scheduler1, metrics::registerStandbyCircuitBreaker, metrics::unregisterStandbyCircuitBreaker);
         oldBreaker.recordFailure(oldBreaker.generation(), new ConnectException("old"));
         assertThat(standbyCircuitOpenGauge()).isEqualTo(1);
 
-        final StandbyCircuitBreaker newBreaker = new StandbyCircuitBreaker(
-            1, 60_000L, () -> false, () -> { }, scheduler2, metrics);
+        final ConnectivityCircuitBreaker newBreaker = new ConnectivityCircuitBreaker(
+            "standby",
+            1, 60_000L, () -> false, () -> { }, scheduler2, metrics::registerStandbyCircuitBreaker, metrics::unregisterStandbyCircuitBreaker);
         newBreaker.recordFailure(newBreaker.generation(), new ConnectException("new"));
         assertThat(standbyCircuitOpenGauge()).isEqualTo(1);
 
@@ -211,7 +217,8 @@ class StandbyCircuitBreakerTest {
         final CountDownLatch releaseProbe = new CountDownLatch(1);
         final ScheduledExecutorService scheduler = Executors.newSingleThreadScheduledExecutor();
 
-        final StandbyCircuitBreaker breaker = new StandbyCircuitBreaker(
+        final ConnectivityCircuitBreaker breaker = new ConnectivityCircuitBreaker(
+            "standby",
             1,
             10L,
             () -> {
@@ -225,7 +232,8 @@ class StandbyCircuitBreakerTest {
             },
             () -> { },
             scheduler,
-            metrics
+            metrics::registerStandbyCircuitBreaker,
+            metrics::unregisterStandbyCircuitBreaker
         );
 
         breaker.recordFailure(breaker.generation(), new ConnectException("down"));
@@ -248,7 +256,8 @@ class StandbyCircuitBreakerTest {
         final CountDownLatch probed = new CountDownLatch(1);
         final ScheduledExecutorService scheduler = Executors.newSingleThreadScheduledExecutor();
 
-        try (StandbyCircuitBreaker breaker = new StandbyCircuitBreaker(
+        try (ConnectivityCircuitBreaker breaker = new ConnectivityCircuitBreaker(
+            "standby",
             1,
             1L,
             () -> {
@@ -265,7 +274,8 @@ class StandbyCircuitBreakerTest {
                 evicted.set(true);
             },
             scheduler,
-            metrics
+            metrics::registerStandbyCircuitBreaker,
+            metrics::unregisterStandbyCircuitBreaker
         )) {
             assertThat(breaker.recordFailure(breaker.generation(), new ConnectException("down"))).isTrue();
             assertThat(probed.await(5, TimeUnit.SECONDS)).isTrue();

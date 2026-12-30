@@ -155,6 +155,86 @@ class FindBatchesFairnessTest {
         assertThat(served.values()).as("batches served per partition over 10 rounds").containsOnly(25);
     }
 
+    @Test
+    void skipsBatchesScanForCaughtUpAndBudgetExhaustedPartitions() {
+        final int batchSize = 1000;
+        final List<TopicIdPartition> partitions = createPartitions(20);
+        commitBatches(partitions, 5, batchSize);
+        final long hw = 5L * OFFSETS_PER_BATCH;
+
+        // First 10 partitions sit at the high watermark and the next 10 lag. The 4000-byte budget fills on the first 2 lagging partitions.
+        final List<FindBatchRequest> requests = new ArrayList<>(20);
+        for (int i = 0; i < 20; i++) {
+            final long startOffset = i < 10 ? hw : 0L;
+            requests.add(new FindBatchRequest(partitions.get(i), startOffset, 2 * batchSize));
+        }
+
+        final long scansBefore = batchesTableScans();
+        final List<FindBatchResponse> responses = new FindBatchesJob(
+            time, pgContainer.getJooqCtx(), requests, 4 * batchSize, 0, duration -> {
+        }).call();
+        final long scansDelta = batchesTableScans() - scansBefore;
+
+        assertThat(responses).hasSize(20);
+        for (int i = 0; i < 20; i++) {
+            final FindBatchResponse response = responses.get(i);
+            assertThat(response.errors()).isEqualTo(Errors.NONE);
+            assertThat(response.highWatermark()).isEqualTo(hw);
+            if (i == 10 || i == 11) {
+                assertThat(response.batches()).hasSize(2);
+            } else {
+                assertThat(response.batches()).isEmpty();
+            }
+        }
+        assertThat(scansDelta).as("batches scans should run only for the 2 partitions that read data").isEqualTo(2L);
+    }
+
+    @Test
+    void preservesMinOneMessageGrantWhenCaughtUpPartitionsPrecedeOversizedBatch() {
+        final int batchSize = 5000;
+        final List<TopicIdPartition> partitions = createPartitions(5);
+        commitBatches(partitions, 1, batchSize);
+        final long hw = OFFSETS_PER_BATCH;
+
+        final List<FindBatchRequest> requests = List.of(
+            new FindBatchRequest(partitions.get(0), hw, 1000),
+            new FindBatchRequest(partitions.get(1), hw, 1000),
+            new FindBatchRequest(partitions.get(2), 0L, 1000),
+            new FindBatchRequest(partitions.get(3), 0L, 1000),
+            new FindBatchRequest(partitions.get(4), 0L, 1000)
+        );
+
+        final long scansBefore = batchesTableScans();
+        final List<FindBatchResponse> responses = new FindBatchesJob(
+            time, pgContainer.getJooqCtx(), requests, 1000, 0, duration -> {
+        }).call();
+        final long scansDelta = batchesTableScans() - scansBefore;
+
+        assertThat(responses).hasSize(5);
+        assertThat(responses.get(0).batches()).isEmpty();
+        assertThat(responses.get(1).batches()).isEmpty();
+        assertThat(responses.get(2).batches()).hasSize(1);
+        assertThat(responses.get(3).batches()).isEmpty();
+        assertThat(responses.get(4).batches()).isEmpty();
+        assertThat(responses).allSatisfy(r -> {
+            assertThat(r.errors()).isEqualTo(Errors.NONE);
+            assertThat(r.highWatermark()).isEqualTo(hw);
+        });
+        assertThat(scansDelta).as("only partition 2 should scan batches before the budget is exhausted").isEqualTo(1L);
+    }
+
+    private long batchesTableScans() {
+        // `pg_stat_force_next_flush` takes effect when its transaction ends, so run a separate
+        // transaction to clear the snapshot and read the freshly flushed counters.
+        pgContainer.getJooqCtx().execute("SELECT pg_stat_force_next_flush()");
+        return pgContainer.getJooqCtx().transactionResult(ctx -> {
+            ctx.dsl().execute("SELECT pg_stat_clear_snapshot()");
+            return ctx.dsl()
+                .fetchSingle("SELECT COALESCE(seq_scan, 0) + COALESCE(idx_scan, 0) FROM pg_stat_user_tables WHERE relname = 'batches'")
+                .get(0, Long.class);
+        });
+    }
+
     /**
      * Replay of the callers' move-to-end rotation rule against the real control-plane function.
      *

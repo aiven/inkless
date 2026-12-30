@@ -170,11 +170,11 @@ public class InklessConfig extends AbstractConfig {
     private static final int FILE_CLEANER_INTERVAL_MS_DEFAULT = 2 * 60 * 1000;  // 2 minutes
 
     public static final String CROSS_TIER_LOG_START_REPORT_INTERVAL_MS_CONFIG = "cross.tier.log.start.report.interval.ms";
-    private static final String CROSS_TIER_LOG_START_REPORT_INTERVAL_MS_DOC = "The interval with which the leader reports " +
-        "the cross-tier (remote) log start offset of consolidating diskless partitions to the control plane. " +
-        "This is dwarfed by remote.log.manager.task.interval.ms (default 30s), which governs how often the underlying " +
-        "remote-retention observation is even produced, so raising this mainly trades off control-plane call frequency, " +
-        "not the effective staleness window.";
+    private static final String CROSS_TIER_LOG_START_REPORT_INTERVAL_MS_DOC = "The interval with which the broker flushes " +
+        "buffered cross-tier (remote) log start offset reports of consolidating diskless partitions to the control plane. " +
+        "The leader's RemoteLogManager reports the offset synchronously before it deletes expired remote segments, " +
+        "so this interval doesn't affect that report. It only applies to reports buffered through " +
+        "CrossTierLogStartReporter.enqueue, which the broker doesn't call in production.";
     private static final int CROSS_TIER_LOG_START_REPORT_INTERVAL_MS_DEFAULT = 1000;
 
     public static final String FILE_CLEANER_RETENTION_PERIOD_MS_CONFIG = "file.cleaner.retention.period.ms";
@@ -214,6 +214,14 @@ public class InklessConfig extends AbstractConfig {
     // Given that S3 upload is ~400ms P99, and commits to PG are ~50ms P99, defaulting to 8
     // to avoid starting an upload if 8 commits are executing sequentially
     private static final int PRODUCE_UPLOAD_THREAD_POOL_SIZE_DEFAULT = 8;
+
+    public static final String PRODUCE_COMMIT_BACKLOG_MAX_FILES_CONFIG = "produce.commit.backlog.max.files";
+    private static final String PRODUCE_COMMIT_BACKLOG_MAX_FILES_DOC = "The maximum number of uploaded files that " +
+        "may wait for their commit to the control plane, per broker. Once the backlog reaches it, the broker refuses " +
+        "new diskless produce requests with NOT_ENOUGH_REPLICAS until a commit finishes, and it never writes a " +
+        "refused request. Commits run on one thread, so a healthy broker keeps only a file or two waiting, and reaching the " +
+        "limit means the control plane has stopped completing commits. 0 disables the limit.";
+    private static final int PRODUCE_COMMIT_BACKLOG_MAX_FILES_DEFAULT = 16;
 
     public static final String FETCH_DATA_THREAD_POOL_SIZE_CONFIG = "fetch.data.thread.pool.size";
     public static final String FETCH_DATA_THREAD_POOL_SIZE_DOC = "Thread pool size to concurrently fetch data files from remote storage";
@@ -271,6 +279,18 @@ public class InklessConfig extends AbstractConfig {
         + "The limiter is a token bucket sized to this value, so an idle bucket allows an initial one-second burst up to it before settling to the sustained rate. "
         + "Note: when a positive limit is set, hedge requests triggered by slow fetches, if enabled, are exempt from it, so the effective GET rate can reach up to 2x the configured value.";
     private static final int FETCH_LAGGING_CONSUMER_REQUEST_RATE_LIMIT_DEFAULT = 0;
+
+    public static final String FETCH_LAGGING_CONSUMER_MAX_OBJECTS_PER_FETCH_CONFIG =
+        "fetch.lagging.consumer.max.objects.per.fetch";
+    public static final String FETCH_LAGGING_CONSUMER_MAX_OBJECTS_PER_FETCH_DOC =
+        "Maximum number of distinct cold storage objects admitted per lagging consumer fetch request. "
+            + "Set to -1 (default) to size automatically as min(fetch.lagging.consumer.thread.pool.size * 16, "
+            + "queueCapacity / 2), further bounded by fetch.lagging.consumer.request.rate.limit when that limit "
+            + "is positive (keeping each fetch within roughly one second of rate-limited GETs). "
+            + "Set a positive integer (>= 1) to override the static cap explicitly without resizing the lagging "
+            + "thread pool (still bounded by half the queue capacity and live remaining queue headroom). "
+            + "Consolidation fetches and hot-path objects are exempt. Value 0 is invalid.";
+    public static final int FETCH_LAGGING_CONSUMER_MAX_OBJECTS_PER_FETCH_DEFAULT = -1;
 
     public static final String FETCH_HEDGE_TTFB_THRESHOLD_MS_CONFIG = "fetch.hedge.ttfb.threshold.ms";
     public static final String FETCH_HEDGE_TTFB_THRESHOLD_MS_DOC = "Time-to-first-byte threshold in milliseconds to trigger a hedge request. "
@@ -536,6 +556,14 @@ public class InklessConfig extends AbstractConfig {
             PRODUCE_UPLOAD_THREAD_POOL_SIZE_DOC
         );
         configDef.define(
+            PRODUCE_COMMIT_BACKLOG_MAX_FILES_CONFIG,
+            ConfigDef.Type.INT,
+            PRODUCE_COMMIT_BACKLOG_MAX_FILES_DEFAULT,
+            ConfigDef.Range.atLeast(0),  // 0 = no limit
+            ConfigDef.Importance.LOW,
+            PRODUCE_COMMIT_BACKLOG_MAX_FILES_DOC
+        );
+        configDef.define(
             FETCH_DATA_THREAD_POOL_SIZE_CONFIG,
             ConfigDef.Type.INT,
             FETCH_DATA_THREAD_POOL_SIZE_DEFAULT,
@@ -584,6 +612,14 @@ public class InklessConfig extends AbstractConfig {
             // ceiling the object storage request cost is bounded and left to the operator to set.
             ConfigDef.Importance.MEDIUM,
             FETCH_LAGGING_CONSUMER_REQUEST_RATE_LIMIT_DOC
+        );
+        configDef.define(
+            FETCH_LAGGING_CONSUMER_MAX_OBJECTS_PER_FETCH_CONFIG,
+            ConfigDef.Type.INT,
+            FETCH_LAGGING_CONSUMER_MAX_OBJECTS_PER_FETCH_DEFAULT,
+            ConfigDef.Range.atLeast(-1),
+            ConfigDef.Importance.LOW,
+            FETCH_LAGGING_CONSUMER_MAX_OBJECTS_PER_FETCH_DOC
         );
         configDef.define(
             FETCH_HEDGE_TOTAL_TIME_THRESHOLD_MS_CONFIG,
@@ -756,6 +792,18 @@ public class InklessConfig extends AbstractConfig {
             );
         }
 
+        final int laggingMaxObjectsPerFetch =
+            ((Number) parsedProps.get(FETCH_LAGGING_CONSUMER_MAX_OBJECTS_PER_FETCH_CONFIG)).intValue();
+        // Reject 0 explicitly so operators don't confuse 0 with "unlimited" (which -1 doesn't mean
+        // either: -1 selects automatic sizing and >= 1 sets an explicit object cap).
+        if (laggingMaxObjectsPerFetch == 0) {
+            throw new ConfigException(
+                FETCH_LAGGING_CONSUMER_MAX_OBJECTS_PER_FETCH_CONFIG,
+                laggingMaxObjectsPerFetch,
+                "Lagging consumer max objects per fetch cannot be 0. Use -1 for automatic sizing or a value >= 1."
+            );
+        }
+
         final long hedgeTtfbMs =
             ((Number) parsedProps.get(FETCH_HEDGE_TTFB_THRESHOLD_MS_CONFIG)).longValue();
         final long hedgeTotalTimeMs =
@@ -916,6 +964,10 @@ public class InklessConfig extends AbstractConfig {
         return getInt(PRODUCE_UPLOAD_THREAD_POOL_SIZE_CONFIG);
     }
 
+    public int produceCommitBacklogMaxFiles() {
+        return getInt(PRODUCE_COMMIT_BACKLOG_MAX_FILES_CONFIG);
+    }
+
     public int fetchDataThreadPoolSize() {
         return getInt(FETCH_DATA_THREAD_POOL_SIZE_CONFIG);
     }
@@ -954,6 +1006,10 @@ public class InklessConfig extends AbstractConfig {
 
     public int fetchLaggingConsumerRequestRateLimit() {
         return getInt(FETCH_LAGGING_CONSUMER_REQUEST_RATE_LIMIT_CONFIG);
+    }
+
+    public int fetchLaggingConsumerMaxObjectsPerFetch() {
+        return getInt(FETCH_LAGGING_CONSUMER_MAX_OBJECTS_PER_FETCH_CONFIG);
     }
 
     public long fetchHedgeTtfbThresholdMs() {

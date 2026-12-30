@@ -75,6 +75,8 @@ class PostgresControlPlaneConfigTest {
         assertThat(config.standbyFallbackMaxConcurrent()).isEqualTo(0);
         assertThat(config.standbyCircuitBreakerFailureThreshold()).isEqualTo(3);
         assertThat(config.standbyCircuitBreakerProbeIntervalMs()).isEqualTo(10_000L);
+        assertThat(config.commitCircuitBreakerFailureThreshold()).isEqualTo(3);
+        assertThat(config.commitCircuitBreakerProbeIntervalMs()).isEqualTo(1_000L);
 
         // ensure read/write configs are null when not set
         config.initializeReadWriteConfigs();
@@ -293,6 +295,44 @@ class PostgresControlPlaneConfigTest {
         assertThat(PostgresControlPlaneConfig.defaultStandbyFallbackMaxConcurrent(10)).isEqualTo(9);
         assertThat(PostgresControlPlaneConfig.defaultStandbyFallbackMaxConcurrent(2)).isEqualTo(1);
         assertThat(PostgresControlPlaneConfig.defaultStandbyFallbackMaxConcurrent(1)).isEqualTo(1);
+    }
+
+    @Test
+    void commitCircuitBreakerConfigs() {
+        final var config = new PostgresControlPlaneConfig(
+            Map.of(
+                "connection.string", "jdbc:postgresql://127.0.0.1:5432/inkless",
+                "username", "username",
+                "commit.circuit.breaker.failure.threshold", "5",
+                "commit.circuit.breaker.probe.interval.ms", "250"
+            )
+        );
+        assertThat(config.commitCircuitBreakerFailureThreshold()).isEqualTo(5);
+        assertThat(config.commitCircuitBreakerProbeIntervalMs()).isEqualTo(250L);
+
+        final var disabled = new PostgresControlPlaneConfig(
+            Map.of(
+                "connection.string", "jdbc:postgresql://127.0.0.1:5432/inkless",
+                "username", "username",
+                "commit.circuit.breaker.failure.threshold", "0"
+            )
+        );
+        assertThat(disabled.commitCircuitBreakerFailureThreshold()).isZero();
+
+        assertThrows(ConfigException.class, () -> new PostgresControlPlaneConfig(
+            Map.of(
+                "connection.string", "jdbc:postgresql://127.0.0.1:5432/inkless",
+                "username", "username",
+                "commit.circuit.breaker.failure.threshold", "-1"
+            )
+        ));
+        assertThrows(ConfigException.class, () -> new PostgresControlPlaneConfig(
+            Map.of(
+                "connection.string", "jdbc:postgresql://127.0.0.1:5432/inkless",
+                "username", "username",
+                "commit.circuit.breaker.probe.interval.ms", "99"
+            )
+        ));
     }
 
     @Test

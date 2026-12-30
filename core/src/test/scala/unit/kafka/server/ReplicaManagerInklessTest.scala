@@ -20,9 +20,9 @@ package kafka.server
 import io.aiven.inkless.cache.CrossTierLogStartCache
 import io.aiven.inkless.common.SharedState
 import io.aiven.inkless.config.InklessConfig
-import io.aiven.inkless.consolidation.{ConsolidatedDisklessLogPruner, ConsolidationFetcherManager, DisklessLeaderEndPoint}
-import io.aiven.inkless.consume.{ConcatenatedRecords, FetchHandler, FetchOffsetHandler}
-import io.aiven.inkless.control_plane.{AdvanceCrossTierLogStartOffsetResponse, BatchInfo, BatchMetadata, ControlPlane, ControlPlaneException, FindBatchResponse, PruneDisklessLogsRequest, DeleteRecordsResponse => CpDeleteRecordsResponse, ListOffsetsRequest => CpListOffsetsRequest, ListOffsetsResponse => CpListOffsetsResponse}
+import io.aiven.inkless.consolidation.{ConsolidatedDisklessLogPruner, ConsolidationFetcherManager, CrossTierDeleteRecords, DisklessLeaderEndPoint}
+import io.aiven.inkless.consume.{ConcatenatedRecords, FetchHandler, FetchOffsetHandler, InklessFetchOffsetMetrics}
+import io.aiven.inkless.control_plane.{AdvanceCrossTierLogStartOffsetRequest, AdvanceCrossTierLogStartOffsetResponse, BatchInfo, BatchMetadata, ControlPlane, ControlPlaneException, ControlPlaneUnavailableException, FindBatchResponse, MetadataView, PruneDisklessLogsRequest, DeleteRecordsResponse => CpDeleteRecordsResponse, ListOffsetsRequest => CpListOffsetsRequest, ListOffsetsResponse => CpListOffsetsResponse}
 import io.aiven.inkless.delete.ConsolidatedDisklessLogPrunerMetrics
 import io.aiven.inkless.produce.AppendHandler
 import kafka.cluster.Partition
@@ -76,6 +76,7 @@ import org.junit.jupiter.api.Assertions._
 import org.junit.jupiter.api.{AfterEach, BeforeEach, Test}
 import org.junit.jupiter.params.ParameterizedTest
 import org.junit.jupiter.params.provider.{CsvSource, ValueSource}
+import org.mockito.stubbing.OngoingStubbing
 import org.mockito.ArgumentMatchers._
 import org.mockito.Mockito._
 import org.mockito.{Answers, ArgumentCaptor, ArgumentMatchers, MockedConstruction, Mockito}
@@ -86,7 +87,7 @@ import java.nio.ByteBuffer
 import java.nio.charset.StandardCharsets
 import java.util
 import java.util.{Collections, Optional, OptionalInt, OptionalLong, Properties}
-import java.util.concurrent.{CompletableFuture, CountDownLatch, TimeUnit}
+import java.util.concurrent.{CompletableFuture, CountDownLatch, ExecutorService, FutureTask, TimeUnit}
 import java.util.function.Consumer
 import scala.collection.{Map, Seq, mutable}
 import scala.jdk.CollectionConverters._
@@ -734,8 +735,9 @@ class ReplicaManagerInklessTest {
 
   // The record that starts the switch can arrive between the check at the start of deleteRecords and the
   // classification of the partitions. The two reads then disagree.
-  @Test
-  def testDeleteRecordsIsRejectedWhenTheSwitchStartsAfterTheFirstCheck(): Unit = {
+  @ParameterizedTest
+  @ValueSource(longs = Array(50L, DeleteRecordsRequest.HIGH_WATERMARK))
+  def testDeleteRecordsIsRejectedWhenTheSwitchStartsAfterTheFirstCheck(offset: Long): Unit = {
     val controlPlane = mock(classOf[ControlPlane])
     val replicaManager = createReplicaManager(
       List(disklessTopicPartition.topic()),
@@ -752,7 +754,7 @@ class ReplicaManagerInklessTest {
       @volatile var responseData: Map[TopicPartition, DeleteRecordsResponseData.DeleteRecordsPartitionResult] = Map.empty
       replicaManager.deleteRecords(
         timeout = 0L,
-        offsetPerPartition = Map(tp -> 50L),
+        offsetPerPartition = Map(tp -> offset),
         responseCallback = response => responseData = response,
       )
 
@@ -760,6 +762,7 @@ class ReplicaManagerInklessTest {
       assertEquals(DeleteRecordsResponse.INVALID_LOW_WATERMARK, responseData(tp).lowWatermark)
       assertEquals(0L, partition.localLogOrException.logStartOffset)
       verify(controlPlane, never()).deleteRecords(anyList())
+      verify(controlPlane, never()).advanceCrossTierLogStartOffset(anyList())
     } finally {
       replicaManager.shutdown(checkpointHW = false)
     }
@@ -945,6 +948,8 @@ class ReplicaManagerInklessTest {
   def testDeleteRecordsConsolidatingDisklessWithLocalLogDeletesLocalThenDiskless(): Unit = {
     val controlPlane = mock(classOf[ControlPlane])
     when(controlPlane.deleteRecords(anyList())).thenReturn(util.List.of(CpDeleteRecordsResponse.success(150L)))
+    when(controlPlane.advanceCrossTierLogStartOffset(anyList()))
+      .thenReturn(util.List.of(AdvanceCrossTierLogStartOffsetResponse.success(150L)))
     val replicaManager = createReplicaManager(
       List(disklessTopicPartition.topic()),
       controlPlane = Some(controlPlane),
@@ -1008,7 +1013,7 @@ class ReplicaManagerInklessTest {
       assertEquals(Errors.NONE.code, responseData(disklessTopicPartition.topicPartition()).errorCode)
       // Low watermark comes from the control-plane cross-tier earliest (advance), not the ISR.
       assertEquals(50L, responseData(disklessTopicPartition.topicPartition()).lowWatermark)
-      // Local leg still ran (drives RLM remote deletion): local log start advanced to 50.
+      // Local leg still ran and trimmed the leader's local log: local log start advanced to 50.
       assertEquals(50L, partition.localLogOrException.logStartOffset)
       verify(controlPlane, timeout(5000)).advanceCrossTierLogStartOffset(anyList())
       // No WAL data below the classic prefix, so the diskless leg must not run.
@@ -1131,6 +1136,183 @@ class ReplicaManagerInklessTest {
     } finally {
       replicaManager.shutdown(checkpointHW = false)
     }
+  }
+
+  private def deleteRecordsWithAdvanceStub(stub: OngoingStubbing[util.List[AdvanceCrossTierLogStartOffsetResponse]] => Unit)
+  : DeleteRecordsResponseData.DeleteRecordsPartitionResult = {
+    val controlPlane = mock(classOf[ControlPlane])
+    when(controlPlane.deleteRecords(anyList())).thenReturn(util.List.of(CpDeleteRecordsResponse.success(150L)))
+    stub(when(controlPlane.advanceCrossTierLogStartOffset(anyList())))
+    val replicaManager = createReplicaManager(
+      List(disklessTopicPartition.topic()),
+      controlPlane = Some(controlPlane),
+      topicIdMapping = Map(disklessTopicPartition.topic() -> disklessTopicPartition.topicId()),
+      disklessManagedReplicasEnabled = true,
+      disklessRemoteStorageConsolidationEnabled = true,
+      consolidatingDisklessTopics = Set(disklessTopicPartition.topic()),
+    )
+    try {
+      setupHybridLeaderPartition(replicaManager, disklessTopicPartition, localEndOffset = 101L)
+      when(replicaManager.inklessMetadataView().getClassicToDisklessStartOffset(disklessTopicPartition.topicPartition()))
+        .thenReturn(PartitionRegistration.NO_CLASSIC_TO_DISKLESS_START_OFFSET)
+
+      @volatile var responseData: Map[TopicPartition, DeleteRecordsResponseData.DeleteRecordsPartitionResult] = Map.empty
+      replicaManager.deleteRecords(
+        timeout = 0L,
+        offsetPerPartition = Map(disklessTopicPartition.topicPartition() -> 150L),
+        responseCallback = response => responseData = response,
+      )
+
+      waitUntilTrue(() => responseData.nonEmpty, "Delete records response was not completed")
+      verify(controlPlane, timeout(5000)).advanceCrossTierLogStartOffset(anyList())
+      responseData(disklessTopicPartition.topicPartition())
+    } finally {
+      replicaManager.shutdown(checkpointHW = false)
+    }
+  }
+
+  @Test
+  def testDeleteRecordsConsolidatingFailsWithStorageErrorWhenControlPlaneUnavailable(): Unit = {
+    val result = deleteRecordsWithAdvanceStub(_.thenThrow(new ControlPlaneUnavailableException("unavailable")))
+    assertEquals(Errors.KAFKA_STORAGE_ERROR.code, result.errorCode)
+    assertEquals(DeleteRecordsResponse.INVALID_LOW_WATERMARK, result.lowWatermark)
+  }
+
+  @Test
+  def testDeleteRecordsConsolidatingFailsWithUnknownServerErrorWhenCrossTierAdvanceThrows(): Unit = {
+    val result = deleteRecordsWithAdvanceStub(_.thenThrow(new ControlPlaneException("boom")))
+    assertEquals(Errors.UNKNOWN_SERVER_ERROR.code, result.errorCode)
+    assertEquals(DeleteRecordsResponse.INVALID_LOW_WATERMARK, result.lowWatermark)
+  }
+
+  @Test
+  def testDeleteRecordsConsolidatingMapsCrossTierAdvanceErrorToUnknownServerError(): Unit = {
+    val result = deleteRecordsWithAdvanceStub(_.thenReturn(util.List.of(
+      new AdvanceCrossTierLogStartOffsetResponse(Errors.OFFSET_OUT_OF_RANGE, AdvanceCrossTierLogStartOffsetResponse.NO_OFFSET))))
+    assertEquals(Errors.UNKNOWN_SERVER_ERROR.code, result.errorCode)
+    assertEquals(DeleteRecordsResponse.INVALID_LOW_WATERMARK, result.lowWatermark)
+  }
+
+  @Test
+  def testDeleteRecordsConsolidatingFailsWhenSuccessfulAdvanceReturnsNoOffset(): Unit = {
+    val result = deleteRecordsWithAdvanceStub(_.thenReturn(util.List.of(
+      AdvanceCrossTierLogStartOffsetResponse.success(AdvanceCrossTierLogStartOffsetResponse.NO_OFFSET))))
+    assertEquals(Errors.UNKNOWN_SERVER_ERROR.code, result.errorCode)
+    assertEquals(DeleteRecordsResponse.INVALID_LOW_WATERMARK, result.lowWatermark)
+  }
+
+  @Test
+  def testDeleteRecordsConsolidatingKeepsResultWhenControlPlaneDoesNotTrackPartitionYet(): Unit = {
+    val result = deleteRecordsWithAdvanceStub(_.thenReturn(util.List.of(
+      AdvanceCrossTierLogStartOffsetResponse.unknownTopicOrPartition())))
+    assertEquals(Errors.NONE.code, result.errorCode)
+    assertEquals(150L, result.lowWatermark)
+  }
+
+  @Test
+  def testDeleteRecordsConsolidatingFailsWhenAdvanceResponseCountMismatches(): Unit = {
+    val result = deleteRecordsWithAdvanceStub(_.thenReturn(util.List.of()))
+    assertEquals(Errors.UNKNOWN_SERVER_ERROR.code, result.errorCode)
+  }
+
+  @Test
+  def testDeleteRecordsConsolidatingReportsEachPartitionsOwnAdvanceOutcome(): Unit = {
+    val disklessTopicPartition2 = new TopicIdPartition(Uuid.randomUuid(), 0, "diskless2")
+    val controlPlane = mock(classOf[ControlPlane])
+    when(controlPlane.advanceCrossTierLogStartOffset(anyList())).thenAnswer { invocation =>
+      val requests = invocation.getArgument[util.List[AdvanceCrossTierLogStartOffsetRequest]](0)
+      requests.asScala.map { request =>
+        if (request.topicId() == disklessTopicPartition.topicId()) AdvanceCrossTierLogStartOffsetResponse.success(50L)
+        else new AdvanceCrossTierLogStartOffsetResponse(Errors.OFFSET_OUT_OF_RANGE, AdvanceCrossTierLogStartOffsetResponse.NO_OFFSET)
+      }.asJava
+    }
+    val replicaManager = createReplicaManager(
+      List(disklessTopicPartition.topic(), disklessTopicPartition2.topic()),
+      controlPlane = Some(controlPlane),
+      topicIdMapping = Map(
+        disklessTopicPartition.topic() -> disklessTopicPartition.topicId(),
+        disklessTopicPartition2.topic() -> disklessTopicPartition2.topicId()),
+      disklessManagedReplicasEnabled = true,
+      disklessRemoteStorageConsolidationEnabled = true,
+      consolidatingDisklessTopics = Set(disklessTopicPartition.topic(), disklessTopicPartition2.topic()),
+    )
+    try {
+      Seq(disklessTopicPartition, disklessTopicPartition2).foreach { topicIdPartition =>
+        setupHybridLeaderPartition(replicaManager, topicIdPartition, localEndOffset = 200L)
+        when(replicaManager.inklessMetadataView().getClassicToDisklessStartOffset(topicIdPartition.topicPartition()))
+          .thenReturn(100L)
+      }
+
+      @volatile var responseData: Map[TopicPartition, DeleteRecordsResponseData.DeleteRecordsPartitionResult] = Map.empty
+      replicaManager.deleteRecords(
+        timeout = 0L,
+        offsetPerPartition = Map(
+          disklessTopicPartition.topicPartition() -> 50L,
+          disklessTopicPartition2.topicPartition() -> 60L),
+        responseCallback = response => responseData = response,
+      )
+
+      waitUntilTrue(() => responseData.nonEmpty, "Delete records response was not completed")
+      assertEquals(Errors.NONE.code, responseData(disklessTopicPartition.topicPartition()).errorCode)
+      assertEquals(50L, responseData(disklessTopicPartition.topicPartition()).lowWatermark)
+      assertEquals(Errors.UNKNOWN_SERVER_ERROR.code, responseData(disklessTopicPartition2.topicPartition()).errorCode)
+      assertEquals(DeleteRecordsResponse.INVALID_LOW_WATERMARK, responseData(disklessTopicPartition2.topicPartition()).lowWatermark)
+      verify(controlPlane).advanceCrossTierLogStartOffset(anyList())
+    } finally {
+      replicaManager.shutdown(checkpointHW = false)
+    }
+  }
+
+  @Test
+  def testDeleteRecordsConsolidatingFailsWithUnknownTopicWhenTopicIdIsUnresolved(): Unit = {
+    val controlPlane = mock(classOf[ControlPlane])
+    val replicaManager = createReplicaManager(
+      List(disklessTopicPartition.topic()),
+      controlPlane = Some(controlPlane),
+      disklessManagedReplicasEnabled = true,
+      disklessRemoteStorageConsolidationEnabled = true,
+      consolidatingDisklessTopics = Set(disklessTopicPartition.topic()),
+    )
+    try {
+      setupHybridLeaderPartition(replicaManager, disklessTopicPartition, localEndOffset = 200L)
+      when(replicaManager.inklessMetadataView().getClassicToDisklessStartOffset(disklessTopicPartition.topicPartition()))
+        .thenReturn(100L)
+
+      @volatile var responseData: Map[TopicPartition, DeleteRecordsResponseData.DeleteRecordsPartitionResult] = Map.empty
+      replicaManager.deleteRecords(
+        timeout = 0L,
+        offsetPerPartition = Map(disklessTopicPartition.topicPartition() -> 50L),
+        responseCallback = response => responseData = response,
+      )
+
+      waitUntilTrue(() => responseData.nonEmpty, "Delete records response was not completed")
+      assertEquals(Errors.UNKNOWN_TOPIC_OR_PARTITION.code, responseData(disklessTopicPartition.topicPartition()).errorCode)
+      assertEquals(DeleteRecordsResponse.INVALID_LOW_WATERMARK, responseData(disklessTopicPartition.topicPartition()).lowWatermark)
+      verify(controlPlane, never()).advanceCrossTierLogStartOffset(anyList())
+    } finally {
+      replicaManager.shutdown(checkpointHW = false)
+    }
+  }
+
+  @Test
+  def testCrossTierDeleteRecordsSkipsAdvanceWhenHighWatermarkIsUnknown(): Unit = {
+    val topicPartition = disklessTopicPartition.topicPartition()
+    val controlPlane = mock(classOf[ControlPlane])
+    val sharedState = mock(classOf[SharedState])
+    when(sharedState.controlPlane()).thenReturn(controlPlane)
+    val metadataView = mock(classOf[InklessMetadataView])
+    when(metadataView.isConsolidatingDisklessTopic(topicPartition.topic())).thenReturn(true)
+    when(metadataView.getTopicId(topicPartition.topic())).thenReturn(disklessTopicPartition.topicId())
+    val result = new DeleteRecordsResponseData.DeleteRecordsPartitionResult()
+      .setPartitionIndex(topicPartition.partition())
+      .setErrorCode(Errors.NONE.code)
+      .setLowWatermark(UnifiedLog.UNKNOWN_OFFSET)
+
+    val replacements = CrossTierDeleteRecords.advance(sharedState, metadataView,
+      Map(topicPartition -> result), Map(topicPartition -> DeleteRecordsRequest.HIGH_WATERMARK))
+
+    assertTrue(replacements.isEmpty)
+    verify(controlPlane, never()).advanceCrossTierLogStartOffset(anyList())
   }
 
   @Test
@@ -4841,8 +5023,17 @@ class ReplicaManagerInklessTest {
     }
   }
 
-  @Test
-  def testFetchConsolidatingDisklessWithNoLocalLogUsesDisklessDespiteFetchBelowClassicStart(): Unit = {
+  // Without a local log, diskless holds only the offsets from the seal. A consumer fetch below the seal
+  // must retry, because the control plane gives the batch at the seal before the first prune.
+  @ParameterizedTest
+  @CsvSource(Array(
+    "-1, 50, OFFSET_NOT_AVAILABLE, false",
+    "-1, 100, NONE, true",
+    "2, 50, NONE, false"))
+  def testFetchConsolidatingWithNoLocalLogDefersConsumerFetchBelowSeal(replicaId: Int,
+                                                                        fetchOffset: Long,
+                                                                        expectedError: Errors,
+                                                                        readsDiskless: Boolean): Unit = {
     val disklessResponse = Map(disklessTopicPartition ->
       new FetchPartitionData(
         Errors.NONE,
@@ -4875,24 +5066,68 @@ class ReplicaManagerInklessTest {
       stubConsolidatingPartitionWithoutLocalLog(replicaManager)
 
       val fetchParams = new FetchParams(
-        -1, -1L,
-        0L, 1, 1024, FetchIsolation.HIGH_WATERMARK, Optional.empty()
+        replicaId, -1L,
+        0L, 1, 1024,
+        if (replicaId >= 0) FetchIsolation.LOG_END else FetchIsolation.HIGH_WATERMARK, Optional.empty()
       )
       val fetchInfos = Seq(
-        disklessTopicPartition -> new PartitionData(disklessTopicPartition.topicId(), 50L, 0L, 1024, Optional.empty())
+        disklessTopicPartition -> new PartitionData(disklessTopicPartition.topicId(), fetchOffset, 0L, 1024, Optional.empty())
       )
 
       @volatile var responseData: Map[TopicIdPartition, FetchPartitionData] = null
       val responseCallback = (response: Seq[(TopicIdPartition, FetchPartitionData)]) => {
         responseData = response.toMap
       }
+      val deferredBefore = yammerMeterCount("ConsolidationDeferredPrefixFetchRate")
       replicaManager.fetchMessages(fetchParams, fetchInfos, QuotaFactory.UNBOUNDED_QUOTA, responseCallback)
 
       waitForFetchResponse(responseData)
       assertEquals(1, responseData.size)
-      assertEquals(Errors.NONE, responseData(disklessTopicPartition).error)
+      assertEquals(expectedError, responseData(disklessTopicPartition).error)
       verify(replicaManager, never()).readFromLog(any(), any(), any(), any())
-      verify(fetchHandlerCtor.constructed().get(0), times(1)).handle(any(), any())
+      verify(fetchHandlerCtor.constructed().get(0), times(if (readsDiskless) 1 else 0)).handle(any(), any())
+      val deferred = if (expectedError == Errors.OFFSET_NOT_AVAILABLE) 1L else 0L
+      assertEquals(deferredBefore + deferred, yammerMeterCount("ConsolidationDeferredPrefixFetchRate"))
+      if (replicaId >= 0) {
+        assertEquals(100L, responseData(disklessTopicPartition).highWatermark)
+        assertEquals(0, responseData(disklessTopicPartition).records.sizeInBytes)
+      }
+    } finally {
+      replicaManager.shutdown(checkpointHW = false)
+      fetchHandlerCtor.close()
+    }
+  }
+
+  // The offset is deleted, so the consumer must reset. A retry does not help.
+  @Test
+  def testFetchConsolidatingWithNoLocalLogBelowCrossTierEarliestStaysOutOfRange(): Unit = {
+    val fetchHandlerCtor = mockFetchHandler(Map.empty)
+    val replicaManager = spy(createReplicaManager(
+      List(disklessTopicPartition.topic()),
+      disklessManagedReplicasEnabled = true,
+      disklessRemoteStorageConsolidationEnabled = true,
+      consolidatingDisklessTopics = Set(disklessTopicPartition.topic()),
+    ))
+    try {
+      when(replicaManager.inklessMetadataView().getClassicToDisklessStartOffset(disklessTopicPartition.topicPartition()))
+        .thenReturn(100L)
+      stubConsolidatingPartitionWithoutLocalLog(replicaManager)
+      doReturn(OptionalLong.of(30L)).when(replicaManager).crossTierEarliestOffset(disklessTopicPartition.topicPartition())
+
+      val fetchParams = new FetchParams(-1, -1L, 0L, 1, 1024, FetchIsolation.HIGH_WATERMARK, Optional.empty())
+      val fetchInfos = Seq(
+        disklessTopicPartition -> new PartitionData(disklessTopicPartition.topicId(), 10L, 0L, 1024, Optional.empty())
+      )
+
+      @volatile var responseData: Map[TopicIdPartition, FetchPartitionData] = null
+      val deferredBefore = yammerMeterCount("ConsolidationDeferredPrefixFetchRate")
+      replicaManager.fetchMessages(fetchParams, fetchInfos, QuotaFactory.UNBOUNDED_QUOTA,
+        response => responseData = response.toMap)
+
+      waitForFetchResponse(responseData)
+      assertEquals(Errors.OFFSET_OUT_OF_RANGE, responseData(disklessTopicPartition).error)
+      assertEquals(deferredBefore, yammerMeterCount("ConsolidationDeferredPrefixFetchRate"))
+      verify(fetchHandlerCtor.constructed().get(0), never()).handle(any(), any())
     } finally {
       replicaManager.shutdown(checkpointHW = false)
       fetchHandlerCtor.close()
@@ -6395,7 +6630,7 @@ class ReplicaManagerInklessTest {
 
     val taskFuture = new CompletableFuture[OffsetResultHolder.FileRecordsOrError]()
     when(jobMock.add(any[TopicPartition], any[ListOffsetsPartition])).thenReturn(taskFuture)
-    when(jobMock.cancelHandler()).thenReturn(CompletableFuture.completedFuture(null))
+    when(jobMock.newCancelHandle(any())).thenReturn(CompletableFuture.completedFuture(null))
 
     val fetchOffsetHandlerCtorInit: MockedConstruction.MockInitializer[FetchOffsetHandler] = {
       case (handlerMock, _) =>
@@ -6513,7 +6748,7 @@ class ReplicaManagerInklessTest {
     val jobMock = Mockito.mock(classOf[FetchOffsetHandler.Job])
     when(jobMock.mustHandle(any())).thenReturn(true)
     when(jobMock.add(any(), any())).thenReturn(CompletableFuture.completedFuture(successResult))
-    when(jobMock.cancelHandler()).thenReturn(new CompletableFuture[Void]())
+    when(jobMock.newCancelHandle(any())).thenAnswer(_ => new CompletableFuture[Void]())
     doNothing().when(jobMock).start()
 
     val fetchOffsetHandlerCtorInit: MockedConstruction.MockInitializer[FetchOffsetHandler] = {
@@ -6559,6 +6794,74 @@ class ReplicaManagerInklessTest {
     }
   }
 
+  // The job of a multi-topic request waits in the queue while the controller deletes one of its topics.
+  @Test
+  def testFetchOffsetDeletedTopicKeepsLookupOfOtherTopic(): Unit = {
+    val deleted = new TopicIdPartition(Uuid.randomUuid(), 0, "deleted")
+    val live = new TopicIdPartition(Uuid.randomUuid(), 0, "live")
+
+    val metadataView = Mockito.mock(classOf[MetadataView])
+    when(metadataView.isDisklessTopic(any())).thenReturn(true)
+    when(metadataView.getTopicId(deleted.topic)).thenReturn(deleted.topicId)
+    when(metadataView.getTopicId(live.topic)).thenReturn(live.topicId)
+    val controlPlane = Mockito.mock(classOf[ControlPlane])
+    when(controlPlane.listOffsets(any())).thenAnswer { invocation =>
+      invocation.getArgument[util.List[CpListOffsetsRequest]](0).asScala.map { request =>
+        if (request.topicIdPartition == deleted) CpListOffsetsResponse.unknownTopicOrPartition(deleted)
+        else CpListOffsetsResponse.success(live, RecordBatch.NO_TIMESTAMP, 42L)
+      }.asJava
+    }
+    @volatile var queuedTask: FutureTask[Void] = null
+    val executor = Mockito.mock(classOf[ExecutorService])
+    when(executor.submit(any[Runnable]())).thenAnswer { invocation =>
+      queuedTask = new FutureTask[Void](invocation.getArgument[Runnable](0), null)
+      queuedTask
+    }
+    val job = new FetchOffsetHandler.Job(metadataView, controlPlane, Mockito.mock(classOf[CrossTierLogStartCache]),
+      executor, Time.SYSTEM, Mockito.mock(classOf[InklessFetchOffsetMetrics]))
+
+    val fetchOffsetHandlerCtorInit: MockedConstruction.MockInitializer[FetchOffsetHandler] = {
+      case (handlerMock, _) =>
+        when(handlerMock.createJob()).thenReturn(job)
+    }
+    val fetchOffsetHandlerCtor = mockConstruction(classOf[FetchOffsetHandler], fetchOffsetHandlerCtorInit)
+
+    val replicaManager = try {
+      spy(createReplicaManager(List(deleted.topic, live.topic)))
+    } finally {
+      fetchOffsetHandlerCtor.close()
+    }
+
+    try {
+      def latest(tp: TopicIdPartition) = new ListOffsetsTopic().setName(tp.topic)
+        .setPartitions(util.List.of(new ListOffsetsPartition().setPartitionIndex(tp.partition)
+          .setTimestamp(ListOffsetsRequest.LATEST_TIMESTAMP).setCurrentLeaderEpoch(0)))
+
+      @volatile var responseTopics: util.Collection[ListOffsetsTopicResponse] = null
+      replicaManager.fetchOffset(Seq(latest(deleted), latest(live)), Set.empty, IsolationLevel.READ_UNCOMMITTED,
+        ListOffsetsRequest.CONSUMER_REPLICA_ID, "client", 0, 7.toShort,
+        (e, p) => new ListOffsetsPartitionResponse().setPartitionIndex(p.partitionIndex).setErrorCode(e.code),
+        (r: util.Collection[ListOffsetsTopicResponse]) => responseTopics = r)
+      assertNull(responseTopics)
+      assertNotNull(queuedTask)
+
+      when(replicaManager.inklessMetadataView().isDisklessTopic(deleted.topic)).thenReturn(false)
+      doThrow(new UnknownTopicOrPartitionException("deleted"))
+        .when(replicaManager).getPartitionOrException(deleted.topicPartition)
+      replicaManager.delayedRemoteListOffsetsPurgatory.checkAndComplete(new TopicPartitionOperationKey(deleted.topicPartition))
+
+      queuedTask.run()
+
+      assertNotNull(responseTopics)
+      val byTopic = responseTopics.asScala.map(t => t.name -> t.partitions.get(0)).toMap
+      assertEquals(Errors.UNKNOWN_TOPIC_OR_PARTITION.code, byTopic(deleted.topic).errorCode)
+      assertEquals(Errors.NONE.code, byTopic(live.topic).errorCode)
+      assertEquals(42L, byTopic(live.topic).offset)
+    } finally {
+      replicaManager.shutdown(checkpointHW = false)
+    }
+  }
+
   // A consumer that takes its position and epoch from ListOffsets validates them with OffsetsForLeaderEpoch at the
   // next leader epoch change. The control plane answers with the placeholder epoch 0, a classic epoch.
   @Test
@@ -6569,7 +6872,7 @@ class ReplicaManagerInklessTest {
     val jobMock = Mockito.mock(classOf[FetchOffsetHandler.Job])
     when(jobMock.mustHandle(any())).thenReturn(true)
     when(jobMock.add(any(), any())).thenReturn(CompletableFuture.completedFuture(disklessResult))
-    when(jobMock.cancelHandler()).thenReturn(new CompletableFuture[Void]())
+    when(jobMock.newCancelHandle(any())).thenAnswer(_ => new CompletableFuture[Void]())
     doNothing().when(jobMock).start()
 
     val fetchOffsetHandlerCtorInit: MockedConstruction.MockInitializer[FetchOffsetHandler] = {
@@ -6690,7 +6993,7 @@ class ReplicaManagerInklessTest {
     val jobMock = Mockito.mock(classOf[FetchOffsetHandler.Job])
     when(jobMock.mustHandle(any())).thenReturn(true)
     when(jobMock.add(any(), any())).thenReturn(CompletableFuture.completedFuture(successResult))
-    when(jobMock.cancelHandler()).thenReturn(new CompletableFuture[Void]())
+    when(jobMock.newCancelHandle(any())).thenAnswer(_ => new CompletableFuture[Void]())
     doNothing().when(jobMock).start()
 
     val fetchOffsetHandlerCtorInit: MockedConstruction.MockInitializer[FetchOffsetHandler] = {
@@ -6745,7 +7048,7 @@ class ReplicaManagerInklessTest {
     val jobMock = Mockito.mock(classOf[FetchOffsetHandler.Job])
     when(jobMock.mustHandle(any())).thenReturn(true)
     when(jobMock.add(any(), any())).thenReturn(CompletableFuture.completedFuture(successResult))
-    when(jobMock.cancelHandler()).thenReturn(new CompletableFuture[Void]())
+    when(jobMock.newCancelHandle(any())).thenAnswer(_ => new CompletableFuture[Void]())
     doNothing().when(jobMock).start()
 
     val fetchOffsetHandlerCtorInit: MockedConstruction.MockInitializer[FetchOffsetHandler] = {
@@ -7029,7 +7332,7 @@ class ReplicaManagerInklessTest {
     val jobMock = Mockito.mock(classOf[FetchOffsetHandler.Job])
     when(jobMock.mustHandle(any())).thenReturn(true)
     when(jobMock.add(any(), any())).thenReturn(CompletableFuture.completedFuture(disklessSuccess))
-    when(jobMock.cancelHandler()).thenReturn(new CompletableFuture[Void]())
+    when(jobMock.newCancelHandle(any())).thenAnswer(_ => new CompletableFuture[Void]())
     doNothing().when(jobMock).start()
 
     val fetchOffsetHandlerCtorInit: MockedConstruction.MockInitializer[FetchOffsetHandler] = {
@@ -7163,7 +7466,7 @@ class ReplicaManagerInklessTest {
     val batchJobMock = Mockito.mock(classOf[FetchOffsetHandler.Job])
     when(batchJobMock.mustHandle(any())).thenReturn(true)
     when(batchJobMock.add(any(), any())).thenReturn(CompletableFuture.completedFuture(disklessSuccess))
-    when(batchJobMock.cancelHandler()).thenReturn(new CompletableFuture[Void]())
+    when(batchJobMock.newCancelHandle(any())).thenAnswer(_ => new CompletableFuture[Void]())
     doNothing().when(batchJobMock).start()
 
     val fetchOffsetHandlerCtorInit: MockedConstruction.MockInitializer[FetchOffsetHandler] = {
@@ -7246,7 +7549,7 @@ class ReplicaManagerInklessTest {
     // Fallback job created on demand once the async classic future completes empty.
     val fallbackJobMock = Mockito.mock(classOf[FetchOffsetHandler.Job])
     when(fallbackJobMock.add(any(), any())).thenReturn(CompletableFuture.completedFuture(disklessSuccess))
-    when(fallbackJobMock.cancelHandler()).thenReturn(new CompletableFuture[Void]())
+    when(fallbackJobMock.newCancelHandle(any())).thenAnswer(_ => new CompletableFuture[Void]())
     doNothing().when(fallbackJobMock).start()
 
     val fetchOffsetHandlerCtorInit: MockedConstruction.MockInitializer[FetchOffsetHandler] = {
@@ -7404,7 +7707,7 @@ class ReplicaManagerInklessTest {
     val jobMock = Mockito.mock(classOf[FetchOffsetHandler.Job])
     when(jobMock.mustHandle(any())).thenReturn(true)
     when(jobMock.add(any(), any())).thenReturn(CompletableFuture.completedFuture(emptyDisklessResult))
-    when(jobMock.cancelHandler()).thenReturn(new CompletableFuture[Void]())
+    when(jobMock.newCancelHandle(any())).thenAnswer(_ => new CompletableFuture[Void]())
     doNothing().when(jobMock).start()
 
     val fetchOffsetHandlerCtorInit: MockedConstruction.MockInitializer[FetchOffsetHandler] = {
@@ -7471,7 +7774,7 @@ class ReplicaManagerInklessTest {
     val jobMock = Mockito.mock(classOf[FetchOffsetHandler.Job])
     when(jobMock.mustHandle(any())).thenReturn(true)
     when(jobMock.add(any(), any())).thenReturn(CompletableFuture.completedFuture(emptyDisklessResult))
-    when(jobMock.cancelHandler()).thenReturn(new CompletableFuture[Void]())
+    when(jobMock.newCancelHandle(any())).thenAnswer(_ => new CompletableFuture[Void]())
     doNothing().when(jobMock).start()
 
     val fetchOffsetHandlerCtorInit: MockedConstruction.MockInitializer[FetchOffsetHandler] = {
@@ -7548,7 +7851,7 @@ class ReplicaManagerInklessTest {
     val jobMock = Mockito.mock(classOf[FetchOffsetHandler.Job])
     when(jobMock.mustHandle(any())).thenReturn(true)
     when(jobMock.add(any(), any())).thenReturn(CompletableFuture.completedFuture(emptyDisklessResult))
-    when(jobMock.cancelHandler()).thenReturn(new CompletableFuture[Void]())
+    when(jobMock.newCancelHandle(any())).thenAnswer(_ => new CompletableFuture[Void]())
     doNothing().when(jobMock).start()
 
     val fetchOffsetHandlerCtorInit: MockedConstruction.MockInitializer[FetchOffsetHandler] = {
@@ -7618,7 +7921,7 @@ class ReplicaManagerInklessTest {
     val jobMock = Mockito.mock(classOf[FetchOffsetHandler.Job])
     when(jobMock.mustHandle(any())).thenReturn(true)
     when(jobMock.add(any(), any())).thenReturn(CompletableFuture.completedFuture(emptyDisklessResult))
-    when(jobMock.cancelHandler()).thenReturn(new CompletableFuture[Void]())
+    when(jobMock.newCancelHandle(any())).thenAnswer(_ => new CompletableFuture[Void]())
     doNothing().when(jobMock).start()
 
     val fetchOffsetHandlerCtorInit: MockedConstruction.MockInitializer[FetchOffsetHandler] = {
@@ -7693,7 +7996,7 @@ class ReplicaManagerInklessTest {
     val batchJobMock = Mockito.mock(classOf[FetchOffsetHandler.Job])
     when(batchJobMock.mustHandle(any())).thenReturn(true)
     when(batchJobMock.add(any(), any())).thenReturn(CompletableFuture.completedFuture(disklessSuccess))
-    when(batchJobMock.cancelHandler()).thenReturn(new CompletableFuture[Void]())
+    when(batchJobMock.newCancelHandle(any())).thenAnswer(_ => new CompletableFuture[Void]())
     doNothing().when(batchJobMock).start()
 
     val fetchOffsetHandlerCtorInit: MockedConstruction.MockInitializer[FetchOffsetHandler] = {
@@ -13016,6 +13319,39 @@ class ReplicaManagerInklessTest {
       val results = fetchPrefix(replicaManager, consumerParams, prefixFetch(prefixTp0, 250L))
       assertEquals(Seq(Errors.OFFSET_NOT_AVAILABLE), prefixErrors(results))
       assertEquals(deferredBefore + 1L, yammerMeterCount(prefixRateMeter))
+    }
+  }
+
+  // Before the first prune, the control plane answers a fetch below the seal with the batch at the seal.
+  @ParameterizedTest
+  @CsvSource(Array(
+    "-1, 250, 500, 500, true, OFFSET_NOT_AVAILABLE",
+    "-1, 250, 250, 500, true, NONE",
+    "-1, 600, 600, 500, true, NONE",
+    "2, 250, 500, 500, true, NONE",
+    "-1, 250, 500, 500, false, NONE",
+    "-1, 250, 500, -1, true, NONE"))
+  def testDisklessConsumerFetchBelowSealThatSkipsClassicPrefixIsNotAvailable(replicaId: Int,
+                                                                              fetchOffset: Long,
+                                                                              batchBaseOffset: Long,
+                                                                              seal: Long,
+                                                                              deferPrefixReads: Boolean,
+                                                                              expectedError: Errors): Unit = {
+    val records = TestUtils.records(Seq(new SimpleRecord("value".getBytes)), baseOffset = batchBaseOffset)
+    withPrefixFixture(Map(prefixTp0 -> disklessFetchResponse(records))) { replicaManager =>
+      when(replicaManager.inklessMetadataView().getClassicToDisklessStartOffset(prefixTp0.topicPartition())).thenReturn(seal)
+      val params = if (replicaId >= 0) followerParams(replicaId) else consumerParams
+      val deferredBefore = yammerMeterCount(prefixRateMeter)
+      val data = replicaManager.fetchDisklessMessages(
+        params, Seq(prefixFetch(prefixTp0, fetchOffset)), deferPrefixReads).get().head._2
+      assertEquals(expectedError, data.error)
+      if (expectedError == Errors.OFFSET_NOT_AVAILABLE) {
+        assertEquals(0, data.records.sizeInBytes)
+        assertEquals(deferredBefore + 1L, yammerMeterCount(prefixRateMeter))
+      } else {
+        assertEquals(records.sizeInBytes, data.records.sizeInBytes)
+        assertEquals(deferredBefore, yammerMeterCount(prefixRateMeter))
+      }
     }
   }
 

@@ -67,7 +67,7 @@ class DisklessFetchOffsetRouterTest {
     val m = mock(classOf[FetchOffsetHandler.Job])
     when(m.add(any(), any())).thenAnswer(_ => disklessTaskFuture)
     when(m.addWalStart(any())).thenAnswer(_ => walStartFuture)
-    when(m.cancelHandler()).thenReturn(new CompletableFuture[Void]())
+    when(m.newCancelHandle(any())).thenAnswer(_ => new CompletableFuture[Void]())
     m
   }
 
@@ -456,7 +456,7 @@ class DisklessFetchOffsetRouterTest {
     def newFreshJob(): FetchOffsetHandler.Job = {
       val m = mock(classOf[FetchOffsetHandler.Job])
       when(m.add(any(), any())).thenReturn(CompletableFuture.completedFuture(emptyResult))
-      when(m.cancelHandler()).thenReturn(new CompletableFuture[Void]())
+      when(m.newCancelHandle(any())).thenAnswer(_ => new CompletableFuture[Void]())
       freshJobs += m
       m
     }
@@ -626,7 +626,7 @@ class DisklessFetchOffsetRouterTest {
       val jobForBroker = {
         val m = mock(classOf[FetchOffsetHandler.Job])
         when(m.add(any(), any())).thenAnswer(_ => fresh)
-        when(m.cancelHandler()).thenReturn(new CompletableFuture[Void]())
+        when(m.newCancelHandle(any())).thenAnswer(_ => new CompletableFuture[Void]())
         m
       }
       val status = new DisklessFetchOffsetRouter(
@@ -938,7 +938,7 @@ class DisklessFetchOffsetRouterTest {
     val fresh = mock(classOf[FetchOffsetHandler.Job])
     when(fresh.add(any(), any())).thenReturn(CompletableFuture.completedFuture(offsetResult(offset = 800L, timestamp = 10800L)))
     when(fresh.addWalStart(any())).thenReturn(CompletableFuture.completedFuture(offsetResult(offset = 800L)))
-    when(fresh.cancelHandler()).thenReturn(new CompletableFuture[Void]())
+    when(fresh.newCancelHandle(any())).thenAnswer(_ => new CompletableFuture[Void]())
     val classicFuture = new CompletableFuture[FileRecordsOrError]()
     val asyncClassic = ListOffsetsPartitionStatus.builder().futureHolderOpt(Optional.of(
       new AsyncOffsetReadFutureHolder[FileRecordsOrError](new CompletableFuture[Void](), classicFuture))).build()
