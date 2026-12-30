@@ -20,8 +20,11 @@ package io.aiven.inkless.control_plane.postgres;
 import org.apache.kafka.common.utils.Time;
 
 import org.jooq.DSLContext;
+import org.jooq.Record2;
+import org.jooq.Select;
 import org.jooq.SelectLimitStep;
 import org.jooq.generated.enums.FileStateT;
+import org.jooq.impl.DSL;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -61,24 +64,32 @@ public class FindFilesToDeleteJob implements Callable<List<FileToDelete>> {
     }
 
     private List<FileToDelete> runOnce() {
-        // No ORDER BY: correctness does not need one, since every returned row is actionable and any
-        // prefix makes progress. The scan is bounded by files_by_marked_for_deletion_deleting_idx, which
-        // covers the grace-period predicate and lets Postgres stop once `limit` rows are found. Walking
-        // that index also makes the prefix oldest-first in practice -- a property of the plan, not a
-        // guarantee of the contract -- so files whose deletion is never confirmed are the ones re-served.
-        final SelectLimitStep<?> select = jooqCtx.select(
-                FILES.FILE_ID,
-                FILES.OBJECT_KEY,
-                FILES.MARKED_FOR_DELETION_AT
-            ).from(FILES)
-            .where(FILES.STATE.eq(FileStateT.deleting))
-            .and(FILES.MARKED_FOR_DELETION_AT.lessThan(markedBefore));
-        // limit(0) in jOOQ means "no rows", so unbounded must skip the clause entirely.
-        final var fetchResult = (limit > 0 ? select.limit(limit) : select).fetchStream();
-        return fetchResult.map(r -> new FileToDelete(
+        return buildQuery().fetchStream()
+            .map(r -> new FileToDelete(
                 r.get(FILES.OBJECT_KEY),
                 r.get(FILES.MARKED_FOR_DELETION_AT)
             ))
             .toList();
+    }
+
+    // Visible for testing so EXPLAIN checks validate the exact query this job executes.
+    Select<Record2<String, Instant>> buildQuery() {
+        // No ORDER BY: correctness doesn't need one, because every returned row is eligible and
+        // any prefix makes progress. `files_by_marked_for_deletion_deleting_idx` covers the
+        // grace-period predicate and lets PostgreSQL stop once it reaches `limit` rows. Walking
+        // that index returns the oldest rows first in practice (a plan artifact rather than a
+        // contract guarantee), so files that never finish deleting keep getting re-served.
+        // Inline the constant state predicate so PostgreSQL parses `'deleting'::file_state_t` as a
+        // constant and matches `WHERE state = 'deleting'` on every plan. When jOOQ binds an enum
+        // parameter, pgjdbc sends it as `varchar` through `CoerceViaIO` (`STABLE`), which blocks
+        // partial-index matching on both custom and generic prepared plans.
+        final SelectLimitStep<Record2<String, Instant>> select = jooqCtx.select(
+                FILES.OBJECT_KEY,
+                FILES.MARKED_FOR_DELETION_AT
+            ).from(FILES)
+            .where(FILES.STATE.eq(DSL.inline(FileStateT.deleting)))
+            .and(FILES.MARKED_FOR_DELETION_AT.lessThan(markedBefore));
+        // limit(0) in jOOQ means "no rows", so unbounded must skip the clause entirely.
+        return limit > 0 ? select.limit(limit) : select;
     }
 }

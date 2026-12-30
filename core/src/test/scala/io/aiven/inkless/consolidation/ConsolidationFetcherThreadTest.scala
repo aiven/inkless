@@ -26,7 +26,7 @@ import kafka.utils.TestUtils
 import org.apache.kafka.common.{TopicIdPartition, TopicPartition, Uuid}
 import org.apache.kafka.common.compress.Compression
 import org.apache.kafka.common.config.TopicConfig
-import org.apache.kafka.common.errors.RecordBatchTooLargeException
+import org.apache.kafka.common.errors.{KafkaStorageException, RecordBatchTooLargeException}
 import org.apache.kafka.common.message.FetchResponseData
 import org.apache.kafka.common.message.ListOffsetsRequestData.ListOffsetsPartition
 import org.apache.kafka.common.protocol.Errors
@@ -35,13 +35,15 @@ import org.apache.kafka.common.record.TimestampType
 import org.apache.kafka.common.record.internal.FileRecords.TimestampAndOffset
 import org.apache.kafka.common.record.internal.{BaseRecords, MemoryRecords, SimpleRecord}
 import org.apache.kafka.metadata.PartitionRegistration
-import org.apache.kafka.server.LeaderEndPoint
+import org.apache.kafka.server.{LeaderEndPoint, ReplicaFetch, ResultWithPartitions}
+import org.apache.kafka.server.config.ReplicationConfigs
 import org.apache.kafka.server.common.{MetadataVersion, OffsetAndEpoch}
 import org.apache.kafka.server.network.BrokerEndPoint
 import org.apache.kafka.server.metrics.KafkaYammerMetrics
 import org.apache.kafka.server.util.MockTime
 import org.apache.kafka.common.InvalidRecordException
-import org.apache.kafka.common.utils.Utils
+import org.apache.kafka.common.utils.{LogCaptureAppender, Utils}
+import scala.util.Using
 import org.apache.kafka.coordinator.transaction.TransactionLogConfig
 import org.apache.kafka.server.purgatory.DelayedOperationPurgatory
 import org.apache.kafka.server.storage.log.FetchPartitionData
@@ -221,6 +223,7 @@ class ConsolidationFetcherThreadTest {
 
     val appendInfo = mock(classOf[LogAppendInfo])
     when(appendInfo.validBytes).thenReturn(appendedValidBytes)
+    when(appendInfo.maxTimestamp()).thenReturn(org.apache.kafka.common.record.internal.RecordBatch.NO_TIMESTAMP)
     val partition = mock(classOf[Partition])
     when(partition.localLogOrException).thenReturn(log)
     when(partition.appendRecordsToFollowerOrFutureReplica(any[MemoryRecords], any[Boolean], any[Int]))
@@ -1232,6 +1235,310 @@ class ConsolidationFetcherThreadTest {
     assertEquals(0L, findGaugeValue("ConsolidationRemotePrefixUnknown", topicPartition))
     metrics.setRemotePrefixUnknown(topicPartition, unknown = true, first)
     assertEquals(0L, findGaugeValue("ConsolidationRemotePrefixUnknown", topicPartition))
+  }
+
+  @Test
+  def testNeverFetchesFromLastTieredOffsetEvenWhenEnabled(): Unit = {
+    val props = TestUtils.createBrokerConfig(nodeId = 1)
+    props.put(ReplicationConfigs.FOLLOWER_FETCH_LAST_TIERED_OFFSET_ENABLE_CONFIG, "true")
+    val config = KafkaConfig.fromProps(props)
+    val leader = mock(classOf[LeaderEndPoint])
+    when(leader.brokerEndPoint()).thenReturn(new BrokerEndPoint(0, "localhost", 9092))
+    val log = mock(classOf[UnifiedLog])
+    when(log.config).thenReturn(LogConfig.fromProps(config.extractLogConfigMap, new Properties()))
+    when(log.remoteLogEnabled()).thenReturn(true)
+    val replicaManager = mockReplicaManager(mock(classOf[Partition]))
+    when(replicaManager.localLog(topicPartition)).thenReturn(Some(log))
+
+    val thread = new ConsolidationFetcherThread("consolidation-fetcher-test", leader, config, failedPartitions,
+      replicaManager, QuotaFactory.UNBOUNDED_QUOTA, "[ConsolidationFetcherTest] ")
+
+    assertFalse(thread.shouldFetchFromLastTieredOffset(topicPartition, leaderEndOffset = 100L, replicaEndOffset = 0L))
+  }
+
+  @Test
+  def testKafkaStorageErrorInFetchResponseLogsWarnWithoutKafkaStorageException(): Unit = {
+    val props = TestUtils.createBrokerConfig(nodeId = 1)
+    val config = KafkaConfig.fromProps(props)
+    val leader = mock(classOf[LeaderEndPoint])
+    when(leader.brokerEndPoint()).thenReturn(new BrokerEndPoint(0, "localhost", 9092))
+    when(leader.isTruncationOnFetchSupported).thenReturn(true)
+    val partition = mock(classOf[Partition])
+    val log = mock(classOf[UnifiedLog])
+    when(log.latestEpoch).thenReturn(Optional.of(Int.box(0)))
+    when(partition.localLogOrException).thenReturn(log)
+    val replicaManager = mockReplicaManager(partition)
+    when(replicaManager.getPartitionOrException(any[TopicPartition]())).thenReturn(partition)
+    when(replicaManager.localLogOrException(any())).thenReturn(log)
+
+    val thread = new ConsolidationFetcherThread("consolidation-fetcher-test", leader, config, failedPartitions,
+      replicaManager, QuotaFactory.UNBOUNDED_QUOTA, "[ConsolidationFetcherTest] ")
+
+    val tp1 = new TopicPartition("test-topic", 0)
+    val tp2 = new TopicPartition("test-topic", 1)
+
+    val fetchMap = new util.LinkedHashMap[TopicPartition, FetchRequest.PartitionData]()
+    val respMap = new util.HashMap[TopicPartition, FetchResponseData.PartitionData]()
+    Seq(tp1, tp2).foreach { tp =>
+      thread.addPartitions(Map(tp -> InitialFetchState(Some(Uuid.randomUuid()), new BrokerEndPoint(0, "localhost", 9092), 0, 0L)))
+      fetchMap.put(tp, new FetchRequest.PartitionData(Uuid.ZERO_UUID, 0L, 0L, 1024, Optional.of(0)))
+      respMap.put(tp, new FetchResponseData.PartitionData()
+        .setPartitionIndex(tp.partition())
+        .setErrorCode(Errors.KAFKA_STORAGE_ERROR.code()))
+    }
+    val fetchBuilder = FetchRequest.Builder.forReplica(12, 1, 0L, 0, 0, fetchMap)
+    when(leader.buildFetch(any())).thenReturn(
+      new ResultWithPartitions(Optional.of(new ReplicaFetch(fetchMap, fetchBuilder)), util.Set.of[TopicPartition]())
+    )
+    when(leader.fetch(any())).thenReturn(respMap)
+
+    Using.resource(LogCaptureAppender.createAndRegister(classOf[ConsolidationFetcherThread])) { appender =>
+      thread.doWork()
+
+      val events = appender.getEvents.asScala
+      assertTrue(events.forall(_.getLevel != "ERROR"), s"Unexpected ERROR events: ${events.map(_.getMessage)}")
+      assertTrue(events.forall(e => !e.getMessage.contains("KafkaStorageException") &&
+        !e.getThrowableClassName.orElse("").contains("KafkaStorageException")),
+        s"Unexpected KafkaStorageException in events: ${events.map(e => (e.getMessage, e.getThrowableClassName))}")
+      val warnEvents = events.filter(_.getLevel == "WARN")
+      assertEquals(2, warnEvents.size, s"Expected 2 WARN events, got: ${warnEvents.map(_.getMessage)}")
+      assertTrue(warnEvents.forall(_.getMessage.contains("KAFKA_STORAGE_ERROR")))
+      Seq(tp1, tp2).foreach { tp =>
+        assertFalse(failedPartitions.contains(tp), s"Expected $tp to stay retriable, not marked failed")
+      }
+      assertEquals(2, thread.partitionCount)
+    }
+  }
+
+  @Test
+  def testKafkaStorageErrorSuppressedDuringShutdownAndOtherErrorsStillLogError(): Unit = {
+    val props = TestUtils.createBrokerConfig(nodeId = 1)
+    val config = KafkaConfig.fromProps(props)
+    val leader = mock(classOf[LeaderEndPoint])
+    when(leader.brokerEndPoint()).thenReturn(new BrokerEndPoint(0, "localhost", 9092))
+    when(leader.isTruncationOnFetchSupported).thenReturn(true)
+    val partition = mock(classOf[Partition])
+    val log = mock(classOf[UnifiedLog])
+    when(log.latestEpoch).thenReturn(Optional.of(Int.box(0)))
+    when(partition.localLogOrException).thenReturn(log)
+    val replicaManager = mockReplicaManager(partition)
+    when(replicaManager.getPartitionOrException(any[TopicPartition]())).thenReturn(partition)
+    when(replicaManager.localLogOrException(any())).thenReturn(log)
+
+    val thread = new ConsolidationFetcherThread("consolidation-fetcher-test", leader, config, failedPartitions,
+      replicaManager, QuotaFactory.UNBOUNDED_QUOTA, "[ConsolidationFetcherTest] ")
+
+    val tp1 = new TopicPartition("test-topic", 0)
+    val tp2 = new TopicPartition("test-topic", 1)
+    thread.addPartitions(Map(
+      tp1 -> InitialFetchState(Some(Uuid.randomUuid()), new BrokerEndPoint(0, "localhost", 9092), 0, 0L),
+      tp2 -> InitialFetchState(Some(Uuid.randomUuid()), new BrokerEndPoint(0, "localhost", 9092), 0, 0L)
+    ))
+
+    // Initiate shutdown so `isRunning` is false. `KAFKA_STORAGE_ERROR` logs only at `DEBUG`.
+    thread.initiateShutdown()
+    val fetchMap = new util.LinkedHashMap[TopicPartition, FetchRequest.PartitionData]()
+    fetchMap.put(tp1, new FetchRequest.PartitionData(Uuid.ZERO_UUID, 0L, 0L, 1024, Optional.of(0)))
+    fetchMap.put(tp2, new FetchRequest.PartitionData(Uuid.ZERO_UUID, 0L, 0L, 1024, Optional.of(0)))
+    val respMap = new util.HashMap[TopicPartition, FetchResponseData.PartitionData]()
+    respMap.put(tp1, new FetchResponseData.PartitionData()
+      .setPartitionIndex(tp1.partition())
+      .setErrorCode(Errors.KAFKA_STORAGE_ERROR.code()))
+    respMap.put(tp2, new FetchResponseData.PartitionData()
+      .setPartitionIndex(tp2.partition())
+      .setErrorCode(Errors.UNKNOWN_SERVER_ERROR.code()))
+    val fetchBuilder = FetchRequest.Builder.forReplica(12, 1, 0L, 0, 0, fetchMap)
+    when(leader.buildFetch(any())).thenReturn(
+      new ResultWithPartitions(Optional.of(new ReplicaFetch(fetchMap, fetchBuilder)), util.Set.of[TopicPartition]())
+    )
+    when(leader.fetch(any())).thenReturn(respMap)
+
+    Using.resource(LogCaptureAppender.createAndRegister(classOf[ConsolidationFetcherThread])) { appender =>
+      thread.doWork()
+
+      val events = appender.getEvents.asScala
+      assertTrue(events.filter(_.getLevel == "WARN").isEmpty,
+        s"Expected no WARN during shutdown, got: ${events.filter(_.getLevel == "WARN").map(_.getMessage)}")
+      val errorEvents = events.filter(_.getLevel == "ERROR")
+      assertEquals(1, errorEvents.size, s"Expected 1 ERROR for UNKNOWN_SERVER_ERROR, got: ${errorEvents.map(_.getMessage)}")
+      assertTrue(errorEvents.head.getMessage.contains(tp2.toString))
+    }
+  }
+
+  @Test
+  def testLocalDiskKafkaStorageExceptionInProcessPartitionDataStillLogsErrorAndFailsPartition(): Unit = {
+    val props = TestUtils.createBrokerConfig(nodeId = 1)
+    val config = KafkaConfig.fromProps(props)
+    val leader = mock(classOf[LeaderEndPoint])
+    when(leader.brokerEndPoint()).thenReturn(new BrokerEndPoint(0, "localhost", 9092))
+    when(leader.isTruncationOnFetchSupported).thenReturn(true)
+    val partition = mock(classOf[Partition])
+    val log = mock(classOf[UnifiedLog])
+    when(log.latestEpoch).thenReturn(Optional.of(Int.box(0)))
+    when(partition.localLogOrException).thenReturn(log)
+    when(partition.appendRecordsToFollowerOrFutureReplica(any(), any(), any())).thenThrow(new KafkaStorageException("local disk I/O failure"))
+    val replicaManager = mockReplicaManager(partition)
+    when(replicaManager.getPartitionOrException(any[TopicPartition]())).thenReturn(partition)
+    when(replicaManager.localLogOrException(any())).thenReturn(log)
+    when(replicaManager.classicToDisklessStartOffset(any())).thenReturn(PartitionRegistration.NO_CLASSIC_TO_DISKLESS_START_OFFSET)
+    when(replicaManager.disklessLeaderEpoch(any())).thenReturn(PartitionRegistration.NO_DISKLESS_LEADER_EPOCH)
+
+    val thread = new ConsolidationFetcherThread("consolidation-fetcher-test", leader, config, failedPartitions,
+      replicaManager, QuotaFactory.UNBOUNDED_QUOTA, "[ConsolidationFetcherTest] ")
+
+    thread.addPartitions(Map(topicPartition -> InitialFetchState(Some(Uuid.randomUuid()), new BrokerEndPoint(0, "localhost", 9092), 0, 0L)))
+    val fetchMap = new util.LinkedHashMap[TopicPartition, FetchRequest.PartitionData]()
+    fetchMap.put(topicPartition, new FetchRequest.PartitionData(Uuid.ZERO_UUID, 0L, 0L, 1024, Optional.of(0)))
+    val records = MemoryRecords.withRecords(0L, Compression.NONE, new SimpleRecord("v".getBytes(StandardCharsets.UTF_8)))
+    val respMap = new util.HashMap[TopicPartition, FetchResponseData.PartitionData]()
+    respMap.put(topicPartition, new FetchResponseData.PartitionData()
+      .setPartitionIndex(topicPartition.partition())
+      .setErrorCode(Errors.NONE.code())
+      .setHighWatermark(1L)
+      .setRecords(records))
+    val fetchBuilder = FetchRequest.Builder.forReplica(12, 1, 0L, 0, 0, fetchMap)
+    when(leader.buildFetch(any())).thenReturn(
+      new ResultWithPartitions(Optional.of(new ReplicaFetch(fetchMap, fetchBuilder)), util.Set.of[TopicPartition]())
+    )
+    when(leader.fetch(any())).thenReturn(respMap)
+
+    Using.resource(LogCaptureAppender.createAndRegister(classOf[ConsolidationFetcherThread])) { appender =>
+      thread.doWork()
+
+      assertTrue(failedPartitions.contains(topicPartition), "Expected local-disk KafkaStorageException to mark partition failed")
+      val storageErrors = appender.getEvents.asScala.filter(e =>
+        e.getLevel == "ERROR" && e.getThrowableClassName.orElse("").contains("KafkaStorageException")
+      )
+      assertEquals(1, storageErrors.size, s"Expected 1 ERROR with KafkaStorageException, got: ${appender.getEvents.asScala.map(_.getMessage)}")
+    }
+  }
+
+  @Test
+  def testBrokerLevelLaggingCountGauges(): Unit = {
+    assertEquals(0L, findBrokerGaugeValue("ConsolidationRegisteredPartitions"))
+    assertEquals(0L, findBrokerGaugeValue("ConsolidationLocalLaggingPartitions"))
+    assertEquals(0L, findBrokerGaugeValue("ConsolidationLocalLaggingTopics"))
+    assertEquals(0L, findBrokerGaugeValue("ConsolidationTotalLaggingPartitions"))
+    assertEquals(0L, findBrokerGaugeValue("ConsolidationTotalLaggingTopics"))
+    assertEquals(0L, findBrokerGaugeValue("ConsolidationLocalLagMax"))
+    assertEquals(0L, findBrokerGaugeValue("ConsolidationTotalLagMax"))
+    assertEquals(0L, findBrokerGaugeValue("ConsolidationLocalLagMaxAgeMs"))
+
+    val tpA0 = new TopicPartition("topic-a", 0)
+    val tpA1 = new TopicPartition("topic-a", 1)
+    val tpB0 = new TopicPartition("topic-b", 0)
+    Seq(tpA0, tpA1, tpB0).foreach(metrics.registerPartition)
+
+    assertEquals(3L, findBrokerGaugeValue("ConsolidationRegisteredPartitions"))
+    assertEquals(0L, findBrokerGaugeValue("ConsolidationLocalLaggingPartitions"))
+    assertEquals(0L, findBrokerGaugeValue("ConsolidationLocalLaggingTopics"))
+
+    // tpA0, tpA1, and tpB0 lag locally. Only topic-a partitions lag on remote total.
+    metrics.updateLocalLag(tpA0, 50L)
+    metrics.updateLocalLag(tpA1, 10L)
+    metrics.updateLocalLag(tpB0, 5L)
+    metrics.updateTotalLag(tpA0, 100L)
+    metrics.updateTotalLag(tpA1, 20L)
+
+    assertEquals(3L, findBrokerGaugeValue("ConsolidationLocalLaggingPartitions"))
+    assertEquals(2L, findBrokerGaugeValue("ConsolidationLocalLaggingTopics"))
+    assertEquals(2L, findBrokerGaugeValue("ConsolidationTotalLaggingPartitions"))
+    assertEquals(1L, findBrokerGaugeValue("ConsolidationTotalLaggingTopics"))
+    assertEquals(50L, findBrokerGaugeValue("ConsolidationLocalLagMax"))
+    assertEquals(100L, findBrokerGaugeValue("ConsolidationTotalLagMax"))
+
+    // Catching up tpA0 leaves tpA1 lagging, so topic-a still counts as one lagging topic.
+    metrics.updateLocalLag(tpA0, 0L)
+    metrics.updateTotalLag(tpA0, 0L)
+    assertEquals(2L, findBrokerGaugeValue("ConsolidationLocalLaggingPartitions"))
+    assertEquals(2L, findBrokerGaugeValue("ConsolidationLocalLaggingTopics"))
+    assertEquals(1L, findBrokerGaugeValue("ConsolidationTotalLaggingPartitions"))
+    assertEquals(1L, findBrokerGaugeValue("ConsolidationTotalLaggingTopics"))
+    assertEquals(10L, findBrokerGaugeValue("ConsolidationLocalLagMax"))
+    assertEquals(20L, findBrokerGaugeValue("ConsolidationTotalLagMax"))
+
+    // Unregistering tpB0 drops registered and local lagging counts.
+    metrics.unregisterPartition(tpB0)
+    assertEquals(2L, findBrokerGaugeValue("ConsolidationRegisteredPartitions"))
+    assertEquals(1L, findBrokerGaugeValue("ConsolidationLocalLaggingPartitions"))
+    assertEquals(1L, findBrokerGaugeValue("ConsolidationLocalLaggingTopics"))
+
+    metrics.close()
+    assertNull(findBrokerGaugeOrNull("ConsolidationRegisteredPartitions"))
+    assertNull(findBrokerGaugeOrNull("ConsolidationLocalLaggingPartitions"))
+    assertNull(findBrokerGaugeOrNull("ConsolidationLocalLaggingTopics"))
+    assertNull(findBrokerGaugeOrNull("ConsolidationTotalLaggingPartitions"))
+    assertNull(findBrokerGaugeOrNull("ConsolidationTotalLaggingTopics"))
+    assertNull(findBrokerGaugeOrNull("ConsolidationLocalLagMax"))
+    assertNull(findBrokerGaugeOrNull("ConsolidationTotalLagMax"))
+    assertNull(findBrokerGaugeOrNull("ConsolidationLocalLagMaxAgeMs"))
+  }
+
+  @Test
+  def testBrokerLevelLocalLagMaxAgeMs(): Unit = {
+    metrics.close()
+    val mockTime = new org.apache.kafka.common.utils.MockTime(0L, 1_000_000L, 0L)
+    metrics = new ConsolidationMetrics(mockTime)
+
+    val tpA0 = new TopicPartition("topic-a", 0)
+    val tpB0 = new TopicPartition("topic-b", 0)
+    metrics.registerPartition(tpA0)
+    metrics.registerPartition(tpB0)
+    assertEquals(0L, findBrokerGaugeValue("ConsolidationLocalLagMaxAgeMs"))
+
+    // tpA0 lags with a record from 5 seconds ago, tpB0 lags with a record from 1 second ago.
+    metrics.updateLocalLag(tpA0, 100L, 995_000L)
+    metrics.updateLocalLag(tpB0, 50L, 999_000L)
+    assertEquals(5_000L, findBrokerGaugeValue("ConsolidationLocalLagMaxAgeMs"))
+
+    // Advancing the clock without new appends lets the stalled partition's age grow.
+    mockTime.sleep(3_000L)
+    assertEquals(8_000L, findBrokerGaugeValue("ConsolidationLocalLagMaxAgeMs"))
+
+    // Catching up tpA0 drops max age down to tpB0 (4 seconds).
+    metrics.updateLocalLag(tpA0, 0L, 1_003_000L)
+    assertEquals(4_000L, findBrokerGaugeValue("ConsolidationLocalLagMaxAgeMs"))
+
+    // Catching up tpB0 resets max age to 0.
+    metrics.updateLocalLag(tpB0, 0L, 1_003_000L)
+    assertEquals(0L, findBrokerGaugeValue("ConsolidationLocalLagMaxAgeMs"))
+
+    // After an idle gap, an empty lagging fetch seeds the clock at now instead of inheriting
+    // the pre-idle record timestamp, and grows with real stall time.
+    mockTime.sleep(60_000L)
+    metrics.updateLocalLag(tpA0, 10L)
+    assertEquals(0L, findBrokerGaugeValue("ConsolidationLocalLagMaxAgeMs"))
+    mockTime.sleep(2_500L)
+    assertEquals(2_500L, findBrokerGaugeValue("ConsolidationLocalLagMaxAgeMs"))
+    metrics.updateLocalLag(tpA0, 0L)
+
+    // Kafka accepts record timestamp 0 (`NO_TIMESTAMP` is -1).
+    metrics.updateLocalLag(tpB0, 5L, 0L)
+    assertEquals(mockTime.milliseconds(), findBrokerGaugeValue("ConsolidationLocalLagMaxAgeMs"))
+    metrics.updateLocalLag(tpB0, 0L)
+
+    // Verify ConsolidationFetcherThread.processPartitionData forwards LogAppendInfo.maxTimestamp().
+    val partition = mockPartitionWithLog(logEndOffset = 80L, highestOffsetInRemoteStorage = 60L, appendedValidBytes = 128)
+    val appendInfo = mock(classOf[LogAppendInfo])
+    when(appendInfo.validBytes).thenReturn(128)
+    when(appendInfo.maxTimestamp()).thenReturn(mockTime.milliseconds() - 10_000L)
+    when(partition.appendRecordsToFollowerOrFutureReplica(any[MemoryRecords], any[Boolean], any[Int]))
+      .thenReturn(Some(appendInfo))
+    val replicaManager = mockReplicaManager(partition)
+    val thread = createConsolidationFetcherThread(replicaManager, Some(metrics))
+    metrics.registerPartition(topicPartition)
+
+    thread.processPartitionData(topicPartition, 80L, Int.MaxValue, buildPartitionData(100L))
+    assertEquals(10_000L, findBrokerGaugeValue("ConsolidationLocalLagMaxAgeMs"))
+  }
+
+  private def findBrokerGaugeOrNull(name: String): com.yammer.metrics.core.Gauge[_] = {
+    KafkaYammerMetrics.defaultRegistry.allMetrics.asScala
+      .find { case (metricName, _) =>
+        metricName.getName == name && metricName.getScope == null
+      }
+      .map(_._2.asInstanceOf[com.yammer.metrics.core.Gauge[_]])
+      .orNull
   }
 
   private def findGaugeOrNull(name: String, tp: TopicPartition): com.yammer.metrics.core.Gauge[_] = {

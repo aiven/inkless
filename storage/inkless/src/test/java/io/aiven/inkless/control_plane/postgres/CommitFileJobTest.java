@@ -19,6 +19,7 @@ package io.aiven.inkless.control_plane.postgres;
 
 import org.apache.kafka.common.TopicIdPartition;
 import org.apache.kafka.common.Uuid;
+import org.apache.kafka.common.protocol.Errors;
 import org.apache.kafka.common.record.TimestampType;
 import org.apache.kafka.common.record.internal.RecordBatch;
 import org.apache.kafka.common.utils.MockTime;
@@ -37,6 +38,9 @@ import org.junit.jupiter.params.provider.CsvSource;
 import org.testcontainers.junit.jupiter.Container;
 import org.testcontainers.junit.jupiter.Testcontainers;
 
+import java.sql.Connection;
+import java.sql.SQLException;
+import java.sql.Statement;
 import java.time.Instant;
 import java.util.List;
 import java.util.Set;
@@ -45,12 +49,15 @@ import io.aiven.inkless.TimeUtils;
 import io.aiven.inkless.common.ObjectFormat;
 import io.aiven.inkless.control_plane.CommitBatchRequest;
 import io.aiven.inkless.control_plane.CommitBatchResponse;
+import io.aiven.inkless.control_plane.ControlPlaneException;
+import io.aiven.inkless.control_plane.ControlPlaneUnavailableException;
 import io.aiven.inkless.control_plane.CreateTopicAndPartitionsRequest;
 import io.aiven.inkless.control_plane.FileReason;
 import io.aiven.inkless.test_utils.InklessPostgreSQLContainer;
 import io.aiven.inkless.test_utils.PostgreSQLTestContainer;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 @Testcontainers
 class CommitFileJobTest {
@@ -127,6 +134,35 @@ class CommitFileJobTest {
                 new BatchesRecord(1L, MAGIC, TOPIC_ID_0, 1, 0L, 14L, EXPECTED_FILE_ID_1, 0L, 100L, TimestampType.CREATE_TIME, time.milliseconds(), 1000L),
                 new BatchesRecord(2L, MAGIC, TOPIC_ID_1, 0, 0L, 26L, EXPECTED_FILE_ID_1, 100L, 50L, TimestampType.LOG_APPEND_TIME, time.milliseconds(), 2000L)
             );
+    }
+
+    @Test
+    void failedCommitIsReportedAsAnOrdinaryCommitFailure() throws SQLException {
+        // A deferred constraint trigger fires at COMMIT, which jOOQ runs after the transaction body
+        // returns, so the body succeeds and only COMMIT fails.
+        try (Connection connection = pgContainer.getDataSource().getConnection();
+             Statement statement = connection.createStatement()) {
+            statement.execute("CREATE FUNCTION fail_at_commit() RETURNS trigger LANGUAGE plpgsql AS "
+                + "$$ BEGIN RAISE EXCEPTION 'failing at commit'; END $$");
+            statement.execute("CREATE CONSTRAINT TRIGGER fail_at_commit AFTER INSERT ON files "
+                + "DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION fail_at_commit()");
+            if (!connection.getAutoCommit()) {
+                connection.commit();
+            }
+        }
+
+        final CommitBatchRequest request = CommitBatchRequest.of(0, T0P0, 0, 100, 0, 14, 1000, TimestampType.CREATE_TIME);
+        final CommitFileJob job = new CommitFileJob(time, pgContainer.getJooqCtx(), "obj1",
+            ObjectFormat.WRITE_AHEAD_MULTI_SEGMENT, BROKER_ID, FILE_SIZE, List.of(request), duration -> {});
+
+        // A failed COMMIT may or may not have committed in general, so the caller must check
+        // isSafeToDeleteFile: it must not get the unavailable type that allows a direct delete.
+        assertThatThrownBy(job::call)
+            .isInstanceOf(ControlPlaneException.class)
+            .isNotInstanceOf(ControlPlaneUnavailableException.class)
+            .hasMessage("Error committing file")
+            .rootCause().hasMessageContaining("failing at commit");
+        assertThat(DBUtils.getAllFiles(pgContainer.getDataSource())).isEmpty();
     }
 
     @Test
@@ -305,6 +341,7 @@ class CommitFileJobTest {
         "14, 13", // lower than 15
         "14, 14", // lower than 15
         "14, 16", // larger than 15
+        "14, 0", // zero, but the last sequence isn't `Integer.MAX_VALUE`
         "2147483647, 1" // not zero
     })
         // 15 is the first sequence number for the second batch
@@ -339,6 +376,54 @@ class CommitFileJobTest {
             .containsExactlyInAnyOrder(
                 new BatchesRecord(1L, MAGIC, TOPIC_ID_0, 1, 0L, 14L, EXPECTED_FILE_ID_1, 0L, 100L, TimestampType.CREATE_TIME, time.milliseconds(), 1000L)
             );
+    }
+
+    @ParameterizedTest
+    @CsvSource({
+        "2147483647, 2147483647, 0, 0, 1, 1", // the batch before the wrap ends at `Integer.MAX_VALUE`
+        "2147483645, 0, 1, 1, 2, 2" // the range of the batch before the next one wraps
+    })
+    void sequenceWraparoundCommit(final int base1, final int last1, final int base2, final int last2, final int base3, final int last3) {
+        // The first batch only sets up the producer state, so its offset delta doesn't follow its sequence range.
+        final long delta1 = sequenceOffsetDelta(base1, last1);
+        final long delta2 = sequenceOffsetDelta(base2, last2);
+        final long delta3 = sequenceOffsetDelta(base3, last3);
+        final List<CommitBatchRequest> requests = List.of(
+            CommitBatchRequest.idempotent(0, T0P1, 0, 10, 0, 0, 1000, TimestampType.CREATE_TIME, 1L, (short) 3, 0, base1 - 1),
+            CommitBatchRequest.idempotent(1, T0P1, 10, 10, 0, delta1, 1000, TimestampType.CREATE_TIME, 1L, (short) 3, base1, last1),
+            CommitBatchRequest.idempotent(2, T0P1, 20, 10, 0, delta2, 1000, TimestampType.CREATE_TIME, 1L, (short) 3, base2, last2),
+            CommitBatchRequest.idempotent(3, T0P1, 30, 10, 0, delta3, 1000, TimestampType.CREATE_TIME, 1L, (short) 3, base3, last3)
+        );
+        final CommitFileJob job = new CommitFileJob(time, pgContainer.getJooqCtx(), "obj1", ObjectFormat.WRITE_AHEAD_MULTI_SEGMENT, BROKER_ID, FILE_SIZE, requests, duration -> {
+        });
+
+        final List<CommitBatchResponse> responses = job.call();
+        assertThat(responses).extracting(CommitBatchResponse::errors).containsOnly(Errors.NONE);
+        assertThat(responses).extracting(CommitBatchResponse::assignedBaseOffset)
+            .containsExactly(0L, 1L, 2 + delta1, 3 + delta1 + delta2);
+        assertThat(DBUtils.getAllLogs(pgContainer.getDataSource()))
+            .filteredOn(log -> log.getTopicId().equals(TOPIC_ID_0) && log.getPartition() == 1)
+            .extracting(LogsRecord::getHighWatermark)
+            .containsExactly(4 + delta1 + delta2 + delta3);
+    }
+
+    private static long sequenceOffsetDelta(final int baseSequence, final int lastSequence) {
+        return lastSequence >= baseSequence
+            ? (long) lastSequence - baseSequence
+            : (long) Integer.MAX_VALUE - baseSequence + lastSequence + 1;
+    }
+
+    @Test
+    void newEpochIgnoresLastSequenceOfOlderEpoch() {
+        final List<CommitBatchRequest> requests = List.of(
+            CommitBatchRequest.idempotent(0, T0P1, 0, 10, 0, 0, 1000, TimestampType.CREATE_TIME, 1L, (short) 2, 0, Integer.MAX_VALUE - 5),
+            CommitBatchRequest.idempotent(1, T0P1, 10, 10, 0, 0, 1000, TimestampType.CREATE_TIME, 1L, (short) 3, 0, 0),
+            CommitBatchRequest.idempotent(2, T0P1, 20, 10, 0, 0, 1000, TimestampType.CREATE_TIME, 1L, (short) 3, 1, 1)
+        );
+        final CommitFileJob job = new CommitFileJob(time, pgContainer.getJooqCtx(), "obj1", ObjectFormat.WRITE_AHEAD_MULTI_SEGMENT, BROKER_ID, FILE_SIZE, requests, duration -> {
+        });
+
+        assertThat(job.call()).extracting(CommitBatchResponse::errors).containsOnly(Errors.NONE);
     }
 
     @Test

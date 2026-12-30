@@ -172,7 +172,7 @@ Under ``inkless.``
   * Importance: low
 
 ``cross.tier.log.start.report.interval.ms``
-  The interval with which the leader reports the cross-tier (remote) log start offset of consolidating diskless partitions to the control plane. This is dwarfed by remote.log.manager.task.interval.ms (default 30s), which governs how often the underlying remote-retention observation is even produced, so raising this mainly trades off control-plane call frequency, not the effective staleness window.
+  The interval with which the broker flushes buffered cross-tier (remote) log start offset reports of consolidating diskless partitions to the control plane. The leader's RemoteLogManager reports the offset synchronously before it deletes expired remote segments, so this interval doesn't affect that report. It only applies to reports buffered through CrossTierLogStartReporter.enqueue, which the broker doesn't call in production.
 
   * Type: int
   * Default: 1000 (1 second)
@@ -209,6 +209,14 @@ Under ``inkless.``
   * Type: long
   * Default: 0
   * Valid Values: [0,...]
+  * Importance: low
+
+``fetch.lagging.consumer.max.objects.per.fetch``
+  Maximum number of distinct cold storage objects admitted per lagging consumer fetch request. Set to -1 (default) to size automatically as min(fetch.lagging.consumer.thread.pool.size * 16, queueCapacity / 2), further bounded by fetch.lagging.consumer.request.rate.limit when that limit is positive (keeping each fetch within roughly one second of rate-limited GETs). Set a positive integer (>= 1) to override the static cap explicitly without resizing the lagging thread pool (still bounded by half the queue capacity and live remaining queue headroom). Consolidation fetches and hot-path objects are exempt. Value 0 is invalid.
+
+  * Type: int
+  * Default: -1
+  * Valid Values: [-1,...]
   * Importance: low
 
 ``fetch.lagging.consumer.thread.pool.size``
@@ -272,6 +280,14 @@ Under ``inkless.``
   * Type: int
   * Default: 60000 (1 minute)
   * Valid Values: [1000,...]
+  * Importance: low
+
+``produce.commit.backlog.max.files``
+  The maximum number of uploaded files that may wait for their commit to the control plane, per broker. Once the backlog reaches it, the broker refuses new diskless produce requests with NOT_ENOUGH_REPLICAS until a commit finishes, and it never writes a refused request. Commits run on one thread, so a healthy broker keeps only a file or two waiting, and reaching the limit means the control plane has stopped completing commits. 0 disables the limit.
+
+  * Type: int
+  * Default: 16
+  * Valid Values: [0,...]
   * Importance: low
 
 ``produce.upload.thread.pool.size``
@@ -354,6 +370,22 @@ Under ``inkless.control.plane.``
 
   * Type: boolean
   * Default: true
+  * Importance: medium
+
+``commit.circuit.breaker.failure.threshold``
+  Number of consecutive connectivity or timeout failures on file commits before the commit circuit breaker opens. While it is open, the broker refuses diskless produce requests before buffering or uploading them, so a database that is down doesn't leave uploaded objects that no commit references. 0 disables the breaker.
+
+  * Type: int
+  * Default: 3
+  * Valid Values: [0,...]
+  * Importance: medium
+
+``commit.circuit.breaker.probe.interval.ms``
+  Delay in milliseconds between background SELECT 1 probes against the write database while the commit circuit breaker is open. The first successful probe closes the breaker, so this bounds how long produce requests stay refused after the database recovers.
+
+  * Type: long
+  * Default: 1000 (1 second)
+  * Valid Values: [100,...]
   * Importance: medium
 
 ``connection.pool.timeout.ms``

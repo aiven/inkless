@@ -23,7 +23,8 @@ import kafka.server.{FailedPartitions, KafkaConfig, ReplicaFetcherThread, Replic
 import org.apache.kafka.server.quota.ReplicaQuota
 import org.apache.kafka.common.TopicPartition
 import org.apache.kafka.common.errors.RecordBatchTooLargeException
-import org.apache.kafka.common.record.internal.{MemoryRecords, Records}
+import org.apache.kafka.common.protocol.Errors
+import org.apache.kafka.common.record.internal.{MemoryRecords, RecordBatch, Records}
 import org.apache.kafka.common.requests.FetchResponse
 import org.apache.kafka.metadata.{LeaderAndIsr, PartitionRegistration}
 import org.apache.kafka.server.LeaderEndPoint
@@ -51,9 +52,34 @@ class ConsolidationFetcherThread(name: String,
 
   override protected def shouldRecordReplicationBytesIn: Boolean = false
 
+  override def shouldFetchFromLastTieredOffset(topicPartition: TopicPartition, leaderEndOffset: Long, replicaEndOffset: Long): Boolean = false
+
   // `ConsolidationLocalLag` is the external first-hop lag signal. Keep updating
   // `fetcherLagStats` for `MaxLag`, but don't register the generic `ConsumerLag` JMX gauge.
   override protected def registerFetcherConsumerLagMetrics: Boolean = false
+
+  // Diskless fetch responses use `KAFKA_STORAGE_ERROR` as a retriable data-plane or control-plane
+  // error, never a local-disk failure. Logging `partitionError.exception` misreports it as a
+  // local-disk `KafkaStorageException` at `ERROR`. Local-disk `KafkaStorageException` thrown during
+  // `processPartitionData` or `doTruncate` still hits the catch blocks in `AbstractFetcherThread`
+  // and marks the partition failed.
+  override protected def logPartitionFetchError(
+    topicPartition: TopicPartition,
+    fetchOffset: Long,
+    partitionError: Errors
+  ): Unit = {
+    if (partitionError == Errors.KAFKA_STORAGE_ERROR) {
+      if (!isRunning) {
+        debug(s"Ignoring retriable diskless storage error ($partitionError) for partition $topicPartition " +
+          s"at offset $fetchOffset during shutdown")
+      } else {
+        warn(s"Retriable diskless storage or control-plane error ($partitionError) for partition $topicPartition " +
+          s"at offset $fetchOffset; retrying with backoff")
+      }
+    } else {
+      super.logPartitionFetchError(topicPartition, fetchOffset, partitionError)
+    }
+  }
 
   override def processPartitionData(
     topicPartition: TopicPartition,
@@ -97,7 +123,12 @@ class ConsolidationFetcherThread(name: String,
         val localLogEndOffset = log.logEndOffset
         val remoteLogEndOffset = log.highestOffsetInRemoteStorage()
 
-        metrics.updateLocalLag(topicPartition, Math.max(0L, disklessLogEndOffset - localLogEndOffset))
+        val localLag = Math.max(0L, disklessLogEndOffset - localLogEndOffset)
+        val lastRecordTimestampMs = result
+          .filter(_.validBytes > 0)
+          .map(_.maxTimestamp())
+          .getOrElse(RecordBatch.NO_TIMESTAMP)
+        metrics.updateLocalLag(topicPartition, localLag, lastRecordTimestampMs)
         if (remoteLogEndOffset >= 0) {
           metrics.updateTotalLag(topicPartition, Math.max(0L, disklessLogEndOffset - remoteLogEndOffset))
           metrics.updateDeletableMessages(topicPartition, Math.max(0L, remoteLogEndOffset - log.localLogStartOffset()))

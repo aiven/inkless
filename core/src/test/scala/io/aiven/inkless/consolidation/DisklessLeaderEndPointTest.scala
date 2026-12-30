@@ -508,6 +508,29 @@ class DisklessLeaderEndPointTest {
   }
 
   @Test
+  def testListDisklessOffsetTranslatesKafkaStorageExceptionToRetriableNonDiskError(): Unit = {
+    val fetchHandler = mock(classOf[FetchHandler])
+    val fetchOffsetHandler = mock(classOf[FetchOffsetHandler])
+    val replicaManager = replicaManagerMock()
+    val job = mock(classOf[FetchOffsetHandler.Job])
+
+    val holder = new FileRecordsOrError(
+      Optional.of(new KafkaStorageException("control plane unavailable")),
+      Optional.empty()
+    )
+    when(fetchOffsetHandler.createJob()).thenReturn(job)
+    when(job.mustHandle(topicPartition.topic())).thenReturn(true)
+    when(job.add(eqTo(topicPartition), any())).thenReturn(CompletableFuture.completedFuture(holder))
+
+    val endPoint = newEndPoint(fetchHandler, fetchOffsetHandler, replicaManager)
+    val ex = assertThrows(
+      classOf[NotLeaderOrFollowerException],
+      () => endPoint.fetchEarliestOffset(topicPartition, 0)
+    )
+    assertTrue(ex.getMessage.contains("control plane unavailable"))
+  }
+
+  @Test
   def testFetchEpochEndOffsetsReturnsEmptyForEmptyInput(): Unit = {
     val fetchHandler = mock(classOf[FetchHandler])
     val fetchOffsetHandler = mock(classOf[FetchOffsetHandler])
@@ -1498,6 +1521,45 @@ class DisklessLeaderEndPointTest {
   }
 
   @Test
+  def testFetchReturnsNotLeaderOrFollowerWhenCrossTierBelowWalAndRemoteCoverageMissing(): Unit = {
+    // Cross-tier earliest (100) sits below the WAL start (200) while RLMM doesn't cover 199.
+    // Leaving `OFFSET_OUT_OF_RANGE` would make AbstractFetcherThread reset to
+    // max(crossTier=100, replicaEndOffset=150) = 150 and spin without backoff.
+    val replicaManager = replicaManagerMock()
+    val fetchHandler = mock(classOf[FetchHandler])
+    val fetchOffsetHandler = mock(classOf[FetchOffsetHandler])
+    val partition = mock(classOf[Partition])
+    val localLog = mock(classOf[UnifiedLog])
+    when(partition.localLogOrException).thenReturn(localLog)
+    when(localLog.logStartOffset).thenReturn(100L)
+    when(localLog.remoteLogEnabled()).thenReturn(true)
+    when(replicaManager.getPartitionOrError(topicPartition)).thenReturn(Right(partition))
+    when(replicaManager.crossTierEarliestOffset(topicPartition)).thenReturn(OptionalLong.of(100L))
+    when(replicaManager.hasReadableRemoteLogCoverage(topicPartition, 199L))
+      .thenReturn(Optional.of(java.lang.Boolean.FALSE))
+
+    val fetchData = new FetchPartitionData(
+      Errors.OFFSET_OUT_OF_RANGE,
+      300L,
+      200L,
+      MemoryRecords.EMPTY,
+      Optional.empty(),
+      OptionalLong.empty(),
+      Optional.empty(),
+      OptionalInt.empty(),
+      false
+    )
+    when(fetchHandler.handle(any(), any())).thenReturn(CompletableFuture.completedFuture(Map(topicIdPartition -> fetchData).asJava))
+
+    val endPoint = newEndPoint(fetchHandler, fetchOffsetHandler, replicaManager)
+    val pd = endPoint.fetch(fetchBuilderForOffset(requestedOffset = 150L)).get(topicPartition)
+
+    assertEquals(Errors.NOT_LEADER_OR_FOLLOWER.code, pd.errorCode)
+    assertEquals(100L, pd.logStartOffset)
+    verify(replicaManager).markConsolidationRemotePrefixUnknown(eqTo(topicPartition), eqTo(true), eqTo(0L))
+  }
+
+  @Test
   def testFetchSignalsOffsetMovedToTieredStorageForSwitchedTopicWithNonZeroEpoch(): Unit = {
     // Switched (classic -> diskless) topic: the diskless interval rides at a non-zero leader epoch
     // (diskless_epoch = last_classic_epoch + 1), so the fetcher's request carries a non-zero current
@@ -1845,7 +1907,7 @@ class DisklessLeaderEndPointTest {
     assertEquals(8 * 1024 * 1024, config.disklessConsolidationFetchMinBytes)
     assertEquals(1000, config.disklessConsolidationFetchMaxWaitMs)
     assertEquals(1, config.disklessConsolidationNumFetchers)
-    assertEquals(0, config.disklessConsolidationFindBatchesMaxPerPartition)
+    assertEquals(1024, config.disklessConsolidationFindBatchesMaxPerPartition)
     assertEquals(4, config.disklessConsolidationFetchMetadataThreadPoolSize)
     assertEquals(8, config.disklessConsolidationFetchDataThreadPoolSize)
   }

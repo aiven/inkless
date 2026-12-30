@@ -386,7 +386,9 @@ jobs:
   checks-complete:
     name: "CI checks completed"
     needs: [configure, validate, test]
-    if: always()
+    # Inkless: diverges from upstream. Do not run on workflow cancel so a superseded or stopped
+    # CI run reports `cancelled` instead of `failure`. Keep this change when resolving sync conflicts.
+    if: ${{ always() && !cancelled() }}
     runs-on: ubuntu-latest
     steps:
       - name: Env
