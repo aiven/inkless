@@ -38,6 +38,7 @@ import io.aiven.inkless.config.InklessConfig;
 
 import static org.awaitility.Awaitility.await;
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTimeoutPreemptively;
 import static org.junit.jupiter.api.Assertions.assertTrue;
@@ -162,6 +163,23 @@ class AvailabilityGatedControlPlaneTest {
         assertThrows(ControlPlaneUnavailableException.class, () -> controlPlane.getProducerState(List.of()));
         assertThrows(ControlPlaneUnavailableException.class, () -> controlPlane.pruneDisklessLogs(List.of(), 1));
 
+        verifyNoInteractions(delegate);
+    }
+
+    @Test
+    void commitCircuitStatusForwardsToTheReadyDelegate() {
+        ready();
+        when(delegate.isCommitCircuitOpen()).thenReturn(true);
+
+        assertTrue(controlPlane.isCommitCircuitOpen());
+    }
+
+    @Test
+    void commitCircuitStatusReportsClosedWithoutThrowingWhileNoControlPlaneIsConfigured() {
+        factoryFailure.set(new ControlPlaneNotConfiguredException("connection.string is missing"));
+        gated().start().orTimeout(AWAIT_SECONDS, TimeUnit.SECONDS).join();
+
+        assertFalse(controlPlane.isCommitCircuitOpen());
         verifyNoInteractions(delegate);
     }
 
