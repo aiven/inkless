@@ -20,6 +20,8 @@ package io.aiven.inkless.delete;
 import org.apache.kafka.common.utils.MockTime;
 import org.apache.kafka.common.utils.Time;
 
+import org.junit.jupiter.api.AfterEach;
+import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;
 import org.mockito.Mock;
@@ -27,12 +29,16 @@ import org.mockito.junit.jupiter.MockitoExtension;
 import org.mockito.junit.jupiter.MockitoSettings;
 import org.mockito.quality.Strictness;
 
+import java.time.Duration;
+import java.util.concurrent.atomic.AtomicBoolean;
+
 import io.aiven.inkless.control_plane.ControlPlane;
 import io.aiven.inkless.control_plane.ControlPlaneUnavailableException;
 import io.aiven.inkless.control_plane.PurgeDeletedLogsResponse;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.mockito.ArgumentMatchers.anyInt;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
@@ -47,9 +53,17 @@ class TopicPurgerMockedTest {
     @Mock
     ControlPlane controlPlane;
 
+    @BeforeEach
+    @AfterEach
+    void clearMetrics() {
+        // Earlier tests construct TopicPurger without closing it; clear the shared Yammer registry
+        // so newGauge registers each test's own TopicPurgerActive supplier.
+        new TopicPurgerMetrics(time, () -> true).close();
+    }
+
     @Test
     void empty() {
-        final var purger = new TopicPurger(time, controlPlane, MAX_BATCHES_PER_CYCLE);
+        final var purger = new TopicPurger(time, controlPlane, MAX_BATCHES_PER_CYCLE, Duration.ZERO, () -> true);
         when(controlPlane.purgeDeletedLogs(MAX_BATCHES_PER_CYCLE))
             .thenReturn(PurgeDeletedLogsResponse.empty());
 
@@ -68,7 +82,7 @@ class TopicPurgerMockedTest {
 
     @Test
     void noWorkDoesNotSleepWhenMoreRemain() {
-        final var purger = new TopicPurger(time, controlPlane, MAX_BATCHES_PER_CYCLE);
+        final var purger = new TopicPurger(time, controlPlane, MAX_BATCHES_PER_CYCLE, Duration.ZERO, () -> true);
         // Another broker holds the deleted rows (SKIP LOCKED miss): moreRemain is cluster-wide.
         when(controlPlane.purgeDeletedLogs(MAX_BATCHES_PER_CYCLE))
             .thenReturn(new PurgeDeletedLogsResponse(0, 0, 0, true, false));
@@ -84,7 +98,7 @@ class TopicPurgerMockedTest {
 
     @Test
     void workAndSaturation() {
-        final var purger = new TopicPurger(time, controlPlane, MAX_BATCHES_PER_CYCLE);
+        final var purger = new TopicPurger(time, controlPlane, MAX_BATCHES_PER_CYCLE, Duration.ZERO, () -> true);
         when(controlPlane.purgeDeletedLogs(MAX_BATCHES_PER_CYCLE))
             .thenReturn(new PurgeDeletedLogsResponse(3, 0, 1, true, true));
 
@@ -98,7 +112,7 @@ class TopicPurgerMockedTest {
 
     @Test
     void emptyLogCapSaturates() {
-        final var purger = new TopicPurger(time, controlPlane, MAX_BATCHES_PER_CYCLE);
+        final var purger = new TopicPurger(time, controlPlane, MAX_BATCHES_PER_CYCLE, Duration.ZERO, () -> true);
         when(controlPlane.purgeDeletedLogs(MAX_BATCHES_PER_CYCLE))
             .thenReturn(new PurgeDeletedLogsResponse(0, MAX_BATCHES_PER_CYCLE, 0, true, true));
 
@@ -110,7 +124,7 @@ class TopicPurgerMockedTest {
 
     @Test
     void unboundedDoesNotSaturate() {
-        final var purger = new TopicPurger(time, controlPlane, 0);
+        final var purger = new TopicPurger(time, controlPlane, 0, Duration.ZERO, () -> true);
         when(controlPlane.purgeDeletedLogs(0))
             .thenReturn(new PurgeDeletedLogsResponse(10, 2, 3, false, false));
 
@@ -122,7 +136,7 @@ class TopicPurgerMockedTest {
 
     @Test
     void errorBackoffSkipsTicksUntilEligible() {
-        final var purger = new TopicPurger(time, controlPlane, MAX_BATCHES_PER_CYCLE);
+        final var purger = new TopicPurger(time, controlPlane, MAX_BATCHES_PER_CYCLE, Duration.ZERO, () -> true);
         when(controlPlane.purgeDeletedLogs(MAX_BATCHES_PER_CYCLE))
             .thenThrow(new RuntimeException("purge failed"))
             .thenReturn(PurgeDeletedLogsResponse.empty());
@@ -144,7 +158,7 @@ class TopicPurgerMockedTest {
 
     @Test
     void propagatesControlPlaneUnavailableExceptionWithoutBackingOff() {
-        final var purger = new TopicPurger(time, controlPlane, MAX_BATCHES_PER_CYCLE);
+        final var purger = new TopicPurger(time, controlPlane, MAX_BATCHES_PER_CYCLE, Duration.ZERO, () -> true);
         when(controlPlane.purgeDeletedLogs(MAX_BATCHES_PER_CYCLE))
             .thenThrow(new ControlPlaneUnavailableException("No diskless control plane is configured"))
             .thenReturn(PurgeDeletedLogsResponse.empty());
@@ -159,5 +173,85 @@ class TopicPurgerMockedTest {
         purger.run();
         assertEquals(time.milliseconds(), purger.metrics.lastSuccessfulPurgeTimeMs.get());
         verify(controlPlane, times(2)).purgeDeletedLogs(eq(MAX_BATCHES_PER_CYCLE));
+    }
+
+    @Test
+    void skipsControlPlaneWhenStandby() throws Exception {
+        try (final var purger = new TopicPurger(time, controlPlane, MAX_BATCHES_PER_CYCLE, Duration.ZERO, () -> false)) {
+            assertEquals(0, purger.metrics.topicPurgerActive.value());
+
+            purger.run();
+
+            verify(controlPlane, times(0)).purgeDeletedLogs(anyInt());
+            assertEquals(-1, purger.metrics.lastSuccessfulPurgeTimeMs.get());
+            assertEquals(0, purger.metrics.topicPurgerWorkRemain.get());
+        }
+    }
+
+    @Test
+    void resetsGaugesAndBackoffOnDemotionAndResumesOnPromotion() throws Exception {
+        final AtomicBoolean designated = new AtomicBoolean(true);
+        try (final var purger = new TopicPurger(time, controlPlane, MAX_BATCHES_PER_CYCLE, Duration.ZERO, designated::get)) {
+            assertEquals(1, purger.metrics.topicPurgerActive.value());
+
+            when(controlPlane.purgeDeletedLogs(MAX_BATCHES_PER_CYCLE))
+                .thenReturn(new PurgeDeletedLogsResponse(3, 1, 1, true, true))
+                .thenThrow(new RuntimeException("transient failure"))
+                .thenReturn(PurgeDeletedLogsResponse.empty());
+
+            // Active run with remaining work sets both age timestamp and TopicPurgerWorkRemain = 1.
+            purger.run();
+            assertEquals(time.milliseconds(), purger.metrics.lastSuccessfulPurgeTimeMs.get());
+            assertEquals(1, purger.metrics.topicPurgerWorkRemain.get());
+
+            // Arm error backoff while active and confirm the purger skips the next active tick.
+            purger.run();
+            purger.run();
+            verify(controlPlane, times(2)).purgeDeletedLogs(eq(MAX_BATCHES_PER_CYCLE));
+
+            designated.set(false);
+            assertEquals(0, purger.metrics.topicPurgerActive.value());
+            // Gauge lambdas gate immediately on standby even before run() executes the reset.
+            assertEquals(-1L, purger.metrics.lastSuccessfulPurgeAgeMs.value());
+            assertEquals(0, purger.metrics.topicPurgerWorkRemainGauge.value());
+            purger.run();
+            assertEquals(-1, purger.metrics.lastSuccessfulPurgeTimeMs.get());
+            assertEquals(0, purger.metrics.topicPurgerWorkRemain.get());
+
+            // Re-promote without advancing time: cleared backoff lets the next tick run immediately.
+            designated.set(true);
+            assertEquals(1, purger.metrics.topicPurgerActive.value());
+            purger.run();
+            assertEquals(time.milliseconds(), purger.metrics.lastSuccessfulPurgeTimeMs.get());
+            assertEquals(0, purger.metrics.topicPurgerWorkRemain.get());
+            verify(controlPlane, times(3)).purgeDeletedLogs(eq(MAX_BATCHES_PER_CYCLE));
+        }
+    }
+
+    @Test
+    void continuesNextTickWhenMoreWorkRemainsAndPacesOtherwise() throws Exception {
+        final Duration interval = Duration.ofMinutes(1);
+        try (final var purger = new TopicPurger(time, controlPlane, MAX_BATCHES_PER_CYCLE, interval, () -> true)) {
+            when(controlPlane.purgeDeletedLogs(MAX_BATCHES_PER_CYCLE))
+                .thenReturn(new PurgeDeletedLogsResponse(MAX_BATCHES_PER_CYCLE, 0, 0, true, true))  // progress + more remain -> next tick
+                .thenReturn(new PurgeDeletedLogsResponse(0, 0, 0, false, true))                    // empty + more remain -> wait full interval
+                .thenReturn(PurgeDeletedLogsResponse.empty());                                     // caught up -> wait full interval
+
+            // Tick 1: made progress and more work remains -> eligible on next tick.
+            purger.run();
+            time.sleep(500L);
+            // Tick 2: runs immediately, returns empty -> waits full interval to avoid spinning.
+            purger.run();
+            time.sleep(500L);
+            purger.run();
+            verify(controlPlane, times(2)).purgeDeletedLogs(eq(MAX_BATCHES_PER_CYCLE));
+
+            // After full interval elapses, tick 3 runs and catches up -> waits full interval again.
+            time.sleep(interval.toMillis());
+            purger.run();
+            time.sleep(500L);
+            purger.run();
+            verify(controlPlane, times(3)).purgeDeletedLogs(eq(MAX_BATCHES_PER_CYCLE));
+        }
     }
 }

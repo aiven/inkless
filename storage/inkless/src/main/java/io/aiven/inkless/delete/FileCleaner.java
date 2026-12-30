@@ -1,6 +1,6 @@
 /*
  * Inkless
- * Copyright (C) 2024 - 2025 Aiven OY
+ * Copyright (C) 2024 - 2026 Aiven OY
  *
  * This program is free software: you can redistribute it and/or modify
  * it under the terms of the GNU Affero General Public License as published by
@@ -28,8 +28,10 @@ import java.io.IOException;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.List;
+import java.util.Objects;
 import java.util.Set;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.function.BooleanSupplier;
 import java.util.stream.Collectors;
 
 import io.aiven.inkless.TimeUtils;
@@ -52,7 +54,9 @@ public class FileCleaner implements Runnable, Closeable {
     final ObjectKeyCreator objectKeyCreator;
     final Duration retentionPeriod;
     final int maxFilesPerCycle;
+    final Duration interval;
     final FileCleanerMetrics metrics;
+    private final BooleanSupplier isDesignatedRunner;
     private final ExponentialBackoff errorBackoff = new ExponentialBackoff(100, 2, 60 * 1000, 0.2);
 
     /**
@@ -60,9 +64,10 @@ public class FileCleaner implements Runnable, Closeable {
      */
     private final AtomicInteger attempts = new AtomicInteger();
 
-    // A sleep in `run()` holds a thread of the shared `KafkaScheduler`. If a run outlasts the interval,
-    // `scheduleAtFixedRate` fires the missed ticks back to back past `file.cleaner.max.files.per.cycle`.
+    // A sleep in `run()` holds a thread of the shared `KafkaScheduler`. Use a timestamp gate for
+    // steady-state pacing, error backoff, and next-tick continuation on saturated backlogs.
     private volatile long nextEligibleMs;
+    private boolean wasActive;
 
     public FileCleaner(SharedState sharedState) {
         this(
@@ -71,7 +76,9 @@ public class FileCleaner implements Runnable, Closeable {
             sharedState.backgroundStorage(),
             sharedState.objectKeyCreator(),
             sharedState.config().fileCleanerRetentionPeriod(),
-            sharedState.config().fileCleanerMaxFilesPerCycle()
+            sharedState.config().fileCleanerMaxFilesPerCycle(),
+            sharedState.config().fileCleanerInterval(),
+            () -> sharedState.metadata().isClusterMaintenanceBroker(sharedState.brokerId())
         );
     }
 
@@ -81,19 +88,38 @@ public class FileCleaner implements Runnable, Closeable {
                 StorageBackend storage,
                 ObjectKeyCreator objectKeyCreator,
                 Duration retentionPeriod,
-                int maxFilesPerCycle) {
+                int maxFilesPerCycle,
+                Duration interval,
+                BooleanSupplier isDesignatedRunner) {
         this.time = time;
         this.controlPlane = controlPlane;
         this.storage = storage;
         this.objectKeyCreator = objectKeyCreator;
         this.retentionPeriod = retentionPeriod;
         this.maxFilesPerCycle = maxFilesPerCycle;
-        this.metrics = new FileCleanerMetrics(time);
+        this.interval = Objects.requireNonNull(interval, "interval cannot be null");
+        this.isDesignatedRunner = Objects.requireNonNull(isDesignatedRunner, "isDesignatedRunner cannot be null");
+        this.metrics = new FileCleanerMetrics(time, this.isDesignatedRunner);
     }
-
 
     @Override
     public void run() {
+        // Gate before pacing and backoff so a demoted broker clears stale state immediately
+        // instead of holding an old timestamp across leadership changes.
+        if (!isDesignatedRunner.getAsBoolean()) {
+            if (wasActive) {
+                LOGGER.info("Yielded cluster maintenance role for file cleaning");
+                wasActive = false;
+            }
+            attempts.set(0);
+            nextEligibleMs = 0;
+            metrics.recordFileCleanerStandby();
+            return;
+        }
+        if (!wasActive) {
+            LOGGER.info("Assumed cluster maintenance role for file cleaning");
+            wasActive = true;
+        }
         if (time.milliseconds() < nextEligibleMs) {
             return;
         }
@@ -113,6 +139,7 @@ public class FileCleaner implements Runnable, Closeable {
             final Set<String> objectKeyPaths = filesToDelete.stream()
                 .map(FileToDelete::objectKey)
                 .collect(Collectors.toSet());
+            int deletedCount = 0;
             if (objectKeyPaths.isEmpty()) {
                 LOGGER.debug("No files to delete this cycle");
             } else {
@@ -124,7 +151,7 @@ public class FileCleaner implements Runnable, Closeable {
                     LOGGER.info("Running file cleaner: deleting {} files", objectKeyPaths.size());
                 }
                 metrics.recordFileCleanerStart();
-                final int deletedCount = TimeUtils.measureDurationMs(time,
+                deletedCount = TimeUtils.measureDurationMs(time,
                     () -> cleanFiles(objectKeyPaths),
                     metrics::recordFileCleanerTotalTime);
                 LOGGER.info("File cleaner deleted {} of {} files", deletedCount, objectKeyPaths.size());
@@ -132,6 +159,9 @@ public class FileCleaner implements Runnable, Closeable {
 
             attempts.set(0);
             metrics.recordFileCleanerCycleSucceeded();
+            // Continue draining on the next scheduler tick when a backlog hit the cap and deleted
+            // files. If storage confirmed zero deletes, wait the full interval to avoid spinning.
+            nextEligibleMs = (saturated && deletedCount > 0) ? 0 : time.milliseconds() + interval.toMillis();
         } catch (final ControlPlaneUnavailableException e) {
             // Let the caller (ReplicaManager.runIfControlPlaneAvailable) catch this and skip
             // quietly.
