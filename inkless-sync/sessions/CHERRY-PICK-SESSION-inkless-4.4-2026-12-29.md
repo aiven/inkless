@@ -2,7 +2,7 @@
 
 ## Session info
 - **Date**: 2026-12-29
-- **Source**: origin/main (f6599d0f69, #983)
+- **Source**: origin/main (4caf4ca8f1, #990)
 - **Target**: inkless-4.4
 - **Base**: inkless-4.4.0-0.53
 - **Branch**: `inkless-4.4-0.54`
@@ -12,7 +12,7 @@
 
 ## Commits to cherry-pick
 
-The range is `inkless-release-0.53..f6599d0f69` on the first parent of `main`. It has no sync merges.
+The range is `inkless-release-0.53..4caf4ca8f1` on the first parent of `main`. It has no sync merges. #990 merged after the other 31 commits were picked, so it comes after the `sync` commits on the branch.
 
 | Order | Hash | Pull request | Subject | Status |
 |---|------|-----|---------|--------|
@@ -47,6 +47,7 @@ The range is `inkless-release-0.53..f6599d0f69` on the first parent of `main`. I
 | 29 | 81a39226cd | #989 | `docs(inkless): describe diskless produce during a control-plane outage [KC-1016]` | Applied |
 | 30 | e8abea6c7c | #982 | `fix(inkless:consolidation): defer consumer fetch below the seal on a replica without a log` | Applied |
 | 31 | f6599d0f69 | #983 | `fix(inkless:consume): scope diskless ListOffsets cancel to the partition` | Applied |
+| 32 | 4caf4ca8f1 | #990 | `fix(inkless:control-plane): inline deleting state in FindFilesToDeleteJob [KC-1010]` | Applied |
 
 ---
 
@@ -74,11 +75,13 @@ Each run uses JDK 17 and `--max-workers=4`, and excludes `generateJooqClasses`:
 
 - `compileJava`, `compileScala`, `compileTestJava`, and `compileTestScala` pass.
 - `spotlessCheck`, `checkstyleMain`, `checkstyleTest`, and `spotbugsMain` pass.
-- `:storage:inkless:test`: 1,633 tests pass.
+- `:storage:inkless:test`: 1,634 tests pass.
 - `metadata`: `ReplicationControlManagerInklessTest`, 264 tests pass.
 - `storage`: `RemoteLogManagerTest`, 131 tests pass.
 - `core`: 684 tests pass in `io.aiven.inkless.consolidation`, `InklessConsolidatedDisklessTopicsTest`, `InklessTopicTypeSwitcherClusterTest`, `ReplicaManagerInklessTest`, `AbstractFetcherThreadTest`, `InklessBrokerServerRemoteLogStartOffsetTest`, and the `DisklessFetchOffsetRouter` tests.
 
 On the first run, with 4.3 testing in parallel, `RemoteLogManagerTest.testHasReadableRemoteLogCoverageWhenListFails` failed once with a Mockito `UnfinishedStubbingException`. The class passes on a rerun (131 tests).
+
+The `metadata`, `storage`, and `core` runs happened before the #990 pick. `check -x test` and `:storage:inkless:test` ran again with it, and pass.
 
 The full `make test` suite didn't run.
