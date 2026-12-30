@@ -12,7 +12,7 @@
 
 ## Commits to cherry-pick
 
-The range is `inkless-release-0.53..4caf4ca8f1` on the first parent of `main`. It has no sync merges. #990 merged after the other 31 commits were picked, so it comes after the `sync` commits on the branch.
+The range is `inkless-release-0.53..4caf4ca8f1` on the first parent of `main`. It has no sync merges. #990 reached `main` after the other 31 picks, so it follows the `sync` commits on the branch.
 
 | Order | Hash | Pull request | Subject | Status |
 |---|------|-----|---------|--------|
