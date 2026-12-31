@@ -364,7 +364,9 @@ class ReplicaManager(val config: KafkaConfig,
         _inklessMetadataView,
         st.controlPlane,
         st.config().maxBatchesPerConsolidationCleanupRequest(),
-        pruneMetrics
+        pruneMetrics,
+        time,
+        st.config().consolidationCleanupInterval()
       )
     else
       None
@@ -691,11 +693,11 @@ class ReplicaManager(val config: KafkaConfig,
         sharedState.config().crossTierLogStartReportInterval().toMillis)
 
       inklessConsolidatedDisklessLogPruner.foreach { pruner =>
+        val tickPeriodMs = math.min(500L, math.max(1L, sharedState.config().consolidationCleanupInterval().toMillis))
         scheduler.schedule("inkless-consolidated-diskless-log-pruner",
           () => ReplicaManager.runIfControlPlaneAvailable(availability, "inkless-consolidated-diskless-log-pruner") {
             pruner.run()
-          }, sharedState.config.consolidationCleanupInterval.toMillis,
-          sharedState.config.consolidationCleanupInterval.toMillis)
+          }, config.logInitialTaskDelayMs, tickPeriodMs)  // the real per-partition interval is inside ConsolidationPruneScheduler
       }
     }
   }
